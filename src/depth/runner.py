@@ -124,8 +124,17 @@ class DepthRun:
         out_root = Path(dcfg["output_dir"])
         if not out_root.is_absolute():
             out_root = REPO_ROOT / out_root
-        self.run_dir = out_root / f"{stamp}-{self.input.stem}"
-        self.run_dir.mkdir(parents=True, exist_ok=False)
+        out_root.mkdir(parents=True, exist_ok=True)
+        base = f"{stamp}-{self.input.stem}"
+        for n in range(1000):  # two runs started in the same second get distinct directories
+            self.run_dir = out_root / (base if n == 0 else f"{base}-{n + 1}")
+            try:
+                self.run_dir.mkdir()
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise SystemExit(f"pipeline: cannot create a run directory under {out_root}")
         self.original = make_working_copy(self.input, self.run_dir / "original")
         self.project = discover(self.original, language)
         self.context = build_context(self.project, cfg)
@@ -320,6 +329,13 @@ class DepthRun:
             else:
                 verification = self.evaluate(base, self.visible, target, final, emit_dir=adir / "spliced")
             write_json(adir / "verification.json", verification)
+            if verification.get("stage") == "infrastructure":
+                # The verification container failed, not the candidate: stop rather than
+                # spend a retry and hand Docker errors to the agent as repair feedback.
+                attempt.update(verdict="infrastructure_failure", detail=verification.get("summary"))
+                record["attempts"].append(attempt)
+                stop = StopReason.INFRASTRUCTURE_FAILURE
+                break
             attempt.update(verdict="pass" if verification.get("ok") else "fail", stage=verification.get("stage"), summary=verification.get("summary"), additions=verification.get("additions"))
             record["attempts"].append(attempt)
             if verification.get("ok"):
@@ -432,6 +448,7 @@ class DepthRun:
                                 failed = record
                                 record = self.diversify(fn, i, total, work, tag="rebase")
                                 record["rebased_from"] = {"dir": failed["dir"], "merge": failed.get("merge")}
+                                write_json(self.run_dir / record["dir"] / "record.json", record)
                                 if record["accepted"]:
                                     copy_tree(self.run_dir / record["spliced_project"], work)
                         records[i] = record

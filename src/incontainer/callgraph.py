@@ -83,6 +83,9 @@ def run_mir(args) -> dict:
 
 def _mir_entry(raw: dict, crate: str) -> str:
     want = {f"{crate}::main", "main"}
+    exact = [r["instance_identity"] for r in raw["instances"] if r.get("def_path") in want]
+    if len(exact) == 1:  # the crate-root `main` wins over `main`s in submodules (crate::cli::main)
+        return exact[0]
     hits = [r["instance_identity"] for r in raw["instances"] if r.get("def_path") in want or str(r.get("def_path", "")).endswith("::main") and r.get("defining_crate") == crate]
     if len(hits) != 1:
         raise SystemExit(f"cannot identify unique main among MIR instances: {hits}")
@@ -119,6 +122,9 @@ def run_rupta(args) -> dict:
 def _rupta_entry(raw: dict) -> str:
     names = [f["identity"] for f in raw["functions"]]
     hits = [n for n in names if n == "main" or n.endswith("::main")]
+    root = [n for n in hits if n == "main" or n.count("::") == 1]
+    if len(hits) > 1 and len(root) == 1:  # crate-root `main` over submodule `main`s
+        return root[0]
     if len(hits) != 1:
         raise SystemExit(f"cannot identify unique main among RUPTA functions: {hits}")
     return hits[0]
@@ -140,6 +146,10 @@ def main(argv=None) -> int:
     except SystemExit as exc:
         write(args.out, "status.json", {"ok": False, "error": str(exc)})
         print(exc, file=sys.stderr)
+        return 1
+    except Exception as exc:  # analyzer rejected its own output: still report a status
+        write(args.out, "status.json", {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     if args.backend in ("mir", "rupta"):
         # Source-level inventory so the host can map graph nodes to functions.

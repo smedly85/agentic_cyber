@@ -114,6 +114,42 @@ def _has_body(node: dict) -> bool:
     return any(child.get("kind") == "CompoundStmt" for child in node.get("inner", []))
 
 
+def _macro_invocation_end(path: Path, name_end: int) -> int:
+    """End offset of a function-like macro invocation whose name ends at `name_end`.
+
+    clang's expansion range for a macro-generated definition covers only the macro
+    name; the function file must hold the whole invocation (`MKFN(made)`), so extend
+    the span over a parenthesised argument list if one follows.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return name_end
+    i = name_end
+    while i < len(data) and data[i:i + 1] in (b" ", b"\t", b"\n", b"\r"):
+        i += 1
+    if data[i:i + 1] != b"(":
+        return name_end
+    depth, quote = 0, None
+    while i < len(data):
+        ch = data[i:i + 1]
+        if quote:
+            if ch == b"\\":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in (b'"', b"'"):
+            quote = ch
+        elif ch == b"(":
+            depth += 1
+        elif ch == b")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return name_end
+
+
 def function_definitions(ast: dict, project: Path) -> list[FnDef]:
     out = []
     for node in ast.get("inner", []):
@@ -128,14 +164,17 @@ def function_definitions(ast: dict, project: Path) -> list[FnDef]:
         if file is None or "offset" not in b or "offset" not in e:
             continue
         path = (project / file).resolve()
-        if not str(path).startswith(str(project.resolve())):
-            continue  # system header
+        if not path.is_relative_to(project.resolve()):
+            continue  # system header or a file outside the project
+        end = e["offset"] + e.get("tokLen", 1)
+        if macro:
+            end = _macro_invocation_end(path, end)
         out.append(
             FnDef(
                 name=node["name"],
                 file=str(path.relative_to(project.resolve())),
                 start=b["offset"],
-                end=e["offset"] + e.get("tokLen", 1),
+                end=end,
                 line=b.get("line") or _point(node.get("loc", {}), prefer).get("line") or 0,
                 macro=macro,
                 signature=_signature(node),
@@ -157,7 +196,7 @@ def top_level_decls(ast: dict, project: Path) -> list[dict[str, Any]]:
         if file is None or "offset" not in b:
             continue
         path = (project / file).resolve()
-        if not str(path).startswith(str(project.resolve())):
+        if not path.is_relative_to(project.resolve()):
             continue
         out.append(
             {

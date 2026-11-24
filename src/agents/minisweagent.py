@@ -156,6 +156,8 @@ class MiniSweAgentGenerator:
         )
         result = docker.run(spec, timeout=timeout + 300)
         (out / "container.log").write_text(result.stdout + "\n--- stderr ---\n" + result.stderr)
+        secrets = [v for k, v in env.items() if k.endswith("_API_KEY")]
+        docker.scrub_secrets(Path(request["session_dir"]), secrets)
         agents = []
         if (out / "agents.jsonl").is_file():
             agents = [json.loads(l) for l in (out / "agents.jsonl").read_text().splitlines() if l.strip()]
@@ -167,5 +169,5 @@ class MiniSweAgentGenerator:
             "container": result.to_json(),
             "timed_out": result.timed_out,
             "infrastructure_error": result.returncode not in (0,) and not agents,
-            "stderr_tail": result.stderr[-3000:],
+            "stderr_tail": docker.scrub_text(result.stderr, secrets)[-3000:],
         }

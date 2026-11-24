@@ -166,6 +166,36 @@ def redact_env(argv: list[str]) -> list[str]:
     return out
 
 
+def scrub_secrets(root: Path, secrets: list[str]) -> int:
+    """Replace every secret (API key) in the files under `root` with ***; return files changed.
+
+    Agent sessions receive keys through the container environment, but tools inside the
+    container (mini-swe-agent writes its model kwargs into trajectory-*.json) can copy them
+    into session outputs. Run after the container exits, so a killed session is covered too.
+    """
+    needles = sorted({s.encode() for s in secrets if s and len(s) >= 4}, key=len, reverse=True)
+    if not needles or not Path(root).is_dir():
+        return 0
+    changed = 0
+    for path in Path(root).rglob("*"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        data = path.read_bytes()
+        new = data
+        for needle in needles:
+            new = new.replace(needle, b"***")
+        if new != data:
+            path.write_bytes(new)
+            changed += 1
+    return changed
+
+
+def scrub_text(text: str, secrets: list[str]) -> str:
+    for secret in sorted((s for s in secrets if s and len(s) >= 4), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
 def image_id(tag: str) -> str | None:
     proc = subprocess.run(["docker", "image", "inspect", tag, "--format", "{{.Id}}"], capture_output=True, text=True)
     return proc.stdout.strip() if proc.returncode == 0 else None

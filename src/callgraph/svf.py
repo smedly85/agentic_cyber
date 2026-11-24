@@ -65,6 +65,6 @@ class SVFBackend:
     def build(self, project: Project, config: Mapping[str, Any], keep_dir: Path | None = None) -> CallGraph:
         flags = []
         for flag in config["build"].get("flags", []):
-            flags += ["--flag", flag]
+            flags.append(f"--flag={flag}")  # `=` form: flags start with a dash
         graph = run_extractor("svf", project, config, flags, keep_dir=keep_dir)
         return normalize_svf(graph)

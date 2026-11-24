@@ -249,6 +249,7 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
     result = docker.run(spec, timeout=float(config["session_timeout_s"]) + 300)
     (out / "container.log").write_text(result.stdout + "\n--- stderr ---\n" + result.stderr)
     (sdir / "container.json").write_text(json.dumps(result.to_json(), indent=2))
+    docker.scrub_secrets(sdir, [config["models"][r]["api_key"] for r in roles if config["models"][r].get("api_key")])
 
     agents = []
     if (out / "agents.jsonl").is_file():

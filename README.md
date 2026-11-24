@@ -185,6 +185,24 @@ The agent's sandbox keeps the historical layout (`src/<prog>/…`, `build/<prog>
 prompts and judge commands are unchanged; only the host-side sources moved into
 `coreutils/`. See [coreutils/docs/manifests.md](coreutils/docs/manifests.md).
 
+## Example: cp
+
+`coreutils/cp/depth/` holds two depth-mode targets that share one pair of suites, which
+check cp against the frozen GNU Coreutils 9.11 expectations (`visible/`: 66 public cases,
+`hidden/`: 66 held-out cases):
+
+- `gnu/`: the real GNU coreutils 9.11 cp (six translation units, configured gnulib headers
+  and a prebuilt `libcoreutils.a`; provenance in `gnu/README.md`). 71 functions are
+  reachable from `main`, depths 1-7.
+- `llm/c_cp.c`: a one-file C cp with `-f`, `-i`, `-r`, written by a model in an earlier
+  lineage run.
+
+```bash
+python3 -m src depth --config coreutils/cp/depth/gnu.toml            # GNU cp (needs its flags)
+python3 -m src depth --input coreutils/cp/depth/llm \
+    --visible-suite coreutils/cp/depth/visible --hidden-suite coreutils/cp/depth/hidden
+```
+
 ## Test suites
 
 The pipeline doesn't come with tests for your program. You supply two self-contained suite
@@ -245,9 +263,14 @@ Each depth run writes to `runs/<timestamp>-<input>/`:
 ## The pipeline's own tests
 
 ```bash
+.venv/bin/python -m pytest tests/unit            # ~400 unit tests, no Docker or model, ~3 s
 .venv/bin/python -m pytest tests                 # unit tests + Docker e2e with scripted models
 ```
 
-The end-to-end tests run the real pipeline (images, SVF/MIR, mini-swe-agent sessions,
+The unit tests replace every boundary (Docker, clang/SVF/rustc/RUPTA output, the model,
+mini-swe-agent) with fakes or recorded tool output, and cover the call-graph analyzers
+(`test_analyzers_*`), language adapters and `agent-test` (`test_incontainer_*`,
+`test_project`), the depth controller and sandbox (`test_depth_*`), and the agent sessions
+and LLM cache (`test_agents_*`). The end-to-end tests run the real pipeline (images, SVF/MIR, mini-swe-agent sessions,
 verification, hidden suites) using scripted models instead of a real LLM. They are
 skipped if the images haven't been built.

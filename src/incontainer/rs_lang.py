@@ -209,7 +209,9 @@ def _hoist_uses(text: str, uses: list[str]) -> tuple[str, int]:
     if not new:
         return text, 0
     pos = 0
-    for match in re.finditer(r"^(#!\[[^\n]*\]|//[^\n]*)\n", text, re.M):
+    # Skip the crate header: inner attributes, `//!` docs and plain comments. A `///`
+    # doc comment belongs to the item below it, so new `use` lines go before it.
+    for match in re.finditer(r"^(#!\[[^\n]*\]|//(?!/)[^\n]*)\n", text, re.M):
         if match.start() != pos:
             break
         pos = match.end()

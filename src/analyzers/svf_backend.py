@@ -31,7 +31,7 @@ POINTER_ANALYSIS = "andersen_wave_diff"
 # helper's single structured JSON document.
 SVF_HELPER_OPTIONS = ("-stat=false", "-ff-eq-base")
 DEFAULT_CFLAGS = (
-    "-std=c11",
+    "-std=gnu11",  # same dialect as the depth build and clang AST steps
     "-g",
     "-O0",
     "-fno-inline",

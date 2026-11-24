@@ -45,7 +45,11 @@ class SuiteRunner:
                 data = json.loads(report.read_text())
             except json.JSONDecodeError:
                 data = {}
-        cases = data.get("cases", []) if isinstance(data, dict) else []
+        if not isinstance(data, dict):  # a report must be a JSON object
+            data = {}
+        cases = data.get("cases", [])
+        if not isinstance(cases, list):
+            cases = []
         result = {
             "ok": code == 0 and not timed_out,
             "exit_code": code,

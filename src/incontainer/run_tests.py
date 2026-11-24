@@ -84,10 +84,17 @@ def evaluate(
     suite_timeout: float = 900,
     feedback: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    work = Path(tempfile.mkdtemp(prefix="agent-test-"))
+    try:  # every return path (splice or build failure included) removes the work dir
+        return _evaluate_in(work, project, ctx, suite, target, edited, emit_dir, build_timeout, suite_timeout, feedback)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _evaluate_in(work, project, ctx, suite, target, edited, emit_dir, build_timeout, suite_timeout, feedback) -> dict[str, Any]:
     from src.incontainer import lang
 
     fmt = _plugin(ctx.get("feedback_class"), SummaryFormatter.from_config(feedback or {}))
-    work = Path(tempfile.mkdtemp(prefix="agent-test-"))
     copy = work / "project"
     shutil.copytree(project, copy, ignore=IGNORE)
     result: dict[str, Any] = {"ok": False, "stage": None, "additions": {}}
@@ -116,7 +123,6 @@ def evaluate(
     summary = ["SIGNATURE: OK" if target is not None else "", "BUILD: OK", fmt.format(tests)]
     result["summary"] = "\n".join(s for s in summary if s)
     result.update(ok=bool(tests["ok"]), stage="done" if tests["ok"] else "tests", message="ok" if tests["ok"] else "tests failed")
-    shutil.rmtree(work, ignore_errors=True)
     return result
 
 
