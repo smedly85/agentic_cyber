@@ -117,6 +117,10 @@ def _stderr_ok(case: dict, err: bytes) -> tuple[bool, str]:
         return False, f"stderr expected empty, got {err[:120]!r}"
     if cls == "nonempty" and err == b"":
         return False, "stderr expected nonempty, got empty"
+    if case.get("stderr_b64") is not None:
+        want = base64.b64decode(case["stderr_b64"])
+        if err != want:
+            return False, f"stderr: got {err[:160]!r}, want {want[:160]!r}"
     pattern = case.get("stderr_regex")
     if pattern is not None and not re.search(pattern.encode(), err, re.S):
         return False, f"stderr regex {pattern!r} did not match {err[:160]!r}"

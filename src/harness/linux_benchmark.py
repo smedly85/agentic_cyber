@@ -24,7 +24,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO /'src'/'harness'))
-from linux_utilities_catalog import manifest_path, suite_root  # noqa: E402
+from linux_utilities_catalog import judge_path, manifest_path, suite_root  # noqa: E402
 SELECTORS = ('c-cp', 'c-mv', 'c-mkdir', 'c-sort', 'c-grep')
 
 
@@ -215,7 +215,10 @@ def verify_frozen_bundles(selector, payload):
     sys.path.insert(0, str(REPO /'src'/'harness'))
     from reference_generators import heldout_contract
     manifest = read(manifest_path(REPO, selector))
-    source = REPO / manifest['test_dir']
+    # The suite lives at coreutils/<utility>/tests (linux_utilities_catalog),
+    # not at the manifest's historical test_dir; stage_test_bundle resolves it
+    # the same way inside the temporary root.
+    source = suite_root(REPO, selector)
     private = json.loads(gzip.decompress(payload['heldout/heldout_cases.json.gz']))
     aliases = manifest['flag_aliases']
     options = frozenset(aliases) | frozenset(a for values in aliases.values() for a in values)
@@ -224,11 +227,16 @@ def verify_frozen_bundles(selector, payload):
                for v in identifying_values(selector, c, heldout_contract.scannable_values(c, public_options=options))]
     with tempfile.TemporaryDirectory(prefix='frozen-bundle-') as temp:
         root = Path(temp)
-        suite = root / manifest['test_dir']
+        suite = suite_root(root, selector)
         suite.mkdir(parents=True)
         for name in (*stage_test_bundle.ALLOWED_FILES, 'config.json'):
             if (source / name).is_file():
                 (suite / name).write_bytes((source / name).read_bytes())
+        judge = judge_path(REPO, selector)
+        if judge.is_file():
+            staged_judge = root / judge.relative_to(REPO)
+            staged_judge.parent.mkdir(parents=True, exist_ok=True)
+            staged_judge.write_bytes(judge.read_bytes())
         for name, data in payload.items():
             target = suite / name
             target.parent.mkdir(parents=True, exist_ok=True)

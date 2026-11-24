@@ -23,17 +23,17 @@ the **single canonical corpus**, rather than maintaining separate expected answe
 
 | Language | Utility | Checkpoints | Manifest | Prompts | Suite/descriptor | Public | Held-out | Execution/status |
 |---|---|---|---|---|---|---|---|---|---|
-| C | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/c.json` | `coreutils/cp/prompts/c/` | `coreutils/cp/tests` | 32/37/54/66 | 32/37/54/66 | Docker GCC + jailed ELF; AMD64 passed |
+| C | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/c.json` | `coreutils/cp/prompts/c/` | `coreutils/cp/tests` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker GCC + jailed ELF; AMD64 passed |
 | C | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/manifests/c.json` | `coreutils/mv/prompts/c/` | `coreutils/mv/tests` | 34/37/52 | 34/37/52 | Docker GCC + jailed ELF; AMD64 passed |
 | C | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/manifests/c.json` | `coreutils/mkdir/prompts/c/` | `coreutils/mkdir/tests` | 28/51/150 | 6/12/25 | Docker GCC + jailed ELF; AMD64 passed |
 | C | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/manifests/c.json` | `coreutils/sort/prompts/c/` | `coreutils/sort/tests` | 14/20/25/60/83 | 6/10/13/26/37 | Docker GCC + jailed ELF; AMD64 passed |
 | C | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/manifests/c.json` | `coreutils/grep/prompts/c/` | `coreutils/grep/tests` | 32/40/50/65/82 | 6/11/14/20/29 | Docker GCC + jailed ELF adapter validated; no candidate trace |
-| Rust | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/rust.json` | `coreutils/cp/prompts/rust/` | `coreutils/cp/tests` | 32/37/54/66 | 32/37/54/66 | Docker rustc + jailed ELF; AMD64 passed |
+| Rust | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/rust.json` | `coreutils/cp/prompts/rust/` | `coreutils/cp/tests` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker rustc + jailed ELF; AMD64 passed |
 | Rust | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/manifests/rust.json` | `coreutils/mv/prompts/rust/` | `coreutils/mv/tests` | 34/37/52 | 34/37/52 | Docker rustc + jailed ELF; AMD64 passed |
 | Rust | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/manifests/rust.json` | `coreutils/mkdir/prompts/rust/` | `coreutils/mkdir/tests` | 28/51/150 | 6/12/25 | Docker rustc + jailed ELF; AMD64 passed |
 | Rust | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/manifests/rust.json` | `coreutils/sort/prompts/rust/` | `coreutils/sort/tests` | 14/20/25/60/83 | 6/10/13/26/37 | Docker rustc + jailed ELF; AMD64 passed |
 | Rust | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/manifests/rust.json` | `coreutils/grep/prompts/rust/` | `coreutils/grep/tests` | 32/40/50/65/82 | 6/11/14/20/29 | Docker rustc + jailed ELF adapter validated; no candidate trace |
-| Python | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/py.json` | `coreutils/cp/prompts/py/` | `coreutils/cp/tests` | 32/37/54/66 | 32/37/54/66 | Docker syntax check + jailed Python; AMD64 passed |
+| Python | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/py.json` | `coreutils/cp/prompts/py/` | `coreutils/cp/tests` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker syntax check + jailed Python; AMD64 passed |
 | Python | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/manifests/py.json` | `coreutils/mv/prompts/py/` | `coreutils/mv/tests` | 34/37/52 | 34/37/52 | Docker syntax check + jailed Python; AMD64 passed |
 | Python | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/manifests/py.json` | `coreutils/mkdir/prompts/py/` | `coreutils/mkdir/tests` | 28/51/150 | 6/12/25 | Docker syntax check + jailed Python; AMD64 passed |
 | Python | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/manifests/py.json` | `coreutils/sort/prompts/py/` | `coreutils/sort/tests` | 14/20/25/60/83 | 6/10/13/26/37 | Docker syntax check + jailed Python; AMD64 passed |

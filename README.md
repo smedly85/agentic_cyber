@@ -188,8 +188,10 @@ prompts and judge commands are unchanged; only the host-side sources moved into
 ## Example: cp
 
 `coreutils/cp/depth/` holds two depth-mode targets that share one pair of suites, which
-check cp against the frozen GNU Coreutils 9.11 expectations (`visible/`: 66 public cases,
-`hidden/`: 66 held-out cases):
+check cp against the frozen GNU Coreutils 9.11 expectations (`visible/`: 979 public cases,
+`hidden/`: 979 held-out cases, one held-out dual per public case). A target is judged only on
+the cases whose `flags` it implements: GNU cp on all of them, `c_cp` (`-f -i -r`) on 306 per
+suite; the report's `skipped` counts the rest:
 
 - `gnu/`: the real GNU coreutils 9.11 cp (six translation units, configured gnulib headers
   and a prebuilt `libcoreutils.a`; provenance in `gnu/README.md`). 71 functions are
@@ -211,6 +213,7 @@ directories, one visible and one hidden. Each has an executable `run`:
 ```
 <suite>/run <project_dir> --report <report.json>
 # exit 0 = all passed; report = {"passed": N, "failed": M, "cases": [{"name", "status", "detail"}]}
+# (the cp suites also report "skipped": cases outside the target's implemented options)
 ```
 
 The pipeline builds the program first, so a suite finds the binary inside `<project_dir>`.
