@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""sort suite for depth mode (suite contract: run <project_dir> --report <report.json>).
+
+Runs the project's sort binary (<project_dir>/c_sort or <project_dir>/sort) against the
+frozen GNU Coreutils 9.11 expectations in cases.json.gz next to this file. Each case gets a
+fresh temporary directory with its fixture and stdin; the verdict compares exit status,
+stdout (exact bytes or a digest), stderr (class, regex or exact bytes), a declared output
+file and, for cases that observe it, the case directory after the run (type, mode, size,
+contents of every path). A case that lists several stdin delivery modes is run once per
+mode, and each run is reported (suffix .p pipe, .r redirect, none for a file operand).
+Self-contained: only this directory is mounted.
+Case semantics follow coreutils/sort/testcases/harness/{engine,runner}.py.
+"""
+import base64
+import contextlib
+import gzip
+import hashlib
+import json
+import os
+import re
+import resource
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROGRAMS = ("c_sort", "sort")  # the LLM-written target, GNU sort
+
+# Options each target implements. A case runs only when every flag it lists is
+# implemented and (for a partial target) it carries none of EXCLUDED_TAGS and
+# feeds stdin (c_sort reads standard input only); None means everything (GNU
+# sort). Cases that require a flag to be ABSENT never apply here.
+IMPLEMENTED = {"c_sort": frozenset({"-r", "-f", "-u", "-c"}), "sort": None}
+EXCLUDED_TAGS = frozenset({"debug", "doc", "compress", "files0", "obsolete", "gnu-only"})
+STDIN_ONLY = {"c_sort": True, "sort": False}
+
+# Opt-in case extensions (see coreutils/sort/testcases/harness/engine.py for the full
+# description): fixture (file/dir/symlink/fifo; contents_b64, gen, mode, target,
+# mtime_ns, feed_b64, drain), stdin_gen, stdin_source (closed/null), stdin_path,
+# env, umask, faults (stdout /dev/full|closed-pipe|closed, stderr /dev/full|closed,
+# unreadable, dir_input, unwritable_dir_output, tmpdir, rlimit_nofile),
+# needs_non_root, observe_tree (tree), digest_stdout (stdout_sha256/stdout_size).
+ENV_NAMES = ("POSIXLY_CORRECT", "_POSIX2_VERSION", "TMPDIR", "LC_ALL", "LC_COLLATE", "LC_CTYPE",
+             "LC_MESSAGES", "LC_NUMERIC", "LC_TIME", "LANG", "LANGUAGE", "TERM",
+             "OMP_NUM_THREADS", "OMP_THREAD_LIMIT")
+INLINE_LIMIT = 65536
+
+
+def generate(spec):
+    """Deterministic records (xorshift64*); identical to engine.generate."""
+    count, seed = spec["count"], spec.get("seed", 1)
+    lo, hi = spec.get("min_len", 0), spec.get("max_len", 8)
+    alphabet = spec.get("alphabet", "abcdefghijklmnopqrstuvwxyz").encode("latin-1")
+    sep = spec.get("sep", "\n").encode("latin-1")
+    mask = (1 << 64) - 1
+    state = (seed * 0x9E3779B97F4A7C15 + 0x2545F4914F6CDD1D) & mask or 1
+    span, size = hi - lo + 1, len(alphabet)
+    lines = []
+    for _ in range(count):
+        state ^= state >> 12
+        state ^= (state << 25) & mask
+        state ^= state >> 27
+        length = lo + (((state * 0x2545F4914F6CDD1D) & mask) >> 33) % span
+        chars = bytearray()
+        for _ in range(length):
+            state ^= state >> 12
+            state ^= (state << 25) & mask
+            state ^= state >> 27
+            chars.append(alphabet[(((state * 0x2545F4914F6CDD1D) & mask) >> 40) % size])
+        lines.append(bytes(chars))
+    data = sep.join(lines)
+    if lines and spec.get("final_sep", True):
+        data += sep
+    return data
+
+
+def stdin_bytes(case):
+    data = base64.b64decode(case["stdin_b64"]) if case.get("stdin_b64") is not None else (
+        case["stdin"].encode() if case.get("stdin") is not None else b"")
+    if case.get("stdin_gen") is not None:
+        data += generate(case["stdin_gen"])
+    return data
+
+
+def inside(root, path):
+    root, path = os.path.normpath(root), os.path.normpath(path)
+    return path == root or path.startswith(root + os.sep)
+
+
+def materialize(case, td):
+    _write_files({n: c.encode() for n, c in (case.get("files") or {}).items()}, td)
+    _write_files({n: base64.b64decode(b) for n, b in (case.get("files_b64") or {}).items()}, td)
+    modes, times = [], []
+    for entry in case.get("fixture") or []:
+        path = os.path.normpath(os.path.join(td, entry["path"]))
+        if not inside(td, path) or path == os.path.normpath(td):
+            raise ValueError(f"fixture path escapes the case directory: {entry['path']!r}")
+        os.makedirs(os.path.dirname(path) or td, exist_ok=True)
+        kind = entry["type"]
+        if kind == "dir":
+            os.makedirs(path, exist_ok=True)
+        elif kind == "file":
+            with open(path, "xb") as fh:
+                fh.write(base64.b64decode(entry.get("contents_b64", ""))
+                         + (generate(entry["gen"]) if "gen" in entry else b""))
+        elif kind == "fifo":
+            os.mkfifo(path, 0o600)
+        elif kind == "symlink":
+            os.symlink(entry["target"], path)
+        else:
+            raise ValueError(f"unknown fixture type {kind!r}")
+        if kind != "symlink":
+            modes.append((path, int(entry.get("mode", "0755" if kind == "dir" else "0644"), 8)))
+        if "mtime_ns" in entry:
+            times.append((path, entry["mtime_ns"]))
+    real = os.path.realpath(td)
+    for entry in case.get("fixture") or []:
+        if entry["type"] == "symlink" and not inside(real, os.path.realpath(os.path.join(td, entry["path"]))):
+            raise ValueError(f"symlink resolves outside the case directory: {entry['path']!r}")
+    for path, ns in times:
+        os.utime(path, ns=(ns, ns), follow_symlinks=False)
+    for path, mode in sorted(modes, key=lambda item: -item[0].count(os.sep)):
+        os.chmod(path, mode)
+
+
+def _write_files(files, td):
+    for name, data in files.items():
+        path = os.path.normpath(os.path.join(td, name))
+        if not inside(td, path):
+            raise ValueError(f"file escapes the case directory: {name!r}")
+        os.makedirs(os.path.dirname(path) or td, exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+
+
+class FifoHelpers:
+    def __init__(self, fixture, td):
+        self.items = []
+        for entry in fixture or []:
+            if entry["type"] == "fifo" and ("feed_b64" in entry or entry.get("drain")):
+                item = {"path": os.path.join(td, entry["path"]), "rel": os.path.normpath(entry["path"]),
+                        "feed": base64.b64decode(entry["feed_b64"]) if "feed_b64" in entry else None,
+                        "data": bytearray()}
+                item["thread"] = threading.Thread(target=self.work, args=(item,), daemon=True)
+                self.items.append(item)
+
+    @staticmethod
+    def work(item):
+        try:
+            if item["feed"] is not None:
+                with open(item["path"], "wb") as fh:
+                    fh.write(item["feed"])
+            else:
+                with open(item["path"], "rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        item["data"] += chunk
+        except OSError:
+            pass
+
+    def start(self):
+        for item in self.items:
+            if item["thread"].ident is None:
+                item["thread"].start()
+
+    def finish(self):
+        for item in self.items:
+            if item["thread"].ident is None:
+                continue
+            item["thread"].join(0.2)
+            if item["thread"].is_alive():
+                flags = (os.O_RDONLY if item["feed"] is not None else os.O_WRONLY) | os.O_NONBLOCK
+                try:
+                    os.close(os.open(item["path"], flags))
+                except OSError:
+                    pass
+                item["thread"].join(5)
+        return {item["rel"]: bytes(item["data"]) for item in self.items if item["feed"] is None}
+
+
+def snapshot(td, skip=(), drained=None):
+    drained = drained or {}
+    out, pending = {}, [""]
+    while pending:
+        prefix = pending.pop()
+        directory = os.path.join(td, prefix) if prefix else td
+        for name in sorted(os.listdir(directory), key=os.fsencode):
+            rel = prefix + name
+            if not prefix and name in skip:
+                continue
+            path = os.path.join(directory, name)
+            info = os.lstat(path)
+            mode = format(stat.S_IMODE(info.st_mode), "04o")
+            if stat.S_ISLNK(info.st_mode):
+                record = {"type": "symlink", "target": os.readlink(path)}
+            elif stat.S_ISDIR(info.st_mode):
+                record = {"type": "dir", "mode": mode}
+                os.chmod(path, stat.S_IMODE(info.st_mode) | 0o700)
+                pending.append(rel + "/")
+            elif stat.S_ISREG(info.st_mode):
+                os.chmod(path, stat.S_IMODE(info.st_mode) | 0o400)
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                record = {"type": "file", "mode": mode, "size": len(data)}
+                if len(data) <= INLINE_LIMIT:
+                    record["contents_b64"] = base64.b64encode(data).decode()
+                else:
+                    record["sha256"] = hashlib.sha256(data).hexdigest()
+            elif stat.S_ISFIFO(info.st_mode):
+                record = {"type": "fifo", "mode": mode}
+                if rel in drained:
+                    record["drained_b64"] = base64.b64encode(drained[rel]).decode()
+            elif stat.S_ISSOCK(info.st_mode):
+                record = {"type": "socket", "mode": mode}
+            else:
+                record = {"type": "other", "mode": mode}
+            out[rel] = record
+    return dict(sorted(out.items(), key=lambda item: os.fsencode(item[0])))
+
+
+def make_removable(td):
+    for directory, dirs, _ in os.walk(td):
+        for name in dirs:
+            path = os.path.join(directory, name)
+            try:
+                if not os.path.islink(path):
+                    os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | 0o700)
+            except OSError:
+                pass
+
+
+def environment(extra):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ENV_NAMES and not k.startswith(("LC_", "OMP_")) and k not in ("COLUMNS", "TERM")}
+    env.update({"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C", "PATH": "/usr/bin:/bin"})
+    env.update(extra)
+    return env
+
+
+def run_case(case, binary, mode):
+    """Execute one case variant: (exit_code, signal_name, stdout, stderr, outfiles, tree) or a status str."""
+    faults = case.get("faults") or {}
+    if (faults.get("unreadable") or faults.get("unwritable_dir_output") or case.get("needs_non_root")) \
+            and os.geteuid() == 0:
+        return "skip"
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+        restore = []
+        try:
+            materialize(case, td)
+            for name in faults.get("unreadable", []):
+                path = os.path.join(td, name)
+                if not os.path.exists(path):
+                    open(path, "wb").close()
+                os.chmod(path, 0)
+                restore.append((path, 0o600))
+            for name in faults.get("dir_input", []):
+                os.makedirs(os.path.join(td, name), exist_ok=True)
+            if faults.get("unwritable_dir_output"):
+                path = os.path.join(td, "ro_out_dir")
+                os.makedirs(path, exist_ok=True)
+                os.chmod(path, 0o500)
+                restore.append((path, 0o700))
+            extra = dict(case.get("env") or {})
+            tmp = {"missing": os.path.join(td, "no_such_tmp"), "unwritable": os.path.join(td, "ro_tmp")}.get(
+                faults.get("tmpdir"))
+            if faults.get("tmpdir") == "unwritable":
+                os.makedirs(tmp, exist_ok=True)
+                os.chmod(tmp, 0o500)
+            extra.setdefault("TMPDIR", tmp or td)
+            argv = ["sort", *case.get("args", [])]
+            helpers = FifoHelpers(case.get("fixture"), td)
+            data, stdin, closed, skip = None, subprocess.PIPE, [], ()
+            if case.get("stdin_source") == "closed":
+                stdin, closed = subprocess.DEVNULL, [0]
+            elif case.get("stdin_source") == "null":
+                stdin = subprocess.DEVNULL
+            elif case.get("stdin_path") is not None:
+                helpers.start()
+                stdin = os.open(os.path.join(td, case["stdin_path"]), os.O_RDONLY)  # a directory too
+                stack.callback(os.close, stdin)
+            elif mode == "file":
+                with open(os.path.join(td, "in"), "wb") as fh:
+                    fh.write(stdin_bytes(case))
+                argv.append("in")
+                stdin, skip = subprocess.DEVNULL, ("in",)
+            elif mode == "redirect":
+                with open(os.path.join(td, ".stdin"), "wb") as fh:
+                    fh.write(stdin_bytes(case))
+                stdin, skip = stack.enter_context(open(os.path.join(td, ".stdin"), "rb")), (".stdin",)
+            else:
+                data = stdin_bytes(case)
+            out_fault, err_fault = faults.get("stdout"), faults.get("stderr")
+            closed += [1] if out_fault == "closed" else []
+            closed += [2] if err_fault == "closed" else []
+            pipe_fds = None
+            if out_fault == "/dev/full":
+                stdout = stack.enter_context(open("/dev/full", "wb"))
+            elif out_fault == "closed-pipe":
+                pipe_fds = os.pipe()
+                stdout = pipe_fds[1]
+            elif out_fault == "closed":
+                stdout = subprocess.DEVNULL
+            else:
+                stdout = subprocess.PIPE
+            stderr = (stack.enter_context(open("/dev/full", "wb")) if err_fault == "/dev/full"
+                      else subprocess.DEVNULL if err_fault == "closed" else subprocess.PIPE)
+            rlimit = faults.get("rlimit_nofile")
+
+            def preexec():
+                if rlimit is not None:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (rlimit, rlimit))
+                for fd in closed:
+                    os.close(fd)
+
+            proc = subprocess.Popen(argv, executable=str(binary), env=environment(extra), cwd=td,
+                                    stdin=stdin, stdout=stdout, stderr=stderr,
+                                    preexec_fn=preexec if (rlimit is not None or closed) else None,
+                                    umask=int(case.get("umask", "0022"), 8), start_new_session=True)
+            if pipe_fds:
+                os.close(pipe_fds[1])
+                os.close(pipe_fds[0])
+            helpers.start()
+            try:
+                out, err = proc.communicate(data, timeout=case.get("timeout", 10))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.communicate()
+                helpers.finish()
+                return "timeout"
+            drained = helpers.finish()
+            signame = signal.Signals(-proc.returncode).name if proc.returncode < 0 else None
+            outfiles = {}
+            spec = case.get("output_file")
+            if spec and os.path.exists(os.path.join(td, spec["path"])):
+                with open(os.path.join(td, spec["path"]), "rb") as fh:
+                    outfiles[spec["path"]] = fh.read()
+            tree = None
+            if case.get("observe_tree"):
+                for path, _ in restore:
+                    if os.path.isdir(path):
+                        os.chmod(path, 0o700)
+                tree = snapshot(td, skip, drained)
+            return (None if signame else proc.returncode), signame, out or b"", err or b"", outfiles, tree
+        finally:
+            for path, value in restore:
+                try:
+                    os.chmod(path, value)
+                except OSError:
+                    pass
+            make_removable(td)
+
+
+def judge(case, binary, mode="pipe"):
+    result = run_case(case, binary, mode)
+    if result == "skip":
+        return "skip", "needs a non-root user"
+    if result == "timeout":
+        return "timeout", f"exceeded {case.get('timeout', 10)}s"
+    code, signame, out, err, outfiles, tree = result
+    if signame:
+        if signame in case.get("allow_signals", []):
+            return "pass", ""
+        return "fail", f"killed by {signame}"
+    check = case.get("check", "golden")
+    if check == "none" and (case.get("faults") or {}).get("stdout") in ("/dev/full", "closed-pipe"):
+        problems = []
+        if code in (None, 0):
+            problems.append("output failure silently succeeded")
+        if not err:
+            problems.append("output failure emitted no diagnostic")
+        return ("fail" if problems else "pass"), "; ".join(problems)
+    problems = []
+    if case.get("exit_code") is not None and code != case["exit_code"]:
+        problems.append(f"exit {code}, expected {case['exit_code']}")
+    if check == "golden":
+        want = (base64.b64decode(case["stdout_b64"]) if case.get("stdout_b64") is not None
+                else case["stdout"].encode() if case.get("stdout") is not None else None)
+        if want is not None and out != want:
+            problems.append(f"stdout {out[:120]!r}, expected {want[:120]!r}")
+        if case.get("stdout_sha256") is not None:
+            got = hashlib.sha256(out).hexdigest()
+            if got != case["stdout_sha256"] or len(out) != case.get("stdout_size", len(out)):
+                problems.append(f"stdout {len(out)} bytes (sha256 {got[:16]}...), expected "
+                                f"{case.get('stdout_size')} bytes (sha256 {case['stdout_sha256'][:16]}...)")
+        if case.get("tree") is not None:
+            got_tree = tree or {}
+            if got_tree != case["tree"]:
+                diff = [f"{p}: got {got_tree.get(p, '<absent>')}, want {case['tree'].get(p, '<absent>')}"
+                        for p in sorted(set(got_tree) | set(case["tree"])) if got_tree.get(p) != case["tree"].get(p)]
+                problems.append("tree: " + "; ".join(diff[:4]))
+    elif check != "none":
+        problems.append(f"unsupported check {check!r}")
+    if case.get("stderr") is not None:
+        want = case["stderr"].encode() if isinstance(case["stderr"], str) else case["stderr"]
+        if err != want:
+            problems.append(f"stderr {err[:120]!r}, expected {want[:120]!r}")
+    elif case.get("stderr_b64") is not None:
+        want = base64.b64decode(case["stderr_b64"])
+        if err != want:
+            problems.append(f"stderr {err[:160]!r}, expected {want[:160]!r}")
+    elif case.get("stderr_regex") is not None:
+        if not re.search(case["stderr_regex"].encode(), err, re.S):
+            problems.append(f"stderr {err[:120]!r} does not match {case['stderr_regex']!r}")
+    elif case.get("stderr_class") == "empty" and err:
+        problems.append(f"stderr expected empty, got {err[:120]!r}")
+    elif case.get("stderr_class") == "nonempty" and not err:
+        problems.append("stderr expected a diagnostic, got nothing")
+    spec = case.get("output_file")
+    if spec is not None and "contents_b64" in spec:
+        want = base64.b64decode(spec["contents_b64"])
+        if outfiles.get(spec["path"]) != want:
+            problems.append(f"output file {spec['path']}: got {outfiles.get(spec['path'])!r:.120}, "
+                            f"expected {want[:120]!r}")
+    return ("fail" if problems else "pass"), "; ".join(problems)
+
+
+def selected(case, implemented, stdin_only=False):
+    if case.get("absent_flags"):
+        return False
+    if implemented is None:
+        return True
+    tags = set(case.get("tags", []))
+    if any(re.fullmatch(r"-y[0-9]*", arg) for arg in case.get("args", [])):
+        tags.add("obsolete")
+    if stdin_only and "stdin_b64" not in case:
+        return False
+    return set(case.get("flags", [])) <= implemented and not tags & EXCLUDED_TAGS
+
+
+def modes(case, stdin_only=False):
+    """[(stdin mode, report-name suffix)], as coreutils/sort/testcases/harness/runner.py modes_for."""
+    declared = case.get("stdin_modes")
+    if (case.get("stdin_source") is not None or case.get("stdin_path") is not None
+            or (declared is None and case.get("stdin_b64") is None and case.get("stdin") is None
+                and case.get("stdin_gen") is None)):
+        return [("pipe", "")]
+    table = {"file": ("file", ""), "pipe": ("pipe", ".p"), "redirect": ("redirect", ".r")}
+    chosen = [table[m] for m in declared] if declared is not None else list(table.values())
+    if stdin_only:
+        chosen = [m for m in chosen if m[0] != "file"]
+    return chosen
+
+
+def main(argv):
+    project = Path(argv[1]).resolve()
+    report = Path(argv[argv.index("--report") + 1]) if "--report" in argv else None
+    cases = json.loads(gzip.decompress((HERE / "cases.json.gz").read_bytes()))["cases"]
+    program = next((p for p in PROGRAMS if (project / p).is_file()), PROGRAMS[0])
+    binary = project / program
+    results, out_of_scope = [], 0
+    for case in cases:
+        if not selected(case, IMPLEMENTED[program], STDIN_ONLY[program]):
+            out_of_scope += 1
+            continue
+        for mode, suffix in modes(case, STDIN_ONLY[program]):
+            if not binary.is_file():
+                status, detail = "error", f"no {' or '.join(PROGRAMS)} binary in the project"
+            else:
+                status, detail = judge(case, binary, mode)
+            results.append({"name": case["name"] + suffix, "status": status, "detail": detail})
+    passed = sum(r["status"] == "pass" for r in results)
+    root_skips = sum(r["status"] == "skip" for r in results)
+    skipped = out_of_scope + root_skips
+    failed = len(results) - passed - root_skips
+    if report:
+        report.write_text(json.dumps({"passed": passed, "failed": failed, "skipped": skipped,
+                                      "cases": results}, indent=1))
+    print(f"{passed}/{passed + failed} passed"
+          + (f" ({skipped} skipped: out of scope for {program} or needing a non-root user)" if skipped else ""))
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

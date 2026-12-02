@@ -18,26 +18,28 @@ within the same lineage. Internal algorithms and helper structure remain indepen
 
 Counts are cumulative executed cases at successive checkpoints (sort includes
 stdin delivery variants). Rust/Python suite directories are thin descriptors;
-all three languages resolve the corresponding `tests/c-UTILITY-test-suite` as
+all three languages resolve the corresponding `coreutils/UTILITY/testcases` (public
+corpus `visible/cases.json.gz`, held-out `hidden/cases.json.gz`, runtime `harness/`) as
 the **single canonical corpus**, rather than maintaining separate expected answers.
+The same two corpora are the depth-mode regression suites (`visible/run`, `hidden/run`).
 
 | Language | Utility | Checkpoints | Manifest | Prompts | Suite/descriptor | Public | Held-out | Execution/status |
 |---|---|---|---|---|---|---|---|---|---|
-| C | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/c.json` | `coreutils/cp/prompts/c/` | `coreutils/cp/tests` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker GCC + jailed ELF; AMD64 passed |
-| C | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/manifests/c.json` | `coreutils/mv/prompts/c/` | `coreutils/mv/tests` | 34/37/52 | 34/37/52 | Docker GCC + jailed ELF; AMD64 passed |
-| C | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/manifests/c.json` | `coreutils/mkdir/prompts/c/` | `coreutils/mkdir/tests` | 28/51/150 | 6/12/25 | Docker GCC + jailed ELF; AMD64 passed |
-| C | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/manifests/c.json` | `coreutils/sort/prompts/c/` | `coreutils/sort/tests` | 14/20/25/60/83 | 6/10/13/26/37 | Docker GCC + jailed ELF; AMD64 passed |
-| C | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/manifests/c.json` | `coreutils/grep/prompts/c/` | `coreutils/grep/tests` | 32/40/50/65/82 | 6/11/14/20/29 | Docker GCC + jailed ELF adapter validated; no candidate trace |
-| Rust | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/rust.json` | `coreutils/cp/prompts/rust/` | `coreutils/cp/tests` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker rustc + jailed ELF; AMD64 passed |
-| Rust | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/manifests/rust.json` | `coreutils/mv/prompts/rust/` | `coreutils/mv/tests` | 34/37/52 | 34/37/52 | Docker rustc + jailed ELF; AMD64 passed |
-| Rust | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/manifests/rust.json` | `coreutils/mkdir/prompts/rust/` | `coreutils/mkdir/tests` | 28/51/150 | 6/12/25 | Docker rustc + jailed ELF; AMD64 passed |
-| Rust | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/manifests/rust.json` | `coreutils/sort/prompts/rust/` | `coreutils/sort/tests` | 14/20/25/60/83 | 6/10/13/26/37 | Docker rustc + jailed ELF; AMD64 passed |
-| Rust | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/manifests/rust.json` | `coreutils/grep/prompts/rust/` | `coreutils/grep/tests` | 32/40/50/65/82 | 6/11/14/20/29 | Docker rustc + jailed ELF adapter validated; no candidate trace |
-| Python | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/manifests/py.json` | `coreutils/cp/prompts/py/` | `coreutils/cp/tests` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker syntax check + jailed Python; AMD64 passed |
-| Python | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/manifests/py.json` | `coreutils/mv/prompts/py/` | `coreutils/mv/tests` | 34/37/52 | 34/37/52 | Docker syntax check + jailed Python; AMD64 passed |
-| Python | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/manifests/py.json` | `coreutils/mkdir/prompts/py/` | `coreutils/mkdir/tests` | 28/51/150 | 6/12/25 | Docker syntax check + jailed Python; AMD64 passed |
-| Python | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/manifests/py.json` | `coreutils/sort/prompts/py/` | `coreutils/sort/tests` | 14/20/25/60/83 | 6/10/13/26/37 | Docker syntax check + jailed Python; AMD64 passed |
-| Python | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/manifests/py.json` | `coreutils/grep/prompts/py/` | `coreutils/grep/tests` | 32/40/50/65/82 | 6/11/14/20/29 | Docker syntax + jailed Python adapter validated; no candidate trace |
+| C | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/lineage/manifests/c.json` | `coreutils/cp/lineage/prompts/c/` | `coreutils/cp/testcases` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker GCC + jailed ELF; AMD64 passed |
+| C | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/lineage/manifests/c.json` | `coreutils/mv/lineage/prompts/c/` | `coreutils/mv/testcases` | 154/175/230 (1296 total) | 154/175/230 (1296 total) | Docker GCC + jailed ELF; AMD64 passed |
+| C | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/lineage/manifests/c.json` | `coreutils/mkdir/lineage/prompts/c/` | `coreutils/mkdir/testcases` | 140/279/729 (980 total) | 118/240/604 (855 total) | Docker GCC + jailed ELF; AMD64 passed |
+| C | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/lineage/manifests/c.json` | `coreutils/sort/lineage/prompts/c/` | `coreutils/sort/testcases` | 35/51/65/117/186 (1584 total) | 27/41/53/83/140 (1544 total) | Docker GCC + jailed ELF; AMD64 passed |
+| C | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/lineage/manifests/c.json` | `coreutils/grep/lineage/prompts/c/` | `coreutils/grep/testcases` | 58/74/91/128/150 (2575 total) | 32/45/55/83/97 (2516 total) | Docker GCC + jailed ELF adapter validated; no candidate trace |
+| Rust | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/lineage/manifests/rust.json` | `coreutils/cp/lineage/prompts/rust/` | `coreutils/cp/testcases` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker rustc + jailed ELF; AMD64 passed |
+| Rust | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/lineage/manifests/rust.json` | `coreutils/mv/lineage/prompts/rust/` | `coreutils/mv/testcases` | 154/175/230 (1296 total) | 154/175/230 (1296 total) | Docker rustc + jailed ELF; AMD64 passed |
+| Rust | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/lineage/manifests/rust.json` | `coreutils/mkdir/lineage/prompts/rust/` | `coreutils/mkdir/testcases` | 140/279/729 (980 total) | 118/240/604 (855 total) | Docker rustc + jailed ELF; AMD64 passed |
+| Rust | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/lineage/manifests/rust.json` | `coreutils/sort/lineage/prompts/rust/` | `coreutils/sort/testcases` | 35/51/65/117/186 (1584 total) | 27/41/53/83/140 (1544 total) | Docker rustc + jailed ELF; AMD64 passed |
+| Rust | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/lineage/manifests/rust.json` | `coreutils/grep/lineage/prompts/rust/` | `coreutils/grep/testcases` | 58/74/91/128/150 (2575 total) | 32/45/55/83/97 (2516 total) | Docker rustc + jailed ELF adapter validated; no candidate trace |
+| Python | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/lineage/manifests/py.json` | `coreutils/cp/lineage/prompts/py/` | `coreutils/cp/testcases` | 148/172/209/306 (979 total) | 148/172/209/306 (979 total) | Docker syntax check + jailed Python; AMD64 passed |
+| Python | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/lineage/manifests/py.json` | `coreutils/mv/lineage/prompts/py/` | `coreutils/mv/testcases` | 154/175/230 (1296 total) | 154/175/230 (1296 total) | Docker syntax check + jailed Python; AMD64 passed |
+| Python | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/lineage/manifests/py.json` | `coreutils/mkdir/lineage/prompts/py/` | `coreutils/mkdir/testcases` | 140/279/729 (980 total) | 118/240/604 (855 total) | Docker syntax check + jailed Python; AMD64 passed |
+| Python | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/lineage/manifests/py.json` | `coreutils/sort/lineage/prompts/py/` | `coreutils/sort/testcases` | 35/51/65/117/186 (1584 total) | 27/41/53/83/140 (1544 total) | Docker syntax check + jailed Python; AMD64 passed |
+| Python | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/lineage/manifests/py.json` | `coreutils/grep/lineage/prompts/py/` | `coreutils/grep/testcases` | 58/74/91/128/150 (2575 total) | 32/45/55/83/97 (2516 total) | Docker syntax + jailed Python adapter validated; no candidate trace |
 
 The preserved [resolved matrix](linux-utilities-static-report.json) records the
 original 12 configurations; grep declarations and current fingerprints are in
@@ -170,16 +172,24 @@ no ARM64 result.
 
 To re-check the frozen corpora against the oracle (trusted inputs only, never a
 candidate), run the corpus validator inside the oracle image with a fresh output
-directory:
+directory. `/tmp` must allow exec (sort's `--compress-program` cases run a script
+from the fixture), and the validator checks the architecture and image ID it is given:
 
 ```bash
 mkdir oracle-check-new
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --tmpfs /tmp --tmpfs /home/benchmark -v "$PWD:/work:ro" -v "$PWD/oracle-check-new:/output" \
+  --tmpfs /tmp:exec,size=2g --tmpfs /home/benchmark -v "$PWD:/work:ro" -v "$PWD/oracle-check-new:/output" \
+  -e BENCHMARK_ARCH=x86_64 -e BENCHMARK_IMAGE_ID="$(docker image inspect -f '{{.Id}}' agentic-linux-utilities)" \
   agentic-linux-utilities python3 src/harness/linux_benchmark.py validate \
   --utility c-cp --utility c-mv --utility c-mkdir --utility c-sort --utility c-grep \
   --output /output/validated
 ```
+
+Each `validated/c-UTILITY/` has the layout of `coreutils/UTILITY/testcases/`:
+`visible/cases.json.gz` and `hidden/cases.json.gz` must equal the committed corpora
+byte for byte (`cmp`), and `harness/MANIFEST.json` and `harness/validation.json`
+replace their committed counterparts after a deliberate refreeze. GNU grep is not in
+the coreutils image: validate `c-grep` alone in `agentic-grep-oracle:latest`.
 
 See [the original 12-configuration delivery report](linux-utilities-report.md)
 for the preserved prior evidence and the [grep extension addendum](linux-utilities-grep-addendum.md)

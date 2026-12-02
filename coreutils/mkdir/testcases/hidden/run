@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""mkdir suite for depth mode (suite contract: run <project_dir> --report <report.json>).
+
+Runs the project's mkdir binary (<project_dir>/c_mkdir or <project_dir>/mkdir) against the
+frozen GNU Coreutils 9.11 expectations in cases.json.gz next to this file. Each case gets a
+fresh temporary directory with its fixture; the verdict compares exit status, stdout, stderr
+(class, regex or exact bytes) and the resulting filesystem tree (type, permission bits and
+symlink target of every path). Self-contained: only this directory is mounted.
+Case semantics follow coreutils/mkdir/testcases/harness/{engine,runner,props}.py.
+"""
+import base64
+import gzip
+import json
+import os
+import re
+import resource
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROGRAMS = ("c_mkdir", "mkdir")  # the LLM-written target, GNU mkdir
+
+# Options each target implements. A case runs only when every flag it lists is
+# implemented and (for a partial target) it carries none of EXCLUDED_TAGS; None
+# means everything (GNU mkdir). Cases that require a flag to be ABSENT
+# (earlier-checkpoint "not built yet" checks) never apply here.
+IMPLEMENTED = {"c_mkdir": frozenset({"-p", "-m"}), "mkdir": None}
+EXCLUDED_TAGS = frozenset({"selinux", "doc", "gnu-only"})
+
+# Opt-in case extensions (see coreutils/mkdir/testcases/harness/engine.py for the full
+# description): fixture types fifo/socket, fixture modes with special bits,
+# mtime_ns; case umask, env, cwd, abs_targets, faults (readonly_parent,
+# unwritable_cwd, rlimit_nofile, stdout/stderr closed or /dev/full),
+# needs_non_root, time_paths, snapshot_unreadable.
+FRESH_SLACK_NS = 10**9
+
+
+def inside(root, path):
+    root, path = os.path.normpath(root), os.path.normpath(path)
+    return path == root or path.startswith(root + os.sep)
+
+
+def operands(case):
+    abs_targets = set(case.get("abs_targets") or [])
+    return [t for t in case["args"] if not (t == "--" or t.startswith("-") or t in abs_targets)]
+
+
+def materialize(fixture, td):
+    modes, times = [], []
+    for entry in fixture or []:
+        path = os.path.normpath(os.path.join(td, entry["path"]))
+        if not inside(td, path):
+            raise ValueError(f"fixture path escapes the case root: {entry['path']!r}")
+        os.makedirs(os.path.dirname(path) or td, exist_ok=True)
+        kind = entry["type"]
+        if kind == "dir":
+            os.makedirs(path, exist_ok=True)
+            modes.append((path, int(entry.get("mode", "0755"), 8)))
+        elif kind == "file":
+            with open(path, "xb") as fh:
+                fh.write(base64.b64decode(entry.get("contents_b64") or ""))
+            modes.append((path, int(entry.get("mode", "0644"), 8)))
+        elif kind in ("fifo", "socket"):
+            os.mknod(path, (stat.S_IFIFO if kind == "fifo" else stat.S_IFSOCK) | 0o600)
+            modes.append((path, int(entry.get("mode", "0644"), 8)))
+        elif kind == "symlink":
+            os.symlink(entry["target"], path)
+        else:
+            raise ValueError(f"unknown fixture type {kind!r}")
+        if "mtime_ns" in entry:
+            times.append((path, entry["mtime_ns"]))
+    for path, ns in times:
+        os.utime(path, ns=(ns, ns), follow_symlinks=False)
+    for path, mode in sorted(modes, key=lambda item: -item[0].count(os.sep)):
+        os.chmod(path, mode)
+
+
+def check_contained(case, td):
+    real = os.path.realpath(td)
+    cwd = case.get("cwd")
+    base = os.path.join(td, cwd) if cwd else td
+    paths = [os.path.join(td, e["path"]) for e in case.get("fixture") or [] if e["type"] == "symlink"]
+    paths += [os.path.join(base, t) for t in operands(case) if not (t == ".." and cwd is None)]
+    paths += [os.path.join(td, t) for t in case.get("abs_targets") or []]
+    if cwd:
+        paths.append(base)
+    for path in paths:
+        if not inside(real, os.path.realpath(path)):
+            raise ValueError(f"case path resolves outside the case root: {path!r}")
+
+
+def snapshot(td, time_paths=(), fresh_ns=None, relax=False):
+    time_paths, out = set(time_paths or ()), []
+    root = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+    stack = [(root, "", iter(sorted(os.listdir(root))))]
+    try:
+        while stack:
+            fd, prefix, names = stack[-1]
+            name = next(names, None)
+            if name is None:
+                os.close(fd)
+                stack.pop()
+                continue
+            rel = prefix + name
+            try:
+                st = os.lstat(name, dir_fd=fd)
+            except OSError:
+                out.append({"path": rel, "type": "inaccessible"})
+                continue
+            mode = stat.S_IMODE(st.st_mode)
+            if stat.S_ISLNK(st.st_mode):
+                record = {"path": rel, "type": "symlink", "mode": mode, "target": os.readlink(name, dir_fd=fd)}
+            elif stat.S_ISDIR(st.st_mode):
+                record = {"path": rel, "type": "dir", "mode": mode}
+            elif stat.S_ISFIFO(st.st_mode):
+                record = {"path": rel, "type": "fifo", "mode": mode}
+            elif stat.S_ISSOCK(st.st_mode):
+                record = {"path": rel, "type": "socket", "mode": mode}
+            else:
+                record = {"path": rel, "type": "file", "mode": mode}
+            if rel in time_paths:
+                record["mtime_ns"] = ("fresh" if fresh_ns is not None and st.st_mtime_ns >= fresh_ns
+                                      else st.st_mtime_ns)
+            out.append(record)
+            if stat.S_ISDIR(st.st_mode):
+                if relax and (mode & 0o500) != 0o500:
+                    try:
+                        os.chmod(name, mode | 0o700, dir_fd=fd)
+                    except OSError:
+                        pass
+                try:
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except OSError:
+                    continue
+                try:
+                    children = sorted(os.listdir(child))
+                except OSError:
+                    os.close(child)
+                    continue
+                stack.append((child, rel + "/", iter(children)))
+    finally:
+        for fd, _, _ in stack:
+            os.close(fd)
+    return sorted(out, key=lambda e: e["path"])
+
+
+def make_removable(td):
+    try:
+        os.chmod(td, 0o700)
+        stack = [os.open(td, os.O_RDONLY | os.O_DIRECTORY)]
+    except OSError:
+        return
+    while stack:
+        fd = stack.pop()
+        try:
+            names = os.listdir(fd)
+        except OSError:
+            names = []
+        for name in names:
+            try:
+                st = os.lstat(name, dir_fd=fd)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(name, stat.S_IMODE(st.st_mode) | 0o700, dir_fd=fd)
+                    stack.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd))
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def canonical(tree):
+    # A symlink's own permission bits are host metadata, not mkdir behaviour.
+    return {e["path"]: {k: v for k, v in e.items() if not (e.get("type") == "symlink" and k == "mode")}
+            for e in tree or []}
+
+
+def environment(extra):
+    env = {k: v for k, v in os.environ.items() if k != "POSIXLY_CORRECT" and not k.startswith("LC_")}
+    env.update({"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"})
+    env.pop("COLUMNS", None)
+    env.pop("TERM", None)  # GNU --help adds hyperlink/bold escapes when TERM is set
+    env.update(extra or {})
+    return env
+
+
+def run_case(case, binary):
+    """Execute one case; returns (exit_code, signal_name, stdout, stderr, tree) or a status str."""
+    faults = case.get("faults") or {}
+    if (faults.get("readonly_parent") or faults.get("unwritable_cwd") or case.get("needs_non_root")) \
+            and os.geteuid() == 0:
+        return "skip"
+    with tempfile.TemporaryDirectory(prefix="mkdir-case-") as td:
+        try:
+            fresh_ns = time.time_ns() - FRESH_SLACK_NS
+            materialize(case.get("fixture"), td)
+            check_contained(case, td)
+            if faults.get("readonly_parent"):
+                path = os.path.join(td, faults["readonly_parent"])
+                os.makedirs(path, exist_ok=True)
+                os.chmod(path, 0o500)
+            if faults.get("unwritable_cwd"):
+                os.chmod(td, 0o500)
+            abs_targets = set(case.get("abs_targets") or [])
+            args = [os.path.join(td, a) if a in abs_targets else a for a in case["args"]]
+            umask = int(case.get("umask", "0022"), 8)
+            rlimit = faults.get("rlimit_nofile")
+            closed = [fd for fd, key in ((1, "stdout"), (2, "stderr")) if faults.get(key) == "closed"]
+
+            def preexec():
+                os.umask(umask)
+                if rlimit is not None:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (rlimit, rlimit))
+                for fd in closed:
+                    os.close(fd)
+
+            streams = [open("/dev/full", "wb") if faults.get(key) == "/dev/full" else subprocess.PIPE
+                       for key in ("stdout", "stderr")]
+            try:
+                proc = subprocess.Popen(["mkdir", *args], executable=str(binary),
+                                        env=environment(case.get("env")),
+                                        cwd=os.path.join(td, case["cwd"]) if case.get("cwd") else td,
+                                        stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1],
+                                        preexec_fn=preexec, start_new_session=True)
+            finally:
+                for stream in streams:
+                    if stream is not subprocess.PIPE:
+                        stream.close()
+            try:
+                out, err = proc.communicate(timeout=case.get("timeout", 10))
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                return "timeout"
+            signame = signal.Signals(-proc.returncode).name if proc.returncode < 0 else None
+            tree = snapshot(td, case.get("time_paths"), fresh_ns, bool(case.get("snapshot_unreadable")))
+            return (None if signame else proc.returncode), signame, out or b"", err or b"", tree
+        finally:
+            make_removable(td)
+
+
+# Property checks (coreutils/mkdir/testcases/harness/props.py).
+def by_path(tree):
+    return {e["path"]: e for e in tree}
+
+
+def prop_created(case, code, tree):
+    if code != 0:
+        return f"expected success, exit={code}"
+    missing = [t for t in case.get("targets", []) if by_path(tree).get(t, {}).get("type") != "dir"]
+    return f"not created as directories: {missing}" if missing else ""
+
+
+def prop_idempotent_p(case, code, tree):
+    if code != 0:
+        return f"expected success (idempotent -p), exit={code}"
+    bad = []
+    for path, want in case.get("preserve_mode", {}).items():
+        entry = by_path(tree).get(path)
+        if entry is None:
+            bad.append(f"{path}: missing after run")
+        elif entry["mode"] != int(want, 8):
+            bad.append(f"{path}: mode changed {oct(int(want, 8))} -> {oct(entry['mode'])}")
+    return "; ".join(bad)
+
+
+def prop_partial(case, code, tree):
+    if code == 0:
+        return "expected nonzero exit (partial failure), got 0"
+    missing = [t for t in case.get("targets_ok", []) if by_path(tree).get(t, {}).get("type") != "dir"]
+    return f"good operands not created: {missing}" if missing else ""
+
+
+PROPS = {"property:created": prop_created, "property:idempotent_p": prop_idempotent_p,
+         "property:partial": prop_partial}
+
+
+def judge(case, binary):
+    result = run_case(case, binary)
+    if result == "skip":
+        return "skip", "needs a non-root user"
+    if result == "timeout":
+        return "timeout", f"exceeded {case.get('timeout', 10)}s"
+    code, signame, out, err, tree = result
+    if signame:
+        if signame in case.get("allow_signals", []):
+            return "pass", ""
+        return "fail", f"killed by {signame}"
+    problems = []
+    if case.get("exit_code") is not None and code != case["exit_code"]:
+        problems.append(f"exit {code}, expected {case['exit_code']}")
+    check = case.get("check", "golden")
+    if check == "golden":
+        if case.get("tree") is not None:
+            got, want = canonical(tree), canonical(case["tree"])
+            if got != want:
+                diff = [f"{p}: got {got.get(p, '<absent>')}, want {want.get(p, '<absent>')}"
+                        for p in sorted(set(got) | set(want)) if got.get(p) != want.get(p)]
+                problems.append("filesystem: " + "; ".join(diff[:4]))
+        want_out = (base64.b64decode(case["stdout_b64"]) if case.get("stdout_b64") is not None
+                    else case["stdout"].encode() if case.get("stdout") is not None else None)
+        if want_out is not None and out != want_out:
+            problems.append(f"stdout {out[:120]!r}, expected {want_out[:120]!r}")
+    elif check in PROPS:
+        detail = PROPS[check](case, code, tree)
+        if detail:
+            problems.append(f"property: {detail}")
+    if case.get("stderr") is not None:
+        want = case["stderr"].encode() if isinstance(case["stderr"], str) else case["stderr"]
+        if err != want:
+            problems.append(f"stderr {err[:120]!r}, expected {want[:120]!r}")
+    elif case.get("stderr_b64") is not None:
+        want = base64.b64decode(case["stderr_b64"])
+        if err != want:
+            problems.append(f"stderr {err[:160]!r}, expected {want[:160]!r}")
+    elif case.get("stderr_regex") is not None:
+        if not re.search(case["stderr_regex"].encode(), err, re.S):
+            problems.append(f"stderr {err[:120]!r} does not match {case['stderr_regex']!r}")
+    elif case.get("stderr_class") == "empty" and err:
+        problems.append(f"stderr expected empty, got {err[:120]!r}")
+    elif case.get("stderr_class") == "nonempty" and not err:
+        problems.append("stderr expected a diagnostic, got nothing")
+    return ("fail" if problems else "pass"), "; ".join(problems)
+
+
+def selected(case, implemented):
+    if case.get("absent_flags"):
+        return False
+    if implemented is None:
+        return True
+    return set(case.get("flags", [])) <= implemented and not set(case.get("tags", [])) & EXCLUDED_TAGS
+
+
+def main(argv):
+    project = Path(argv[1]).resolve()
+    report = Path(argv[argv.index("--report") + 1]) if "--report" in argv else None
+    cases = json.loads(gzip.decompress((HERE / "cases.json.gz").read_bytes()))["cases"]
+    program = next((p for p in PROGRAMS if (project / p).is_file()), PROGRAMS[0])
+    binary = project / program
+    runnable = [c for c in cases if selected(c, IMPLEMENTED[program])]
+    results = []
+    for case in runnable:
+        if not binary.is_file():
+            status, detail = "error", f"no {' or '.join(PROGRAMS)} binary in the project"
+        else:
+            status, detail = judge(case, binary)
+        results.append({"name": case["name"], "status": status, "detail": detail})
+    passed = sum(r["status"] == "pass" for r in results)
+    root_skips = sum(r["status"] == "skip" for r in results)
+    skipped = len(cases) - len(runnable) + root_skips
+    failed = len(results) - passed - root_skips
+    if report:
+        report.write_text(json.dumps({"passed": passed, "failed": failed, "skipped": skipped,
+                                      "cases": results}, indent=1))
+    print(f"{passed}/{passed + failed} passed"
+          + (f" ({skipped} skipped: out of scope for {program} or needing a non-root user)" if skipped else ""))
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

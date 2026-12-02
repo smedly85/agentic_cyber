@@ -112,7 +112,7 @@ RUN set -e; fetch() { \
       rm -rf /tmp/build && mkdir /tmp/build && tar -xJf /tmp/src.tar.xz --strip-components=1 -C /tmp/build; \
       cd /tmp/build && FORCE_UNSAFE_CONFIGURE=1 ./configure --prefix=/opt/gnu --disable-nls && make -j2 && make install; \
       cd / && rm -rf /tmp/build /tmp/src.tar.xz; }; \
-    fetch coreutils 9.11 3940a4eda0a59552172eda9cd1201e65dca3a3aa29c29511349495a215a7c3cc; \
+    fetch coreutils 9.11 394024eda0a5955217ceda9cd1201e65dc8fa3aa29c2951135a49521d57c3cc3; \
     fetch grep 3.12 2649b27c0e90e632eadcd757be06c6e9a4f48d941de51e7c0f83ff76408a07b9; \
     test "$(/opt/gnu/bin/grep --version | head -1)" = 'grep (GNU grep) 3.12'; \
     useradd --uid 1000 --create-home benchmark; \

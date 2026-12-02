@@ -29,7 +29,7 @@ Contract
 
 Source of truth
 ---------------
-`coreutils/<utility>/manifests/<language>.json`. The allowed set at a checkpoint is that
+`coreutils/<utility>/lineage/manifests/<language>.json`. The allowed set at a checkpoint is that
 checkpoint's cumulative `implemented_flags`; the forbidden set is every flag the
 manifest introduces later. Each flag is probed under every spelling the
 manifest's `flag_aliases` declares for it -- short and long -- so a future

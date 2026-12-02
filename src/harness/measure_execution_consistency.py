@@ -89,7 +89,7 @@ sys.path.insert(0, str(REPO / "src" / "harness"))
 from analysis import diversity_metrics  # noqa: E402
 from analysis import execution_metrics  # noqa: E402
 from reference_generators import heldout_contract  # noqa: E402
-from linux_utilities_catalog import suite_root as catalog_suite_root  # noqa: E402
+from linux_utilities_catalog import suite_root as catalog_suite_root, visible_suite_files as catalog_visible_suite_files  # noqa: E402
 
 SCHEMA_VERSION = 3
 
@@ -166,7 +166,7 @@ def utility_from_source_path(source_path: str) -> str:
 def implemented_flags(feature_test_command: str) -> list[str]:
     """The checkpoint's cumulative flag list, out of its recorded judge call.
 
-    The command's shape is fixed by `coreutils/<utility>/manifests/<language>.json`:
+    The command's shape is fixed by `coreutils/<utility>/lineage/manifests/<language>.json`:
     `<judge script> <candidate binary> [FLAG...]`. Everything after the binary
     token is a flag, so the checkpoint's scope is recoverable without consulting
     the manifest -- which matters, because the manifest describes the ladder
@@ -407,18 +407,15 @@ def cluster_label(row: Mapping[str, str], column: str) -> str | None:
 def visible_suite_files(suite_root: Path) -> list[Path]:
     """Every frozen suite file the checkpoint's visible pass would run.
 
+    For a coreutils suite that is `testcases/visible/cases.json.gz` beside the
+    runtime directory (see linux_utilities_catalog.visible_suite_files).
     `MANIFEST.json` describes how the goldens were frozen and holds no cases,
     exactly as `judge_candidate.sh` excludes it.
     """
-    files = sorted(
-        path
-        for pattern in ("*.json", "*.json.gz")
-        for path in (suite_root / "suites").glob(pattern)
-        if path.name != "MANIFEST.json"
-    )
+    files = [path for _, path in catalog_visible_suite_files(suite_root)]
     if not files:
         raise SystemExit(
-            f"measure_execution_consistency: no suite files under {suite_root / 'suites'}"
+            f"measure_execution_consistency: no public corpus for {suite_root}"
         )
     return files
 
@@ -910,7 +907,11 @@ def build_summary(
         "implemented_flags": list(flags),
         "candidate_binary": binary_relative_path,
         "heldout_corpus": str(heldout_corpus),
-        "visible_suite_files": [path.name for path in visible_corpora],
+        # Named as the agent's bundle names them (suites/<name>), whatever the host path.
+        "visible_suite_files": [
+            name for name, path in catalog_visible_suite_files(catalog_suite_root(REPO, utility))
+            if path in visible_corpora
+        ] or [path.name for path in visible_corpora],
         "population": {
             "selection_basis": experiment.get(
                 "population_selection_basis", "overall_success"

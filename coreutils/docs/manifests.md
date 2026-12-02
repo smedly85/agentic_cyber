@@ -1,7 +1,7 @@
 # Utility manifests
 
-One JSON file per selector, at `coreutils/<utility>/manifests/<language>.json`
-(`--utility c-sort` reads `coreutils/sort/manifests/c.json`).
+One JSON file per selector, at `coreutils/<utility>/lineage/manifests/<language>.json`
+(`--utility c-sort` reads `coreutils/sort/lineage/manifests/c.json`).
 `src/harness/run_lineage_experiment.sh` reads it and turns it into an ordered sequence of
 `src/harness/run_experiment.sh` invocations — one per checkpoint — so no utility
 detail is hardcoded in the controller.
@@ -18,9 +18,10 @@ were removed in the repository restructure; they remain in git history.)
 
 `prompt` is a repo-relative host path. `source_path`, `executable_path`,
 `test_dir` and `judge` describe the agent's working directory. The harness
-builds a per-checkpoint test bundle from the shared suite
-`coreutils/<utility>/tests/` plus the judge `coreutils/<utility>/judges/<language>.sh`
-and places it at `test_dir` (e.g. `tests/c-sort-test-suite/`), so the judge
+builds a per-checkpoint test bundle from the shared regression cases in
+`coreutils/<utility>/testcases/` (runtime files from `harness/`, the public corpus
+`visible/cases.json.gz` shipped as `suites/linux.json.gz`; never `gen/` or `hidden/`)
+plus the judge `coreutils/<utility>/lineage/judges/<language>.sh` and places it at `test_dir` (e.g. `tests/c-sort-test-suite/`), so the judge
 command `tests/c-sort-test-suite/judge_candidate.sh build/c_sort` works there.
 
 ## Schema

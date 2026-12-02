@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# Run the unit tests and regression cases of any GNU utility that uses the standard
+# layout under coreutils/<util>/:
+#   gnu/                       vendored GNU source with a Makefile that builds ./<util>
+#   testcases/harness/unit/    unit-test build (make test / make coverage): unit.h,
+#                              helpers, Makefile; the tests themselves are in
+#   testcases/visible/unit/    (and testcases/hidden/unit/ when present)
+#   testcases/visible/run      public regression cases (cases.json.gz) and their runner
+#   testcases/hidden/run       held-out regression cases and their runner
+# Everything runs in Docker as a normal user, with a tmpfs /tmp and no network.
+# Run `coreutils/run-tests help` for usage.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(dirname "$HERE")
+AGENT_IMAGE=${AGENT_IMAGE:-agent-c}
+ORACLE_IMAGE_DEFAULT=agentic-linux-utilities:latest
+LOCK="$REPO/coreutils/images.lock.json"
+OUT_ROOT=${RUN_TESTS_OUT:-$REPO/runs/run-tests}
+
+usage() {
+  cat <<'EOF'
+usage: coreutils/run-tests list
+       coreutils/run-tests <util> build
+       coreutils/run-tests <util> unit [T='glob'] [SET=visible|hidden] [--project DIR] [-v]
+       coreutils/run-tests <util> coverage [T='glob'] [SET=visible|hidden] [--project DIR]
+       coreutils/run-tests <util> regression [--heldout|--all] [--project DIR | --oracle] [-v]
+       coreutils/run-tests <util> all [-v]
+
+  list         utilities with the standard layout (a gnu/ directory) and what each has
+  build        build the vendored GNU binary (a copy of gnu/, built in agent-c)
+  unit         function-level unit tests (make test in testcases/harness/unit, which
+               builds testcases/visible/unit and testcases/hidden/unit; then make shared
+               when the unit Makefile has that target)
+  coverage     unit tests with per-function line coverage (make coverage; includes
+               the shared tests when the Makefile merges them)
+  regression   judge a binary on the public cases (default), --heldout or --all;
+               default binary: the vendored GNU build
+  all          build, unit, coverage and regression --all
+
+options:
+  T='glob'       unit/coverage: only the matching test files, e.g. T='test_savewd_*.c'
+                 (any other VAR=value is passed to make as well, e.g. SET=visible or
+                 SET=hidden for one set of unit tests); unit and coverage then skip the
+                 shared tests
+  --no-shared    unit: skip `make shared` (tests another utility's unit directory runs
+                 against this one's tree, e.g. cp's copy-layer tests on mv; run when the
+                 Makefile has a `shared` target)
+  --no-group     run without a supplementary group (by default the container user also
+                 gets one, RUN_TESTS_GROUP, so the tests that chown to a second group run)
+  --project DIR  unit/coverage: run the unit tests against another source tree (PROJECT=)
+                 regression: a directory holding <util> or c_<util>; a directory with a
+                 Makefile and no binary is built first (in a copy)
+  --oracle       regression: judge /opt/gnu/bin/<util> in the oracle image (see ORACLE_IMAGE)
+  --image IMG    image for regression with --project (default: agent-c)
+  --root         run the tests as root instead of the calling user (mkdir: permission-
+                 denial tests then SKIP and root-only ownership tests run; cp's unit
+                 tests assume a normal user, and 18 of them fail as root, so --root
+                 implies --no-shared)
+  -v             show every PASS line / every failing case
+
+environment: AGENT_IMAGE (agent-c), ORACLE_IMAGE (default: the lock's "<util>_oracle_image",
+             e.g. agentic-grep-oracle:latest for grep, else agentic-linux-utilities:latest),
+             RUN_TESTS_OUT (runs/run-tests: builds and JSON reports),
+             RUN_TESTS_GROUP (supplementary gid for unit/coverage; default: the caller's
+             first supplementary group, else primary gid + 1)
+exit status: 0 when everything selected passed, 1 on test failures, 2 on usage or setup errors
+EOF
+}
+
+die() { echo "run-tests: $*" >&2; exit 2; }
+note() { echo "== $*"; }
+
+SUMMARY=()
+add_summary() { SUMMARY+=("$1"); }
+print_summary() {
+  [ ${#SUMMARY[@]} -gt 0 ] || return 0
+  echo
+  echo "== summary"
+  printf '  %s\n' "${SUMMARY[@]}"
+}
+
+USER_FLAG="$(id -u):$(id -g)"
+# A supplementary group for unit/coverage: some tests chown to a second group and SKIP
+# without one. Any gid works inside the container; it only has to differ from the primary.
+default_group() {
+  local g
+  for g in $(id -G); do [ "$g" != "$(id -g)" ] && { echo "$g"; return; }; done
+  echo $(( $(id -g) + 1 ))
+}
+GROUP_ADD=${RUN_TESTS_GROUP:-$(default_group)}
+docker_run() {  # docker_run <image> <docker args...> -- <command...>
+  local image=$1; shift
+  local args=()
+  while [ $# -gt 0 ] && [ "$1" != "--" ]; do args+=("$1"); shift; done
+  shift
+  docker run --rm --network none --tmpfs /tmp:exec,size=2g --user "$USER_FLAG" -e HOME=/tmp \
+    "${args[@]}" "$image" "$@"
+}
+
+ensure_agent_image() {
+  if ! docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1; then
+    [ "$AGENT_IMAGE" = agent-c ] || die "image $AGENT_IMAGE not found"
+    note "building the agent-c image (once)"
+    docker build -f "$REPO/docker/Dockerfile" --target agent-c -t agent-c "$REPO/src"
+  fi
+}
+
+# The oracle image for <util>: $ORACLE_IMAGE if set, else the lock's "<util>_oracle_image"
+# (GNU grep is not part of coreutils and has its own oracle image), else the coreutils oracle.
+oracle_image_for() {
+  if [ -n "${ORACLE_IMAGE:-}" ]; then echo "$ORACLE_IMAGE"; return; fi
+  local image=""
+  if [ -f "$LOCK" ] && command -v python3 >/dev/null; then
+    image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2] + "_oracle_image", ""))' \
+      "$LOCK" "$1" 2>/dev/null || true)
+  fi
+  # A lock entry pinned by registry digest only (name@sha256:...) is not a local tag.
+  case $image in ""|*@*) echo "$ORACLE_IMAGE_DEFAULT";; *) echo "$image";; esac
+}
+
+ensure_oracle_image() {
+  docker image inspect "$ORACLE_IMAGE" >/dev/null 2>&1 ||
+    die "oracle image $ORACLE_IMAGE not found (see coreutils/docs/benchmark.md for building it)"
+}
+
+# ---------------------------------------------------------------- layout
+has_gnu() { [ -f "$HERE/$1/gnu/Makefile" ]; }
+has_unit() { [ -f "$HERE/$1/testcases/harness/unit/Makefile" ]; }
+has_shared() { grep -q '^shared:' "$HERE/$1/testcases/harness/unit/Makefile"; }
+has_suite() { [ -f "$HERE/$1/testcases/$2/run" ] && [ -f "$HERE/$1/testcases/$2/cases.json.gz" ]; }
+
+require_layout() {
+  local util=$1 what=$2
+  [ -d "$HERE/$util" ] || die "no such utility: coreutils/$util (try: coreutils/run-tests list)"
+  case $what in
+    gnu) has_gnu "$util" || die "coreutils/$util/gnu/Makefile is missing (no vendored GNU source yet)";;
+    unit) has_unit "$util" || die "coreutils/$util/testcases/harness/unit/Makefile is missing (no unit tests yet)";;
+    visible|hidden) has_suite "$util" "$what" ||
+      die "coreutils/$util/testcases/$what/{run,cases.json.gz} is missing (no regression suite yet)";;
+  esac
+}
+
+case_count() {  # number of cases in a cases.json.gz
+  python3 -c 'import gzip,json,sys; print(len(json.loads(gzip.open(sys.argv[1]).read())["cases"]))' "$1" 2>/dev/null || echo "?"
+}
+
+cmd_list() {
+  printf '%-8s %-6s %-22s %-9s %-9s\n' utility gnu "unit tests" public held-out
+  local d util gnu unit pub hid files set
+  for d in "$HERE"/*/; do
+    util=$(basename "$d")
+    # Only utility directories (coreutils/docs, coreutils/lineage are not).
+    [ -d "$d/gnu" ] || continue
+    gnu=no; unit=-; pub=-; hid=-
+    has_gnu "$util" && gnu=yes
+    if has_unit "$util"; then
+      files=0
+      for set in visible hidden; do
+        [ -d "$d/testcases/$set/unit" ] || continue
+        files=$(( files + $(find "$d/testcases/$set/unit" -maxdepth 1 -name 'test_*.c' | wc -l) ))
+      done
+      unit="$files files"
+    fi
+    has_suite "$util" visible && pub=$(case_count "$d/testcases/visible/cases.json.gz")
+    has_suite "$util" hidden && hid=$(case_count "$d/testcases/hidden/cases.json.gz")
+    printf '%-8s %-6s %-22s %-9s %-9s\n' "$util" "$gnu" "$unit" "$pub" "$hid"
+  done
+}
+
+# ---------------------------------------------------------------- build
+# build_tree <source tree> <destination> <util>: copy the tree and run make in agent-c.
+build_tree() {
+  local src=$1 dest=$2 util=$3
+  ensure_agent_image
+  rm -rf "$dest"
+  mkdir -p "$dest"
+  cp -a "$src/." "$dest/"
+  # A copy keeps the vendored tree clean; drop stale objects copied with it.
+  docker_run "$AGENT_IMAGE" -v "$dest:/w" -w /w -- sh -c 'make -s clean >/dev/null 2>&1; make -s' >&2 ||
+    { echo "run-tests: build failed in $dest" >&2; return 1; }
+  [ -x "$dest/$util" ] || [ -x "$dest/c_$util" ] ||
+    { echo "run-tests: the build produced no $util binary in $dest" >&2; return 1; }
+}
+
+cmd_build() {
+  local util=$1
+  require_layout "$util" gnu
+  local dest="$OUT_ROOT/$util/gnu"
+  note "$util: building the vendored GNU source in a copy ($dest)"
+  if build_tree "$HERE/$util/gnu" "$dest" "$util"; then
+    local version
+    version=$(docker_run "$AGENT_IMAGE" -v "$dest:/w:ro" -- /w/"$util" --version 2>/dev/null | head -1 || true)
+    echo "built $dest/$util${version:+ ($version)}"
+    add_summary "build       PASS  $dest/$util${version:+ ($version)}"
+    BUILT="$dest"
+    return 0
+  fi
+  add_summary "build       FAIL"
+  return 1
+}
+
+# ---------------------------------------------------------------- unit / coverage
+UNIT_MAKEVARS=()
+UNIT_PROJECT=""
+VERBOSE=0
+NO_SHARED=0
+
+totals_of() {  # sum the "N passed, N failed, N xfailed, N skipped (N run)" lines of a log
+  LC_ALL=C sed 's/(//' "$1" | LC_ALL=C awk '/^[0-9]+ passed, [0-9]+ failed, [0-9]+ xfailed, [0-9]+ skipped/ {
+      p+=$1; f+=$3; x+=$5; s+=$7; r+=$9; n++ }
+    END { printf "%d run in %d files: %d passed, %d failed, %d xfailed, %d skipped\n", r, n, p, f, x, s }'
+}
+
+no_tests_ran() {  # no_tests_ran "<totals line>": true when the log had no test results
+  case $1 in "0 run in "*) echo "run-tests: no test ran; does T= match any test_*.c file?" >&2; return 0;; esac
+  return 1
+}
+
+run_unit_make() {  # run_unit_make <util> <target> <log>
+  local util=$1 target=$2 log=$3
+  ensure_agent_image
+  # Mount all of coreutils/, so the unit build reaches the test sets in ../../visible/unit
+  # and ../../hidden/unit and another utility's tests (mv's `make shared` builds cp's
+  # copy-layer tests from coreutils/cp/testcases/visible/unit).
+  local mounts=(-v "$HERE:/c:ro" -w "/c/$util/testcases/harness/unit")
+  if [ -n "$GROUP_ADD" ] && [ "$USER_FLAG" != 0:0 ]; then mounts+=(--group-add "$GROUP_ADD"); fi
+  local vars=("${UNIT_MAKEVARS[@]}")
+  if [ -n "$UNIT_PROJECT" ]; then
+    mounts+=(-v "$UNIT_PROJECT:/p:ro")
+    vars+=(PROJECT=/p)
+  fi
+  local rc=0
+  set +e
+  docker_run "$AGENT_IMAGE" "${mounts[@]}" -- make "$target" "${vars[@]}" >"$log" 2>&1
+  rc=$?
+  set -e
+  return $rc
+}
+
+show_log() {  # show_log <log> <rc>: everything (-v), or the test results that are not PASS
+  if [ "$VERBOSE" = 1 ]; then cat "$1"; return; fi
+  grep -aE '^(== |FAIL|XPASS|XFAIL|SKIP|[0-9]+ passed, |    )' "$1" || true
+  # A build or harness error leaves no per-file summary: show the end of the log.
+  if [ "$2" != 0 ] && ! grep -aqE '^(FAIL|XPASS) ' "$1"; then
+    echo "-- last lines of $1:"; tail -40 "$1"
+  fi
+}
+
+cmd_unit() {
+  local util=$1
+  require_layout "$util" unit
+  mkdir -p "$OUT_ROOT/$util"
+  local log="$OUT_ROOT/$util/unit.log" rc=0
+  note "$util: unit tests (make test ${UNIT_MAKEVARS[*]:-}${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
+  run_unit_make "$util" test "$log" || rc=$?
+  show_log "$log" "$rc"
+  local totals failed
+  totals=$(totals_of "$log")
+  failed=$(echo "$totals" | sed -n 's/.* \([0-9]*\) failed.*/\1/p')
+  echo "unit: $totals (log: $log)"
+  if [ $rc -eq 0 ] && no_tests_ran "$totals"; then
+    add_summary "unit        FAIL  no test ran (no test file matched ${UNIT_MAKEVARS[*]:-})"
+    return 1
+  fi
+  if [ $rc -ne 0 ] || [ "${failed:-1}" != 0 ]; then
+    add_summary "unit        FAIL  $totals"
+    return 1
+  fi
+  add_summary "unit        PASS  $totals"
+}
+
+cmd_shared() {  # `make shared`: another utility's unit tests built against this tree
+  local util=$1
+  mkdir -p "$OUT_ROOT/$util"
+  local log="$OUT_ROOT/$util/shared.log" rc=0
+  note "$util: shared unit tests (make shared${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
+  local saved=("${UNIT_MAKEVARS[@]}")
+  UNIT_MAKEVARS=(-j8)
+  run_unit_make "$util" shared "$log" || rc=$?
+  UNIT_MAKEVARS=("${saved[@]}")
+  show_log "$log" "$rc"
+  local totals failed
+  totals=$(totals_of "$log")
+  failed=$(echo "$totals" | sed -n 's/.* \([0-9]*\) failed.*/\1/p')
+  echo "shared: $totals (log: $log)"
+  if [ $rc -ne 0 ] || [ "${failed:-1}" != 0 ] || no_tests_ran "$totals"; then
+    add_summary "shared      FAIL  $totals"
+    return 1
+  fi
+  add_summary "shared      PASS  $totals"
+}
+
+run_shared() {  # run_shared <util>: true when `make shared` applies to this unit run
+  has_shared "$1" && [ "$NO_SHARED" = 0 ] && [ ${#UNIT_MAKEVARS[@]} -eq 0 ] || return 1
+  # cp's copy-layer tests assume a normal user (18 fail as root): skip them as root.
+  if [ "$USER_FLAG" = 0:0 ]; then note "$1: shared unit tests skipped as root (cp's tests assume a normal user)"; return 1; fi
+}
+
+cmd_coverage() {
+  local util=$1
+  require_layout "$util" unit
+  mkdir -p "$OUT_ROOT/$util"
+  local log="$OUT_ROOT/$util/coverage.log" rc=0
+  note "$util: unit tests with coverage (make coverage ${UNIT_MAKEVARS[*]:-}${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
+  run_unit_make "$util" coverage "$log" || rc=$?
+  # Test failures do not stop `make coverage`, so judge them from the log.
+  grep -aE '^(FAIL|XPASS) ' "$log" || true
+  sed -n '/^function /,$p' "$log"
+  grep -aq '^function ' "$log" || { echo "-- last lines of $log:"; tail -40 "$log"; }
+  local totals failed funcs lines
+  totals=$(totals_of "$log")
+  failed=$(echo "$totals" | sed -n 's/.* \([0-9]*\) failed.*/\1/p')
+  funcs=$(grep -aE 'functions executed' "$log" | tail -1 || true)
+  lines=$(awk '/::/ { split($3, a, "/"); c += a[1]; t += a[2] } END { if (t) printf "%d/%d lines", c, t }' "$log")
+  echo "coverage: ${funcs:-no coverage table}; ${lines:-?}; tests: $totals (log: $log)"
+  if [ $rc -eq 0 ] && no_tests_ran "$totals"; then
+    add_summary "coverage    FAIL  no test ran (no test file matched ${UNIT_MAKEVARS[*]:-})"
+    return 1
+  fi
+  if [ $rc -ne 0 ] || [ "${failed:-1}" != 0 ] || [ -z "$funcs" ]; then
+    add_summary "coverage    FAIL  ${funcs:-no coverage table}; $totals"
+    return 1
+  fi
+  add_summary "coverage    PASS  $funcs; $lines"
+}
+
+# ---------------------------------------------------------------- regression
+REG_SUITES=(visible)
+REG_PROJECT=""
+REG_ORACLE=0
+REG_IMAGE=""
+BUILT=""
+
+print_failures() {  # print_failures <report.json>
+  command -v python3 >/dev/null || return 0
+  python3 - "$1" "$VERBOSE" <<'EOF' || true
+import json, sys
+report = json.load(open(sys.argv[1]))
+bad = [c for c in report.get("cases", []) if c["status"] not in ("pass", "skip")]
+limit = None if sys.argv[2] == "1" else 20
+for case in bad[:limit]:
+    print(f"  FAIL {case['name']}: {case['detail'][:300]}")
+if limit is not None and len(bad) > limit:
+    print(f"  ... {len(bad) - limit} more (-v shows all, or read {sys.argv[1]})")
+EOF
+}
+
+regression_suite() {  # regression_suite <util> <suite> <project dir or ""> <label>
+  local util=$1 suite=$2 project=$3 label=$4
+  require_layout "$util" "$suite"
+  local reports="$OUT_ROOT/$util/reports"
+  mkdir -p "$reports"
+  local report="$reports/$suite.json" out rc=0
+  rm -f "$report"
+  local kind="public"; [ "$suite" = hidden ] && kind="held-out"
+  note "$util: regression, $kind cases ($suite) against $label"
+  set +e
+  if [ "$REG_ORACLE" = 1 ]; then
+    out=$(docker_run "$ORACLE_IMAGE" -v "$HERE/$util/testcases/$suite:/s:ro" -v "$reports:/out" -- \
+      sh -c 'mkdir /tmp/o && ln -s "/opt/gnu/bin/$1" "/tmp/o/$1" && python3 /s/run /tmp/o --report "/out/$2.json"' \
+      sh "$util" "$suite" 2>&1)
+  else
+    out=$(docker_run "${REG_IMAGE:-$AGENT_IMAGE}" -v "$HERE/$util/testcases/$suite:/s:ro" -v "$project:/p:ro" \
+      -v "$reports:/out" -- python3 /s/run /p --report "/out/$suite.json" 2>&1)
+  fi
+  rc=$?
+  set -e
+  echo "$out" | tail -5
+  [ -f "$report" ] && print_failures "$report"
+  local line
+  line=$(echo "$out" | grep -aE '^[0-9]+/[0-9]+ passed' | tail -1 || true)
+  if [ $rc -ne 0 ] || [ -z "$line" ]; then
+    add_summary "regression  FAIL  $kind: ${line:-runner error} (report: $report)"
+    return 1
+  fi
+  add_summary "regression  PASS  $kind: $line"
+}
+
+cmd_regression() {
+  local util=$1 project="" label rc=0
+  if [ "$REG_ORACLE" = 1 ]; then
+    ORACLE_IMAGE=$(oracle_image_for "$util")
+    ensure_oracle_image
+    label="/opt/gnu/bin/$util ($ORACLE_IMAGE)"
+  elif [ -n "$REG_PROJECT" ]; then
+    [ -d "$REG_PROJECT" ] || die "--project $REG_PROJECT is not a directory"
+    project=$(cd "$REG_PROJECT" && pwd)
+    if [ ! -x "$project/$util" ] && [ ! -x "$project/c_$util" ]; then
+      [ -f "$project/Makefile" ] || die "--project $project holds no $util or c_$util binary and no Makefile"
+      note "$util: building $project in a copy"
+      build_tree "$project" "$OUT_ROOT/$util/project" "$util" || { add_summary "build       FAIL  $project"; return 1; }
+      project="$OUT_ROOT/$util/project"
+    fi
+    [ -n "$REG_IMAGE" ] || ensure_agent_image
+    label="$project"
+  else
+    if [ -z "$BUILT" ]; then
+      cmd_build "$util" || return 1
+    fi
+    project=$BUILT
+    label="the vendored GNU build ($project/$util)"
+  fi
+  local suite
+  for suite in "${REG_SUITES[@]}"; do
+    regression_suite "$util" "$suite" "$project" "$label" || rc=1
+  done
+  return $rc
+}
+
+# ---------------------------------------------------------------- main
+[ $# -ge 1 ] || { usage; exit 2; }
+case $1 in
+  -h|--help|help) usage; exit 0;;
+  list) cmd_list; exit 0;;
+esac
+UTIL=$1; shift
+[ $# -ge 1 ] || die "missing subcommand for $UTIL (build, unit, coverage, regression, all)"
+CMD=$1; shift
+[ -d "$HERE/$UTIL" ] || die "no such utility: coreutils/$UTIL (try: coreutils/run-tests list)"
+command -v docker >/dev/null || die "docker is required"
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --heldout) REG_SUITES=(hidden);;
+    --all) REG_SUITES=(visible hidden);;
+    --oracle) REG_ORACLE=1;;
+    --project) [ $# -ge 2 ] || die "--project needs a directory"
+               REG_PROJECT=$2
+               [ -d "$2" ] || die "--project $2 is not a directory"
+               UNIT_PROJECT=$(cd "$2" && pwd); shift;;
+    --project=*) REG_PROJECT=${1#*=}; [ -d "$REG_PROJECT" ] || die "--project $REG_PROJECT is not a directory"
+                 UNIT_PROJECT=$(cd "$REG_PROJECT" && pwd);;
+    --image) [ $# -ge 2 ] || die "--image needs a name"; REG_IMAGE=$2; shift;;
+    --image=*) REG_IMAGE=${1#*=};;
+    --root) USER_FLAG="0:0";;
+    --no-shared) NO_SHARED=1;;
+    --no-group) GROUP_ADD="";;
+    -v|--verbose) VERBOSE=1;;
+    *=*) UNIT_MAKEVARS+=("$1");;
+    *) die "unknown option: $1 (see coreutils/run-tests help)";;
+  esac
+  shift
+done
+case $CMD in
+  unit|coverage) [ "$REG_ORACLE" = 0 ] || die "--oracle applies to regression only";;
+  regression) [ ${#UNIT_MAKEVARS[@]} -eq 0 ] || die "VAR=value applies to unit/coverage only"
+              [ "$REG_ORACLE" = 0 ] || [ -z "$REG_PROJECT" ] || die "use --project or --oracle, not both";;
+esac
+
+status=0
+case $CMD in
+  build) cmd_build "$UTIL" || status=1;;
+  unit) cmd_unit "$UTIL" || status=1
+        if run_shared "$UTIL"; then cmd_shared "$UTIL" || status=1; fi;;
+  coverage) cmd_coverage "$UTIL" || status=1;;
+  regression) cmd_regression "$UTIL" || status=1;;
+  all)
+    [ -z "$REG_PROJECT" ] && [ "$REG_ORACLE" = 0 ] || die "all always uses the vendored GNU source"
+    REG_SUITES=(visible hidden)
+    cmd_build "$UTIL" || status=1
+    cmd_unit "$UTIL" || status=1
+    if run_shared "$UTIL"; then cmd_shared "$UTIL" || status=1; fi
+    cmd_coverage "$UTIL" || status=1
+    if [ -n "$BUILT" ]; then cmd_regression "$UTIL" || status=1; fi
+    ;;
+  *) die "unknown subcommand: $CMD (build, unit, coverage, regression, all)";;
+esac
+print_summary
+exit $status

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Expand the shared automation notice into an agent-visible prompt.
 
-**The single expansion point.** `coreutils/shared/automation_notice.md` is the
+**The single expansion point.** `coreutils/lineage/shared/automation_notice.md` is the
 one canonical copy of the notice; nothing else in the repository may restate it.
 Every prompt Aider is shown -- checkpoint 000, every feature checkpoint, and
 every repair continuation -- is passed through `render()` first, so the notice
@@ -45,7 +45,7 @@ import sys
 from pathlib import Path
 
 PLACEHOLDER = "[AUTOMATION_NOTICE]"
-NOTICE_RELATIVE = "coreutils/shared/automation_notice.md"
+NOTICE_RELATIVE = "coreutils/lineage/shared/automation_notice.md"
 
 # The file opens with an HTML comment addressed to whoever maintains the notice
 # -- which templates carry it, what changing it means for comparability. That is

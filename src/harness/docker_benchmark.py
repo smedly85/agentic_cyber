@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from linux_utilities_catalog import SELECTORS, suite_root, utility_name, language_name, manifest_path
+from linux_utilities_catalog import SELECTORS, suite_root, utility_name, language_name, manifest_path, frozen_manifest_path, public_corpus_path, heldout_corpus_path
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -194,14 +194,14 @@ def judge(selector, candidate, flags, hidden=False, report_path=None, cases_over
     config = json.loads((suite / 'config.json').read_text())
     config['implemented'] = flags
     manifest = json.loads(manifest_path(ROOT, selector).read_text())
-    frozen_manifest = json.loads((suite / 'suites/MANIFEST.json').read_text())
+    frozen_manifest = json.loads(frozen_manifest_path(ROOT, selector).read_text())
     architecture = 'x86_64' if settings()['platform'] == 'linux/amd64' else 'aarch64'
     if frozen_manifest['environment']['architecture'] != architecture:
         raise InfrastructureError('corpus architecture has not been validated for this Docker target')
     if not any(c['implemented_flags'] == flags for c in manifest['checkpoints']):
         raise InfrastructureError('flags do not identify a canonical checkpoint')
     if cases_override is None:
-        corpus = suite / ('heldout/heldout_cases.json.gz' if hidden else 'suites/linux.json.gz')
+        corpus = heldout_corpus_path(ROOT, selector) if hidden else public_corpus_path(ROOT, selector)
         cases = json.loads(gzip.decompress(corpus.read_bytes()))['cases']
     else:
         cases = cases_override

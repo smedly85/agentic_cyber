@@ -50,7 +50,7 @@ Usage:
   run_lineage_experiment.sh --utility NAME --model MODEL [options]
 
 Required:
-  --utility NAME             Selector <language>-<utility>: coreutils/<utility>/manifests/<language>.json
+  --utility NAME             Selector <language>-<utility>: coreutils/<utility>/lineage/manifests/<language>.json
   --model MODEL              Aider architect/reasoning model, e.g.
                              ollama_chat/qwen3.8:27b
   --editor-model MODEL       Aider editor model (default:

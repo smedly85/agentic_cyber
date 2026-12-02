@@ -2,7 +2,7 @@
 """Render the continuation prompt for one repair loop.
 
 The experiment controller (src/harness/run_experiment.sh) calls this after a
-validation stage fails. It fills coreutils/shared/repair_continuation_template.md with
+validation stage fails. It fills coreutils/lineage/shared/repair_continuation_template.md with
 the original task, the paths the agent must work within, and a compact,
 deterministic description of what failed.
 

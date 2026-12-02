@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     lineage = sub.add_parser("lineage", help="regenerate a utility checkpoint by checkpoint (run_lineage_experiment.sh)")
     lineage.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="TOML config (default: repo-root config.toml)")
     lineage.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH, help="model .env (default: repo-root .env)")
-    lineage.add_argument("--utility", help="<language>-<utility> selector, e.g. c-sort (coreutils/<utility>/manifests/<language>.json)")
+    lineage.add_argument("--utility", help="<language>-<utility> selector, e.g. c-sort (coreutils/<utility>/lineage/manifests/<language>.json)")
     lineage.add_argument("--generator", choices=LINEAGE_GENERATORS)
     lineage.add_argument("--topology", choices=TOPOLOGIES, help="mini-swe-agent topology (generator minisweagent)")
     lineage.add_argument("--lineages", type=int)

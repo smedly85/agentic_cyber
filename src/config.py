@@ -94,7 +94,7 @@ DEFAULTS: dict[str, Any] = {
         # Drives src/harness/run_lineage_experiment.sh -> src/harness/run_experiment.sh
         # (stage plan, test bundles, controller repair loop, Docker build/judge,
         # held-out judge, security evaluation, fingerprints) unchanged.
-        "utility": None,  # selector <language>-<utility> (coreutils/<utility>/manifests/<language>.json); required
+        "utility": None,  # selector <language>-<utility> (coreutils/<utility>/lineage/manifests/<language>.json); required
         "generator": "minisweagent",  # minisweagent (shim in Docker) | aider (host Aider)
         "lineages": 1,
         "lineage_start": 1,

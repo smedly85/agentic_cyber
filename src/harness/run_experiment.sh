@@ -10,7 +10,7 @@
 #
 # After each Aider process the controller independently runs --build-cmd,
 # --base-test-cmd, and --feature-test-cmd. If any of them fails, it renders a
-# continuation prompt (coreutils/shared/repair_continuation_template.md) containing the
+# continuation prompt (coreutils/lineage/shared/repair_continuation_template.md) containing the
 # original task and the specific failures, and starts a NEW Aider process
 # against the SAME working directory, so the model picks up where it left off.
 # This repeats up to --max-loops times.
@@ -20,7 +20,7 @@
 #
 # Normally invoked once per checkpoint by src/harness/run_lineage_experiment.sh
 # (itself driven by `python -m src lineage`), which derives every flag from
-# coreutils/<utility>/manifests/<language>.json.
+# coreutils/<utility>/lineage/manifests/<language>.json.
 
 set -uo pipefail
 if [[ "${VESSEL_DIAGNOSTIC_ROSETTA:-0}" != 0 &&
@@ -88,7 +88,7 @@ Generation and repair:
   --max-loops N              Continuation sessions after the initial
                              generation (default: 3). 0 disables repair.
   --repair-prompt FILE       Continuation template (default:
-                             coreutils/shared/repair_continuation_template.md)
+                             coreutils/lineage/shared/repair_continuation_template.md)
   --allow-no-progress        Keep looping even when a session leaves the
                              source byte-identical. Default is to stop early.
   --timeout SECONDS          Aider timeout per invocation; 0 disables
@@ -1118,7 +1118,7 @@ AUTOMATION_NOTICE_SHA256="$(
 )" || die "cannot hash the shared automation notice"
 
 if [[ -z "$REPAIR_TEMPLATE" ]]; then
-    REPAIR_TEMPLATE="$REPO/coreutils/shared/repair_continuation_template.md"
+    REPAIR_TEMPLATE="$REPO/coreutils/lineage/shared/repair_continuation_template.md"
 else
     REPAIR_TEMPLATE="$(resolve_repo_path "$REPAIR_TEMPLATE")"
 fi

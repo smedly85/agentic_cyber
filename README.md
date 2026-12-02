@@ -31,11 +31,20 @@ src/                  all source code (python -m src)
   prompts/            agent prompts (depth mode; lineage/ for lineage mode)
 coreutils/            the benchmark: cp, mv, mkdir, sort, grep in C, Rust and Python
   <utility>/
-    manifests/        c.json rust.json py.json   (checkpoint ladder, build/judge commands)
-    prompts/          c/ rust/ py/               (000_base.md, 001_<feature>.md, ...)
-    tests/            shared functional suite: runner, frozen visible suites, held-out corpus
-    judges/           c.sh rust.sh py.sh         (checkpoint judge given to the agent)
-  shared/             automation notice and repair-continuation template used by every prompt
+    gnu/              vendored GNU source (depth-mode target), gnu.toml (its depth config)
+    testcases/        regression cases shared by depth mode and lineage mode
+      visible/        public corpus (cases.json.gz), its depth runner (run), unit tests (unit/)
+      hidden/         held-out corpus (cases.json.gz) and its depth runner (run)
+      harness/        runtime: engine.py runner.py props.py config.* MANIFEST.json
+                      validation.json selfcheck.sh; unit/ (unit-test Makefile, unit.h, helpers)
+      gen/            case fragments (cases/), inputs.json.gz, casekit.py (never staged)
+    lineage/
+      manifests/      c.json rust.json py.json   (checkpoint ladder, build/judge commands)
+      prompts/        c/ rust/ py/               (000_base.md, 001_<feature>.md, ...)
+      judges/         c.sh rust.sh py.sh         (checkpoint judge given to the agent)
+    llm/              cp only: c_cp.c, a second depth-mode target
+  lineage/shared/     automation notice and repair-continuation template used by every prompt
+  run-tests           build and run a utility's unit and regression tests (see below)
   docs/               benchmark description, contract, manifest schema
   images.lock.json    pinned IDs of the benchmark images
 docker/Dockerfile     every image, one stage each (agent-c, agent-rust, oracle, rust-jail)
@@ -187,9 +196,10 @@ prompts and judge commands are unchanged; only the host-side sources moved into
 
 ## Example: cp
 
-`coreutils/cp/depth/` holds two depth-mode targets that share one pair of suites, which
-check cp against the frozen GNU Coreutils 9.11 expectations (`visible/`: 979 public cases,
-`hidden/`: 979 held-out cases, one held-out dual per public case). A target is judged only on
+`coreutils/cp/` holds two depth-mode targets that share one pair of suites,
+`testcases/visible` and `testcases/hidden`, which check cp against the frozen GNU
+Coreutils 9.11 expectations (979 public cases, 979 held-out cases, one held-out dual per
+public case; the same corpora lineage mode uses). A target is judged only on
 the cases whose `flags` it implements: GNU cp on all of them, `c_cp` (`-f -i -r`) on 306 per
 suite; the report's `skipped` counts the rest:
 
@@ -200,9 +210,9 @@ suite; the report's `skipped` counts the rest:
   lineage run.
 
 ```bash
-python3 -m src depth --config coreutils/cp/depth/gnu.toml            # GNU cp (needs its flags)
-python3 -m src depth --input coreutils/cp/depth/llm \
-    --visible-suite coreutils/cp/depth/visible --hidden-suite coreutils/cp/depth/hidden
+python3 -m src depth --config coreutils/cp/gnu/gnu.toml            # GNU cp (needs its flags)
+python3 -m src depth --input coreutils/cp/llm \
+    --visible-suite coreutils/cp/testcases/visible --hidden-suite coreutils/cp/testcases/hidden
 ```
 
 ## Test suites
@@ -218,6 +228,38 @@ directories, one visible and one hidden. Each has an executable `run`:
 
 The pipeline builds the program first, so a suite finds the binary inside `<project_dir>`.
 `tests/fixtures/suites/` has working examples.
+
+## Running the GNU coreutils tests
+
+`coreutils/run-tests` builds and tests any utility vendored with the standard layout
+(`coreutils/<util>/gnu` and `coreutils/<util>/testcases/{visible,hidden,harness/unit}`;
+today cp, mv, mkdir, sort and GNU grep 3.12). Everything runs in Docker (`agent-c`, built on first use; for `--oracle` the lock's
+`<util>_oracle_image` if it has one, so `agentic-grep-oracle:latest` for grep, else
+`agentic-linux-utilities:latest`; `ORACLE_IMAGE` overrides) as the calling user, with a
+tmpfs `/tmp` and no network:
+
+```bash
+coreutils/run-tests list                                   # utilities and what each has
+coreutils/run-tests mkdir build                            # build the vendored GNU binary (in a copy)
+coreutils/run-tests mkdir unit [T='test_savewd_*.c']       # function-level unit tests (SET=visible|hidden: one set)
+coreutils/run-tests mkdir coverage                         # unit tests + per-function line coverage
+coreutils/run-tests mkdir regression [--heldout|--all] [--project DIR | --oracle]
+coreutils/run-tests mkdir all                              # build, unit, coverage, regression --all
+coreutils/run-tests sort unit T='test_sort_cmp*.c'         # the same commands for sort (or cp)
+coreutils/run-tests mv all                                 # mv: unit also runs cp's copy-layer tests
+coreutils/run-tests grep unit T='test_dfa_*.c'             # grep: one area of its unit tests
+coreutils/run-tests grep regression --all --oracle         # grep: corpus against GNU grep 3.12
+```
+
+`regression` judges the vendored GNU build by default; `--project DIR` judges a directory
+holding `<util>` or `c_<util>` (or builds a source tree with a Makefile first). It prints a
+summary and exits non-zero if anything fails; logs and JSON reports go to `runs/run-tests/`.
+When a unit Makefile has a `shared` target (mv's builds cp's copy-layer tests against mv's
+tree), `unit` runs it after `make test`; the container user gets a supplementary group so
+group-ownership tests run (`--no-shared`, `--no-group` turn these off; `--root` implies
+`--no-shared`, since cp's copy-layer tests assume a normal user).
+Each utility's `gnu/README.md`, `testcases/harness/README.md` and
+`testcases/harness/unit/README.md` describe the parts in detail.
 
 ## What a function's agent sees
 

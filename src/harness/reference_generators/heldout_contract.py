@@ -4,7 +4,8 @@
 **Offline only. Never copied into an agent-visible bundle.** It lives beside
 oracle_contract.py and platform_contract.py for the same reason:
 `src/harness/stage_test_bundle.py` builds a stage bundle from a five-file allowlist
-plus `suites/`, and this directory is reachable from neither.
+plus the public corpus (shipped as `suites/`), and this directory is reachable from
+neither.
 
 Why a second corpus exists
 --------------------------
@@ -31,11 +32,13 @@ declares, rather than quietly testing broader functionality and reporting the
 difference as a generalisation failure. A dual records `dual_of` so the pairing
 stays auditable.
 
-Why the corpus lives outside `suites/`
---------------------------------------
-`suites/` is exactly what the bundle copies. Anything placed there reaches the
-sandbox at some checkpoint. The held-out corpus therefore lives in
-`tests/<utility>-test-suite/heldout/`, which no allowlist entry names, and the
+Why the corpus lives outside the public corpus
+----------------------------------------------
+The public corpus (`coreutils/<utility>/testcases/visible/cases.json.gz`, shipped
+as `suites/linux.json.gz`) is exactly what the bundle copies. Anything placed
+there reaches the sandbox at some checkpoint. The held-out corpus therefore lives
+in `coreutils/<utility>/testcases/hidden/cases.json.gz`, beside the runtime
+directory `testcases/harness/` rather than in it; no allowlist entry names it, and the
 `extra_test_command` in each manifest reaches it by absolute path through
 `$HELDOUT_ROOT` -- resolved by the controller, outside the working directory the
 agent can see. `src/harness/check_heldout_isolation.py` proves the separation holds
@@ -54,14 +57,15 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 
-# The directory name, per suite. Deliberately NOT "suites": that one is copied.
-HELDOUT_DIRNAME = "heldout"
+# The directory name, a sibling of the suite's runtime directory
+# (testcases/harness -> testcases/hidden). Deliberately NOT "visible": that one is copied.
+HELDOUT_DIRNAME = "hidden"
 # Gzipped, like the visible suites and for the same reason. sort's held-out
 # cases include megabyte-long single-line inputs; stored as raw base64 JSON that
 # corpus is 78M, which has no business in a git history. Compressed it is a
 # fraction of that, and `write()` pins the gzip mtime so identical content
 # always produces identical bytes.
-CORPUS_FILENAME = "heldout_cases.json.gz"
+CORPUS_FILENAME = "cases.json.gz"
 
 # Every held-out case name carries this prefix. It makes a leak unambiguous:
 # the isolation checker can search bundle bytes for one token and know that any
@@ -100,7 +104,8 @@ class HeldoutError(SystemExit):
 
 
 def corpus_path(suite_root: Path) -> Path:
-    return suite_root / HELDOUT_DIRNAME / CORPUS_FILENAME
+    """The held-out corpus of the suite whose runtime directory is `suite_root`."""
+    return suite_root.parent / HELDOUT_DIRNAME / CORPUS_FILENAME
 
 
 def render(payload: dict[str, Any]) -> str:

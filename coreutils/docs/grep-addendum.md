@@ -60,6 +60,22 @@ checked-in public corpus, held-out corpus, manifest and validation report:
 - corpus manifest: `5dba172af929c9644420051b6c0f87af607d82c4a559df4fa7c9df534b2cbaa4`
 - validation report: `0cffc98aa1ec3d65af0558eac614bfc334de2cbd96244ce0f841bf3c1b2f0d69`
 
+**Full-grep expansion (2026-12-01).** Four fragments of full GNU grep 3.12 cases
+(`"mode": "direct"`, run with their arguments as written; see
+`coreutils/grep/testcases/harness/README.md`) were merged and the corpus refrozen and validated with
+`coreutils/grep/testcases/harness/selfcheck.sh` in the rebuilt `agentic-grep-oracle:latest`: 2575
+public and 2516 held-out definitions. The 88 + 29 bounded cases above are frozen
+byte-identically. Cumulative definitions per checkpoint are now 58/74/91/128/150 public
+and 32/45/55/83/97 held-out (bounded + in-scope full-grep cases; 2419 + 2419 cases are
+`gnu-only`), oracle PASS 92/107/123/158/186 and 38/54/65/93/110, mutation detected at all
+ten. Input definitions `6f4a58b7...30f5`, public corpus `39783596...531d`, held-out corpus
+`d761f581...9b0c`, manifest `acf3452b...1ab9`, validation report `bdf0dbb3...6118`. The oracle was rebuilt from the Dockerfile (image ID
+`sha256:48cb5ef33aa26864ffa72f801a2f5948d12e96c8684045704254c6cd17d20764`, grep binary sha256
+`8a50f60b5917c897d078d2ee083e4c85cf5892ef4862e087f171887bc34bbdfa`, PCRE2 10.42), so
+`coreutils/images.lock.json` now records that binary and image ID (`grep_oracle_image` is the local
+tag `agentic-grep-oracle:latest`; no registry digest exists). The provenance table below and the
+table above record the original bounded-corpus evidence.
+
 The manifest identifies ten specification-derived grammar/boundary cases. All
 matching expectations, including the intentional ordinary-filename treatment of
 `-`, were independently exercised against the pinned oracle or explicitly marked
@@ -75,9 +91,9 @@ GNU grep is independently pinned; the Coreutils 9.11 image and
 | Project/version | GNU grep 3.12 |
 | Upstream source | `https://ftp.gnu.org/gnu/grep/grep-3.12.tar.xz` |
 | Source SHA-256 | `2649b27c0e90e632eadcd757be06c6e9a4f48d941de51e7c0f83ff76408a07b9` |
-| Immutable image | `agentic-grep-oracle@sha256:cbbad98ee0789ff00de59bf1a3a825f38a137f86ee4a67c19e3fbd1528217508` |
-| Local platform image ID | `sha256:5a1839c2ff7be3eee3a8e482ab334aa174e9f2f16b8edc8be1c85387d1cc39bc` |
-| grep binary SHA-256 | `5f90bdcaa8d67f8cae1be43fb4ef0a1642c04a8dd0fd7870d33b9eb358b935f2` |
+| Oracle image | `agentic-grep-oracle:latest`, image ID `sha256:48cb5ef33aa26864ffa72f801a2f5948d12e96c8684045704254c6cd17d20764` (rebuilt locally from `docker/Dockerfile --target oracle`; not a registry digest) |
+| Previous image ID (superseded) | `sha256:5a1839c2ff7be3eee3a8e482ab334aa174e9f2f16b8edc8be1c85387d1cc39bc` |
+| grep binary SHA-256 | `8a50f60b5917c897d078d2ee083e4c85cf5892ef4862e087f171887bc34bbdfa` |
 | Platform/toolchain | Linux x86_64; GCC 12.2.0; Python 3.12.8 |
 | Base platform manifest | `sha256:42a38e1ed65aa195d65c6563c54187a07dad361158129278fd3b2dfe5a783528` |
 
@@ -156,8 +172,8 @@ sealed metadata. Keep execution protocol schema version 1, but identify this exp
 Added:
 
 - the GNU grep oracle build (now part of the `oracle` stage in `docker/Dockerfile`) and its lock (now merged into `coreutils/images.lock.json`)
-- `coreutils/grep/manifests/{c,rust,py}.json`
-- `coreutils/grep/prompts/{c,rust,py}/` with
+- `coreutils/grep/lineage/manifests/{c,rust,py}.json`
+- `coreutils/grep/lineage/prompts/{c,rust,py}/` with
   `000_base.md`, `001_with-filename.md`, `002_without-filename.md`,
   `003_recursive.md`, and `004_ignore-case.md` in each directory
 - `tests/c-grep-test-suite/{README.md,config.json,config.py,engine.py,runner.py,props.py,judge_candidate.sh,validation.json}`

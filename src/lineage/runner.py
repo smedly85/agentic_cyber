@@ -37,7 +37,7 @@ from src.sandbox import docker
 
 LINEAGE_SCRIPT = REPO_ROOT / "src" / "harness" / "run_lineage_experiment.sh"
 ANALYZE_SCRIPT = REPO_ROOT / "src" / "harness" / "analyze_lineages.py"
-COREUTILS_DIR = REPO_ROOT / "coreutils"  # coreutils/<utility>/manifests/<language>.json
+COREUTILS_DIR = REPO_ROOT / "coreutils"  # coreutils/<utility>/lineage/manifests/<language>.json
 KEY_ENV = "AGENT_LINEAGE_API_KEY"  # the script reads the endpoint key from this variable (aider only)
 
 
@@ -51,13 +51,13 @@ def temperature_slug(value: Any) -> str:
 
 
 def manifest_path(selector: str) -> Path:
-    """`c-sort` -> coreutils/sort/manifests/c.json (see src/harness/linux_utilities_catalog.py)."""
+    """`c-sort` -> coreutils/sort/lineage/manifests/c.json (see src/harness/linux_utilities_catalog.py)."""
     language, _, utility = selector.partition("-")
-    return COREUTILS_DIR / utility / "manifests" / f"{language}.json"
+    return COREUTILS_DIR / utility / "lineage" / "manifests" / f"{language}.json"
 
 
 def available_utilities() -> list[str]:
-    return sorted(f"{p.stem}-{p.parent.parent.name}" for p in COREUTILS_DIR.glob("*/manifests/*.json"))
+    return sorted(f"{p.stem}-{p.parent.parent.parent.name}" for p in COREUTILS_DIR.glob("*/lineage/manifests/*.json"))
 
 
 def load_manifest(utility: str) -> dict[str, Any]:

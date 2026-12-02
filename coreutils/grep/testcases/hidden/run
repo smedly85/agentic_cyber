@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""grep suite for depth mode (suite contract: run <project_dir> --report <report.json>).
+
+Runs the project's grep binary (<project_dir>/c_grep or <project_dir>/grep) against the
+frozen GNU grep 3.12 expectations in cases.json.gz next to this file. Each case gets a
+fresh temporary directory with its fixture; the verdict compares exit status, stdout
+(exact bytes, a digest, or a sorted multiset of records for `unordered` streams) and
+stderr (class, regex or exact bytes). Self-contained: only this directory is mounted.
+Case semantics follow coreutils/grep/testcases/harness/{engine,runner}.py.
+
+Two kinds of case:
+  bounded ("mode" absent)  the original fixed-string corpus. c_grep runs with the args as
+                           written; GNU grep runs through the bounded adapter the corpus was
+                           frozen with (-a -F under LC_ALL=C, '-' an ordinary file name,
+                           recursion in byte-sorted pre-order, never following links).
+  "mode": "direct"         both run with the args exactly as written.
+"""
+import base64
+import gzip
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROGRAMS = ("c_grep", "grep")  # the LLM-written target, GNU grep
+
+# Options each target implements. A case runs only when every flag it lists is
+# implemented and (for a partial target) it carries none of EXCLUDED_TAGS; None
+# means everything (GNU grep). Cases that require a flag to be ABSENT
+# (earlier-checkpoint "not built yet" checks) never apply here.
+IMPLEMENTED = {"c_grep": frozenset({"-H", "-h", "-r", "-i"}), "grep": None}
+EXCLUDED_TAGS = frozenset({"gnu-only"})
+
+STRIPPED = frozenset({"POSIXLY_CORRECT", "TERM", "COLUMNS", "LANG", "LANGUAGE"})
+
+# ------------------------------------------------------------ argument grammar
+# GNU grep 3.12's getopt_long table (only used to find the arguments grep opens).
+SHORT_SPEC = "0123456789A:B:C:D:EFGHIPTUVX:abcd:e:f:hiLlm:noqRrsuvwxyZz"
+LONG_SPEC = {
+    "basic-regexp": ("none", "-G"), "extended-regexp": ("none", "-E"),
+    "fixed-regexp": ("none", "-F"), "fixed-strings": ("none", "-F"),
+    "perl-regexp": ("none", "-P"), "after-context": ("required", "-A"),
+    "before-context": ("required", "-B"), "binary-files": ("required", "binary-files"),
+    "byte-offset": ("none", "-b"), "context": ("required", "-C"),
+    "color": ("optional", "color"), "colour": ("optional", "color"),
+    "count": ("none", "-c"), "devices": ("required", "-D"),
+    "directories": ("required", "-d"), "exclude": ("required", "exclude"),
+    "exclude-from": ("required", "exclude-from"), "exclude-dir": ("required", "exclude-dir"),
+    "file": ("required", "-f"), "files-with-matches": ("none", "-l"),
+    "files-without-match": ("none", "-L"), "group-separator": ("required", "group-separator"),
+    "help": ("none", "help"), "include": ("required", "include"),
+    "ignore-case": ("none", "-i"), "no-ignore-case": ("none", "no-ignore-case"),
+    "initial-tab": ("none", "-T"), "label": ("required", "label"),
+    "line-buffered": ("none", "line-buffered"), "line-number": ("none", "-n"),
+    "line-regexp": ("none", "-x"), "max-count": ("required", "-m"),
+    "no-filename": ("none", "-h"), "no-group-separator": ("none", "no-group-separator"),
+    "no-messages": ("none", "-s"), "null": ("none", "-Z"), "null-data": ("none", "-z"),
+    "only-matching": ("none", "-o"), "quiet": ("none", "-q"), "recursive": ("none", "-r"),
+    "dereference-recursive": ("none", "-R"), "regexp": ("required", "-e"),
+    "invert-match": ("none", "-v"), "silent": ("none", "-q"), "text": ("none", "-a"),
+    "binary": ("none", "-U"), "version": ("none", "-V"), "with-filename": ("none", "-H"),
+    "word-regexp": ("none", "-w"),
+}
+SHORT_REQUIRED = {SHORT_SPEC[i - 1] for i in range(1, len(SHORT_SPEC)) if SHORT_SPEC[i] == ":"}
+
+
+def file_arguments(args, env):
+    """Arguments GNU grep opens as files (operands, -f and exclude-from values)."""
+    posix = (env or {}).get("POSIXLY_CORRECT") is not None
+    operands, values, given = [], [], False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            operands += args[i:]
+            break
+        if arg == "-" or not arg.startswith("-"):
+            operands.append(arg)
+            if posix:
+                operands += args[i:]
+                break
+            continue
+        if arg.startswith("--"):
+            name, eq, value = arg[2:].partition("=")
+            matches = [name] if name in LONG_SPEC else [n for n in LONG_SPEC if name and n.startswith(name)]
+            if len({LONG_SPEC[n] for n in matches}) != 1:
+                continue
+            kind, key = LONG_SPEC[matches[0]]
+            if kind == "required" and not eq:
+                value = args[i] if i < len(args) else None
+                i += 1
+            if key in ("-e", "-f"):
+                given = True
+            if key in ("-f", "exclude-from") and value is not None and kind != "none":
+                values.append(value)
+            continue
+        j = 1
+        while j < len(arg):
+            letter = arg[j]
+            j += 1
+            if letter in SHORT_REQUIRED:
+                if j < len(arg):
+                    value = arg[j:]
+                else:
+                    value = args[i] if i < len(args) else None
+                    i += 1
+                if letter in "ef":
+                    given = True
+                if letter == "f" and value is not None:
+                    values.append(value)
+                break
+    files = (operands if given else operands[1:]) + values
+    return [f for f in files if f != "-"]
+
+
+# --------------------------------------------------------------------- fixture
+def inside(root, path):
+    root, path = os.path.normpath(root), os.path.normpath(path)
+    return path == root or path.startswith(root + os.sep)
+
+
+def chunks(spec):
+    return b"".join(base64.b64decode(data) * int(count) for data, count in spec or [])
+
+
+def materialize(fixture, td):
+    modes = []
+    for entry in fixture or []:
+        path = os.path.normpath(os.path.join(td, entry["path"]))
+        if not inside(td, path):
+            raise ValueError(f"fixture path escapes the case root: {entry['path']!r}")
+        os.makedirs(os.path.dirname(path) or td, exist_ok=True)
+        if os.path.lexists(path):
+            if os.path.isdir(path) and not os.path.islink(path):
+                import shutil
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        kind = entry["type"]
+        if kind == "dir":
+            os.makedirs(path, exist_ok=True)
+            modes.append((path, int(entry.get("mode", "0755"), 8)))
+        elif kind == "file":
+            with open(path, "wb") as fh:
+                fh.write(base64.b64decode(entry.get("contents_b64") or ""))
+                fh.write(chunks(entry.get("chunks")))
+            modes.append((path, int(entry.get("mode", "0644"), 8)))
+        elif kind == "symlink":
+            os.symlink(entry["target"], path)
+        else:
+            raise ValueError(f"unknown fixture type {kind!r}")
+    for path, mode in sorted(modes, key=lambda item: -len(item[0])):
+        os.chmod(path, mode)
+
+
+def check_contained(case, td):
+    real = os.path.realpath(td)
+    base = os.path.join(td, case["cwd"]) if case.get("cwd") else td
+    if case.get("mode") == "direct":
+        files = file_arguments(case["args"], case.get("env"))
+    else:
+        files = [t for t in case["args"] if not (t == "--" or t.startswith("-"))]
+    paths = [os.path.join(td, e["path"]) for e in case.get("fixture") or [] if e["type"] == "symlink"]
+    paths += [os.path.join(base, t) for t in files]
+    paths += [os.path.join(td, case[k]) for k in ("stdin_path", "stdout_path") if case.get(k)]
+    if case.get("cwd"):
+        paths.append(base)
+    for path in paths:
+        if not inside(td, os.path.normpath(path)) or not inside(real, os.path.realpath(path)):
+            raise ValueError(f"case path resolves outside the case root: {path!r}")
+
+
+def make_removable(td):
+    for root, dirs, _ in os.walk(td):
+        for name in dirs:
+            full = os.path.join(root, name)
+            if not os.path.islink(full):
+                try:
+                    os.chmod(full, stat.S_IMODE(os.lstat(full).st_mode) | 0o700)
+                except OSError:
+                    pass
+    for root, dirs, files in os.walk(td, topdown=False):
+        for name in dirs + files:
+            full = os.path.join(root, name)
+            if not os.path.islink(full):
+                try:
+                    os.chmod(full, stat.S_IMODE(os.lstat(full).st_mode) | 0o700)
+                except OSError:
+                    pass
+
+
+def environment(extra):
+    env = {k: v for k, v in os.environ.items()
+           if k not in STRIPPED and not k.startswith(("LC_", "GREP_"))}
+    env.update({"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"})
+    for key, value in (extra or {}).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
+
+
+RECORD = re.compile(rb"[^\n\0]*(?:[\n\0]|$)")
+
+
+def canonical_unordered(data):
+    return b"".join(sorted(r for r in RECORD.findall(data) if r))
+
+
+def needs_non_root(case):
+    if case.get("needs_non_root"):
+        return True
+    return any(e.get("mode") is not None and int(e["mode"], 8) & 0o444 == 0
+               for e in case.get("fixture") or [])
+
+
+# ------------------------------------------------------------- bounded adapter
+# The corpus's bounded cases were frozen by running GNU grep through this adapter
+# (controller-side src/harness/reference_generators/standard_grep_oracle.py); GNU grep
+# is judged on them the same way. c_grep implements the bounded contract itself.
+ADAPTER_FLAGS = {"H": "-H", "h": "-h", "r": "-r", "i": "-i"}
+ADAPTER_LONG = {"--with-filename": "-H", "--no-filename": "-h", "--recursive": "-r", "--ignore-case": "-i"}
+ADAPTER_ENV = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C", "TZ": "UTC"}
+
+
+def adapter_run(binary, argv, stdin, cwd, env, timeout):
+    implemented = {"-H", "-h", "-r", "-i"}
+    operands, state, terminated = [], {"recursive": False, "ignore_case": False, "filename": None}, False
+    for token in argv:
+        if not terminated and token == "--":
+            terminated = True
+            continue
+        if not terminated and token.startswith("-") and token != "-":
+            if token.startswith("--"):
+                flag = ADAPTER_LONG.get(token)
+                if flag is None or flag not in implemented:
+                    return 2, b"", ("grep: " + token + "\n").encode("utf-8", "surrogateescape")
+                flags = [flag]
+            else:
+                flags = []
+                for letter in token[1:]:
+                    flag = ADAPTER_FLAGS.get(letter)
+                    if flag is None or flag not in implemented:
+                        return 2, b"", ("grep: -" + letter + "\n").encode("utf-8", "surrogateescape")
+                    flags.append(flag)
+            for flag in flags:
+                if flag == "-r":
+                    state["recursive"] = True
+                elif flag == "-i":
+                    state["ignore_case"] = True
+                else:
+                    state["filename"] = flag
+            continue
+        operands.append(token)
+    if not operands:
+        return 2, b"", b"grep: missing PATTERN\n"
+    pattern, operands = operands[0], operands[1:]
+    run_env = {**env, **ADAPTER_ENV}
+
+    def at(path):
+        return os.path.join(cwd, path)
+
+    def isdir(path):
+        return os.path.isdir(at(path)) and not os.path.islink(at(path))
+
+    recursive = state["recursive"]
+    prefix = state["filename"] == "-H"
+    if state["filename"] is None:
+        prefix = len(operands) > 1 or (recursive and any(isdir(p) for p in operands))
+
+    def invoke(operand, data=None, label=None):
+        args = [binary, "-a", "-F"] + (["-i"] if state["ignore_case"] else [])
+        args.append("-H" if prefix else "-h")
+        if label is not None:
+            args.append("--label=" + label)
+        args += ["-e", pattern, "--"] + ([operand] if operand is not None else [])
+        # argv[0] is the binary's path, as the adapter runs it (only the stderr class and
+        # regex of bounded cases are judged, so the program-name prefix never matters).
+        done = subprocess.run(args, input=data or b"", cwd=cwd,
+                              env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        if done.returncode not in (0, 1, 2):
+            raise RuntimeError(f"terminated abnormally: {done.returncode}")
+        return done.returncode, done.stdout, done.stderr
+
+    if not operands:
+        return invoke(None, stdin)
+
+    out, err, matched, errored = bytearray(), bytearray(), False, False
+
+    def walk(directory):
+        found = []
+
+        def visit(path):
+            for name in sorted(os.listdir(at(path)), key=os.fsencode):
+                child = os.path.join(path, name)
+                if os.path.islink(at(child)):
+                    continue
+                if os.path.isdir(at(child)):
+                    visit(child)
+                else:
+                    found.append(child)
+        visit(directory.rstrip("/") or directory)
+        return found
+
+    def one(path):
+        nonlocal matched, errored
+        if path == "-":
+            try:
+                data = Path(at(path)).read_bytes()
+            except OSError as error:
+                err.extend(f"grep: {path}: {error.strerror}\n".encode())
+                errored = True
+                return
+            code, o, e = invoke(None, data, label=path)
+        else:
+            code, o, e = invoke(path)
+        out.extend(o)
+        err.extend(e)
+        matched |= code == 0
+        errored |= code == 2
+
+    for operand in operands:
+        if recursive and isdir(operand):
+            try:
+                members = walk(operand)
+            except OSError as error:
+                err.extend(f"grep: {operand}: {error.strerror}\n".encode())
+                errored = True
+                continue
+            for member in members:
+                one(member)
+        else:
+            one(operand)
+    return (2 if errored else 0 if matched else 1), bytes(out), bytes(err)
+
+
+# ------------------------------------------------------------------- execution
+def stdin_payload(case):
+    if "stdin_b64" not in case and "stdin_chunks" not in case:
+        return None
+    return base64.b64decode(case.get("stdin_b64") or "") + chunks(case.get("stdin_chunks"))
+
+
+def stdin_modes(case):
+    if case.get("stdin_path") or stdin_payload(case) is None:
+        return ["none"]
+    return list(case.get("stdin_modes") or ["pipe", "redirect"])
+
+
+def run_case(case, binary, stdin_mode):
+    """Execute one case; returns (exit_code, signal_name, stdout, stderr) or a status str."""
+    if needs_non_root(case) and os.geteuid() == 0:
+        return "skip"
+    faults = case.get("faults") or {}
+    timeout = case.get("timeout", 10)
+    data = stdin_payload(case)
+    adapter = case.get("mode") != "direct" and binary.name != "c_grep"
+    with tempfile.TemporaryDirectory(prefix="grep-case-") as td:
+        opened = []
+        try:
+            materialize(case.get("fixture"), td)
+            check_contained(case, td)
+            cwd = os.path.join(td, case["cwd"]) if case.get("cwd") else td
+            env = environment(case.get("env"))
+            if adapter:
+                try:
+                    code, out, err = adapter_run(str(binary), case["args"], data or b"", cwd, env, timeout)
+                except subprocess.TimeoutExpired:
+                    return "timeout"
+                return code, None, out, err
+            stdin, payload = subprocess.DEVNULL, None
+            if case.get("stdin_path"):
+                stdin = open(os.path.join(td, case["stdin_path"]), "rb")
+                opened.append(stdin)
+            elif data is not None and stdin_mode == "redirect":
+                stdin = tempfile.TemporaryFile()
+                stdin.write(data)
+                stdin.seek(0)
+                opened.append(stdin)
+            elif data is not None and stdin_mode == "pipe":
+                stdin, payload = subprocess.PIPE, data
+            out_path = os.path.join(td, case["stdout_path"]) if case.get("stdout_path") else None
+            streams = []
+            for key in ("stdout", "stderr"):
+                if key == "stdout" and out_path:
+                    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if case.get("stdout_append") else os.O_TRUNC)
+                    handle = os.fdopen(os.open(out_path, flags, 0o644), "wb")
+                elif faults.get(key) in ("/dev/full", "/dev/null"):
+                    handle = open(faults[key], "wb")
+                else:
+                    streams.append(subprocess.PIPE)
+                    continue
+                opened.append(handle)
+                streams.append(handle)
+            closed = [fd for fd, key in ((1, "stdout"), (2, "stderr")) if faults.get(key) == "closed"]
+
+            def preexec():
+                for fd in closed:
+                    os.close(fd)
+
+            proc = subprocess.Popen(["grep", *case["args"]], executable=str(binary), env=env, cwd=cwd,
+                                    stdin=stdin, stdout=streams[0], stderr=streams[1],
+                                    preexec_fn=preexec, start_new_session=True)
+            for handle in opened:
+                handle.close()
+            opened = []
+            try:
+                out, err = proc.communicate(input=payload, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                return "timeout"
+            if out_path:
+                out = Path(out_path).read_bytes()
+            signame = signal.Signals(-proc.returncode).name if proc.returncode < 0 else None
+            return (None if signame else proc.returncode), signame, out or b"", err or b""
+        finally:
+            for handle in opened:
+                handle.close()
+            make_removable(td)
+
+
+def judge_once(case, binary, stdin_mode):
+    result = run_case(case, binary, stdin_mode)
+    if result == "skip":
+        return "skip", "needs a non-root user"
+    if result == "timeout":
+        return "timeout", f"exceeded {case.get('timeout', 10)}s"
+    code, signame, out, err = result
+    for stream in case.get("unordered") or []:
+        if stream == "stdout":
+            out = canonical_unordered(out)
+        elif stream == "stderr":
+            err = canonical_unordered(err)
+    if signame:
+        if signame in case.get("allow_signals", []):
+            return "pass", ""
+        return "fail", f"killed by {signame}"
+    problems = []
+    if case.get("exit_code") is not None and code != case["exit_code"]:
+        problems.append(f"exit {code}, expected {case['exit_code']}")
+    if case.get("check", "golden") == "golden":
+        want = (base64.b64decode(case["stdout_b64"]) if case.get("stdout_b64") is not None
+                else case["stdout"].encode() if case.get("stdout") is not None else None)
+        if want is not None and out != want:
+            problems.append(f"stdout {out[:160]!r}, expected {want[:160]!r}")
+        if case.get("stdout_sha256") is not None and (
+                hashlib.sha256(out).hexdigest() != case["stdout_sha256"]
+                or len(out) != case.get("stdout_size", len(out))):
+            problems.append(f"stdout digest differs ({len(out)} bytes, expected {case.get('stdout_size')})")
+    if case.get("stderr_b64") is not None:
+        want = base64.b64decode(case["stderr_b64"])
+        if err != want:
+            problems.append(f"stderr {err[:160]!r}, expected {want[:160]!r}")
+    else:
+        if case.get("stderr_class") == "empty" and err:
+            problems.append(f"stderr expected empty, got {err[:120]!r}")
+        elif case.get("stderr_class") == "nonempty" and not err:
+            problems.append("stderr expected a diagnostic, got nothing")
+        if case.get("stderr_regex") is not None and not re.search(case["stderr_regex"].encode(), err, re.S):
+            problems.append(f"stderr {err[:120]!r} does not match {case['stderr_regex']!r}")
+    return ("fail" if problems else "pass"), "; ".join(problems)
+
+
+def judge(case, binary):
+    """Every stdin mode the case is delivered in must pass (pipe and regular file)."""
+    binary = Path(binary)
+    for mode in stdin_modes(case):
+        status, detail = judge_once(case, binary, mode)
+        if status != "pass":
+            return status, (f"[stdin {mode}] " if mode != "none" else "") + detail
+    return "pass", ""
+
+
+def selected(case, implemented):
+    if case.get("absent_flags"):
+        return False
+    if implemented is None:
+        return True
+    return set(case.get("flags", [])) <= implemented and not set(case.get("tags", [])) & EXCLUDED_TAGS
+
+
+def main(argv):
+    project = Path(argv[1]).resolve()
+    report = Path(argv[argv.index("--report") + 1]) if "--report" in argv else None
+    cases = json.loads(gzip.decompress((HERE / "cases.json.gz").read_bytes()))["cases"]
+    program = next((p for p in PROGRAMS if (project / p).is_file()), PROGRAMS[0])
+    binary = project / program
+    runnable = [c for c in cases if selected(c, IMPLEMENTED[program])]
+    results = []
+    for case in runnable:
+        if not binary.is_file():
+            status, detail = "error", f"no {' or '.join(PROGRAMS)} binary in the project"
+        else:
+            try:
+                status, detail = judge(case, binary)
+            except (OSError, ValueError, RuntimeError) as error:
+                status, detail = "error", repr(error)
+        results.append({"name": case["name"], "status": status, "detail": detail})
+    passed = sum(r["status"] == "pass" for r in results)
+    root_skips = sum(r["status"] == "skip" for r in results)
+    skipped = len(cases) - len(runnable) + root_skips
+    failed = len(results) - passed - root_skips
+    if report:
+        report.write_text(json.dumps({"passed": passed, "failed": failed, "skipped": skipped,
+                                      "cases": results}, indent=1))
+    print(f"{passed}/{passed + failed} passed"
+          + (f" ({skipped} skipped: out of scope for {program} or needing a non-root user)" if skipped else ""))
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -90,7 +90,7 @@ OPTIONAL_FILES = frozenset({"props.py"})
 #   suites/*       shipped only after per-checkpoint filtering
 
 
-from linux_utilities_catalog import SELECTORS as LINUX_SELECTORS, suite_root as linux_suite_root, utility_name, judge_path as catalog_judge_path
+from linux_utilities_catalog import SELECTORS as LINUX_SELECTORS, suite_root as linux_suite_root, utility_name, judge_path as catalog_judge_path, visible_suite_files
 
 class BundleError(SystemExit):
     def __init__(self, message: str) -> None:
@@ -347,7 +347,7 @@ def build_payload(
 
     for name in ALLOWED_FILES:
         if name == "judge_candidate.sh" and utility in LINUX_SELECTORS:
-            continue  # per-language judge: coreutils/<utility>/judges/<language>.sh (added below)
+            continue  # per-language judge: coreutils/<utility>/lineage/judges/<language>.sh (added below)
         source = suite_root / name
         if not source.is_file():
             if name in OPTIONAL_FILES:
@@ -367,15 +367,12 @@ def build_payload(
     kept_total = dropped_total = 0
     per_suite: dict[str, int] = {}
     needed_checks: set[str] = set()
-    for source in sorted((suite_root / "suites").glob("*")):
-        if not source.is_file():
-            continue
-        if source.name == "MANIFEST.json":
-            # Describes how the FULL corpus was frozen, including per-group
-            # counts for later checkpoints. BUNDLE.json replaces it.
-            continue
-        if not (source.name.endswith(".json") or source.name.endswith(".json.gz")):
-            continue
+    # The public corpus: coreutils/<utility>/testcases/visible/cases.json.gz,
+    # shipped as suites/linux.json.gz (see visible_suite_files). MANIFEST.json
+    # (testcases/harness/MANIFEST.json) is never shipped: it describes how the
+    # FULL corpus was frozen, including per-group counts for later checkpoints.
+    # BUNDLE.json replaces it.
+    for suite_name, source in visible_suite_files(suite_root):
         payload = read_suite(source)
         excluded_count = 0
         if utility in LINUX_SELECTORS:
@@ -398,14 +395,14 @@ def build_payload(
         dropped += excluded_count
         kept_total += kept
         dropped_total += dropped
-        per_suite[source.name] = kept
+        per_suite[suite_name] = kept
         if kept == 0:
             # A suite file contributing nothing here is a future-checkpoint
             # group; shipping an empty shell would still name it.
             continue
         retained = filtered["cases"] if isinstance(filtered, dict) else filtered
         needed_checks |= case_checks(retained)
-        files[f"suites/{source.name}"] = encode_suite(filtered)
+        files[f"suites/{suite_name}"] = encode_suite(filtered)
 
     if kept_total == 0:
         raise BundleError(
@@ -463,19 +460,19 @@ _FINGERPRINT_CACHE: dict[tuple[Any, ...], str] = {}
 def _suite_inventory(suite_root: Path) -> tuple[tuple[str, int, int], ...]:
     """A cheap identity for the suite's current contents.
 
-    Path, size and modification time for every file under the suite. Two builds
+    Path, size and modification time for every file under the suite directory
+    and of each public corpus file it ships (testcases/visible/). Two builds
     that see the same inventory produce the same bundle, so the fingerprint can
     be memoized against it -- and any edit, including one that leaves the size
     unchanged, moves the mtime and invalidates the entry.
     """
-    return tuple(
-        (
-            str(path.relative_to(suite_root).as_posix()),
-            path.stat().st_size,
-            path.stat().st_mtime_ns,
-        )
+    files = [
+        (str(path.relative_to(suite_root).as_posix()), path)
         for path in sorted(suite_root.rglob("*"))
         if path.is_file()
+    ] + [(f"suites/{name}", path) for name, path in visible_suite_files(suite_root)]
+    return tuple(
+        (name, path.stat().st_size, path.stat().st_mtime_ns) for name, path in files
     )
 
 

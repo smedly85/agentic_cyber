@@ -24,8 +24,21 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO /'src'/'harness'))
-from linux_utilities_catalog import judge_path, manifest_path, suite_root  # noqa: E402
+from linux_utilities_catalog import (  # noqa: E402
+    gen_root, judge_path, manifest_path, suite_root, testcases_root)
 SELECTORS = ('c-cp', 'c-mv', 'c-mkdir', 'c-sort', 'c-grep')
+
+# A frozen payload's members, relative to coreutils/<utility>/testcases/ (and laid
+# out the same way under a validate/freeze --output directory).
+PUBLIC = 'visible/cases.json.gz'
+HELDOUT = 'hidden/cases.json.gz'
+FROZEN_MANIFEST = 'harness/MANIFEST.json'
+VALIDATION = 'harness/validation.json'
+# MANIFEST.json's sha256 table names each corpus by the path it had when the
+# corpora were first frozen (the public one is still suites/linux.json.gz inside an
+# agent bundle). Kept so a re-freeze reproduces the committed MANIFEST.json byte
+# for byte.
+MANIFEST_NAMES = {PUBLIC: 'suites/linux.json.gz', HELDOUT: 'heldout/heldout_cases.json.gz'}
 
 
 def read(path):
@@ -133,11 +146,19 @@ def frozen(case, engine, utility):
     if not result.crashed and not c.pop('nondet_exit', False):
         c['exit_code'] = result.exit_code
     if c.get('check', 'golden') == 'golden':
-        c['stdout_b64'] = base64.b64encode(result.stdout).decode()
+        if c.pop('digest_stdout', False):
+            # Large outputs (sort's multi-pass merges) are frozen as a digest.
+            c['stdout_sha256'] = hashlib.sha256(result.stdout).hexdigest()
+            c['stdout_size'] = len(result.stdout)
+        else:
+            c['stdout_b64'] = base64.b64encode(result.stdout).decode()
         if utility == 'mkdir':
             c['tree'] = result.tree
         elif utility in ('cp', 'mv'):
             c['expected_tree'] = result.modes
+        elif utility == 'sort' and getattr(result, 'tree', None) is not None:
+            # Opt-in (observe_tree): the case directory after the run.
+            c['tree'] = result.tree
     if c.pop('exact_stderr', False):
         c['stderr_b64'] = base64.b64encode(result.stderr).decode()
     else:
@@ -155,13 +176,14 @@ def frozen(case, engine, utility):
 
 def freeze(selector, provenance):
     suite, engine, runner = load_suite(selector)
-    inputs = read(suite / 'gen/inputs.json.gz')
+    inputs_path = gen_root(REPO, selector) / 'inputs.json.gz'
+    inputs = read(inputs_path)
     sys.path.insert(0, str(REPO /'src'/'harness'))
     from reference_generators import heldout_contract
     public = [frozen(c, engine, selector[2:]) for c in inputs['public']]
     hidden = [frozen(c, engine, selector[2:]) for c in inputs['heldout']]
     metadata = {'benchmark': 'linux-utilities', 'environment': provenance,
-                'input_sha256': digest((suite / 'gen/inputs.json.gz').read_bytes())}
+                'input_sha256': digest(inputs_path.read_bytes())}
     # Held-out metadata is part of the frozen corpus contract. Manifest-only
     # explanatory fields below must not silently change those private bytes.
     heldout_metadata = dict(metadata)
@@ -191,11 +213,11 @@ def freeze(selector, provenance):
                 'base-unknown-short-option': 'bounded argument grammar',
             },
         })
-    payload = {'suites/linux.json.gz': gzip.compress(encode({'cases': public}), mtime=0),
-               'heldout/heldout_cases.json.gz': gzip.compress(encode(
+    payload = {PUBLIC: gzip.compress(encode({'cases': public}), mtime=0),
+               HELDOUT: gzip.compress(encode(
                    heldout_contract.build(selector, heldout_metadata, hidden)), mtime=0)}
-    metadata['sha256'] = {name: digest(data) for name, data in payload.items()}
-    payload['suites/MANIFEST.json'] = encode(metadata)
+    metadata['sha256'] = {MANIFEST_NAMES[name]: digest(data) for name, data in payload.items()}
+    payload[FROZEN_MANIFEST] = encode(metadata)
     return payload
 
 
@@ -215,16 +237,27 @@ def verify_frozen_bundles(selector, payload):
     sys.path.insert(0, str(REPO /'src'/'harness'))
     from reference_generators import heldout_contract
     manifest = read(manifest_path(REPO, selector))
-    # The suite lives at coreutils/<utility>/tests (linux_utilities_catalog),
+    # The suite lives at coreutils/<utility>/testcases (linux_utilities_catalog),
     # not at the manifest's historical test_dir; stage_test_bundle resolves it
     # the same way inside the temporary root.
     source = suite_root(REPO, selector)
-    private = json.loads(gzip.decompress(payload['heldout/heldout_cases.json.gz']))
+    private = json.loads(gzip.decompress(payload[HELDOUT]))
     aliases = manifest['flag_aliases']
     options = frozenset(aliases) | frozenset(a for values in aliases.values() for a in values)
     from linux_benchmark_isolation import identifying_values
+    # A frozen output byte-identical to the dual public case's output (a constant
+    # GNU message such as "missing operand") is the behaviour under test, not
+    # held-out content; casekit isolation applies the same rule.
+    public = {c['name']: c for c in json.loads(gzip.decompress(payload[PUBLIC]))['cases']}
+
+    def constant(case):
+        dual = public.get(case.get('dual_of'), {})
+        return {dual[k] for k in ('stdout_b64', 'stdout_sha256', 'stderr_b64', 'stderr_regex')
+                if k in dual and dual.get(k) == case.get(k)}
+
     needles = [v.encode('utf-8', 'surrogateescape') for c in private['cases']
-               for v in identifying_values(selector, c, heldout_contract.scannable_values(c, public_options=options))]
+               for v in identifying_values(selector, c, heldout_contract.scannable_values(c, public_options=options))
+               if v not in constant(c)]
     with tempfile.TemporaryDirectory(prefix='frozen-bundle-') as temp:
         root = Path(temp)
         suite = suite_root(root, selector)
@@ -238,7 +271,7 @@ def verify_frozen_bundles(selector, payload):
             staged_judge.parent.mkdir(parents=True, exist_ok=True)
             staged_judge.write_bytes(judge.read_bytes())
         for name, data in payload.items():
-            target = suite / name
+            target = testcases_root(root, selector) / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         for checkpoint in manifest['checkpoints']:
@@ -260,8 +293,8 @@ def static_report(selectors):
     report = {'status': 'Static plans plus recorded Docker oracle evidence; no new functional execution', 'utilities': {}}
     for selector in selectors:
         plan = lineage_plan.resolve_plan(REPO, selector, '', '0', None, 0, 0)
-        inputs = read(REPO / plan['test_dir'] / 'gen/inputs.json.gz')
-        evidence_path = REPO / plan['test_dir'] / 'validation.json'
+        inputs = read(gen_root(REPO, selector) / 'inputs.json.gz')
+        evidence_path = suite_root(REPO, selector) / 'validation.json'
         evidence = read(evidence_path) if evidence_path.exists() else None
         rows = []
         for checkpoint in plan['checkpoints']:
@@ -278,7 +311,7 @@ def static_report(selectors):
                 rows[-1].update(oracle_cases_executed=passed, functional_pass=passed, functional_fail=0,
                                 oracle_public_counts=row['public'], oracle_heldout_counts=row['heldout'],
                                 recorded_environment=evidence['environment'])
-            assert all(not f.startswith(('heldout/', 'gen/')) for f in bundle['files'])
+            assert all(not f.startswith(('heldout/', 'hidden/', 'gen/')) for f in bundle['files'])
             assert (REPO / checkpoint['prompt']).is_file()
         assert selector in checkpoint_boundary_gate.PROBES
         report['utilities'][selector] = rows
@@ -302,8 +335,7 @@ def validate(selector, provenance, output):
             config_file = work / 'config.json'
             config_file.write_bytes(encode(config))
             row = {'checkpoint': checkpoint['id']}
-            for kind, name in [('public', 'suites/linux.json.gz'),
-                               ('heldout', 'heldout/heldout_cases.json.gz')]:
+            for kind, name in [('public', PUBLIC), ('heldout', HELDOUT)]:
                 corpus = work / (kind + '.json.gz')
                 corpus.write_bytes(first[name])
                 report_path = work / (kind + '-report.json')
@@ -342,7 +374,7 @@ def validate(selector, provenance, output):
                     raise RuntimeError('controlled assertion mutation not detected as candidate failure')
                 row[kind + '_mutation_detected'] = True
             rows.append(row)
-    first['validation.json'] = encode({'environment': provenance, 'checkpoints': rows,
+    first[VALIDATION] = encode({'environment': provenance, 'checkpoints': rows,
                                       'deterministic_freeze': True,
                                       'frozen_bundle_isolation': True,
                                       'candidate_isolation': 'Oracle-only job; see separate Docker adapter validation'})
