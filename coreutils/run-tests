@@ -7,7 +7,11 @@
 #   testcases/visible/unit/    (and testcases/hidden/unit/ when present)
 #   testcases/visible/run      public regression cases (cases.json.gz) and their runner
 #   testcases/hidden/run       held-out regression cases and their runner
-# Everything runs in Docker as a normal user, with a tmpfs /tmp and no network.
+#   testcases/harness/contract/ (optional) lineage function-contract tests: a Makefile with
+#                              make test [SET=] [CHECKPOINT=] [CANDIDATE=] that writes
+#                              $OUT/results.json; tests in testcases/{visible,hidden}/contract/
+# Everything runs in Docker with a tmpfs /tmp and no network: as a normal user, and unit
+# tests a second time as root (see --user/--root).
 # Run `coreutils/run-tests help` for usage.
 set -euo pipefail
 
@@ -22,9 +26,11 @@ usage() {
   cat <<'EOF'
 usage: coreutils/run-tests list
        coreutils/run-tests <util> build
-       coreutils/run-tests <util> unit [T='glob'] [SET=visible|hidden] [--project DIR] [-v]
-       coreutils/run-tests <util> coverage [T='glob'] [SET=visible|hidden] [--project DIR]
-       coreutils/run-tests <util> regression [--heldout|--all] [--project DIR | --oracle] [-v]
+       coreutils/run-tests <util> unit [T='glob'] [--set S] [--project DIR] [--user|--root] [-v]
+       coreutils/run-tests <util> coverage [T='glob'] [--set S] [--project DIR] [--user|--root]
+       coreutils/run-tests <util> regression [--set S|--heldout|--all] [--project DIR | --oracle] [-v]
+       coreutils/run-tests <util> contract [--set S] [--checkpoint N] [--candidate FILE]
+                                           [T='glob'] [--project DIR] [-v]
        coreutils/run-tests <util> all [-v]
 
   list         utilities with the standard layout (a gnu/ directory) and what each has
@@ -36,9 +42,21 @@ usage: coreutils/run-tests list
                the shared tests when the Makefile merges them)
   regression   judge a binary on the public cases (default), --heldout or --all;
                default binary: the vendored GNU build
-  all          build, unit, coverage and regression --all
+  contract     lineage function-contract tests (make test in testcases/harness/contract):
+               the vendored GNU source through its contract adapter (default; every
+               test of both sets), or a lineage candidate (--candidate: one C11 file
+               compiled like the lineage controller compiles it, with the tests its
+               --checkpoint selects); only for utilities that have contract tests
+  all          build, unit, coverage, contract (when present; GNU, every test) and
+               regression --all
 
 options:
+  --set S        visible, hidden or all (default all): which test set unit, coverage,
+                 contract and regression use (regression: same as default/--heldout/--all)
+  --checkpoint N contract: the lineage checkpoint whose selection runs (000, 001, ...,
+                 or all; default all; required with --candidate)
+  --candidate F  contract: a lineage candidate source file (e.g. .../src/c_mkdir/c_mkdir.c)
+                 instead of the GNU adapter
   T='glob'       unit/coverage: only the matching test files, e.g. T='test_savewd_*.c'
                  (any other VAR=value is passed to make as well, e.g. SET=visible or
                  SET=hidden for one set of unit tests); unit and coverage then skip the
@@ -48,20 +66,27 @@ options:
                  Makefile has a `shared` target)
   --no-group     run without a supplementary group (by default the container user also
                  gets one, RUN_TESTS_GROUP, so the tests that chown to a second group run)
-  --project DIR  unit/coverage: run the unit tests against another source tree (PROJECT=)
+  --project DIR  unit/coverage/contract: run the tests against another GNU source tree
+                 (PROJECT=). A unit TEST_XFAIL (a documented GNU bug) is an expected
+                 failure only against the utility's own gnu/ tree; against any other
+                 tree it must pass, and GNU-only pins (TEST_GNU_PIN) SKIP
                  regression: a directory holding <util> or c_<util>; a directory with a
                  Makefile and no binary is built first (in a copy)
   --oracle       regression: judge /opt/gnu/bin/<util> in the oracle image (see ORACLE_IMAGE)
   --image IMG    image for regression with --project (default: agent-c)
-  --root         run the tests as root instead of the calling user (mkdir: permission-
-                 denial tests then SKIP and root-only ownership tests run; cp's unit
-                 tests assume a normal user, and 18 of them fail as root, so --root
-                 implies --no-shared)
+  --user, --root unit/coverage (and all): run only the normal-user pass or only the root
+                 pass. By default unit tests run twice in one container, first as the
+                 calling user (with a supplementary group), then as root, and both
+                 summaries are printed: tests that check permission denials SKIP as
+                 root, tests that need root (chown to other ids) SKIP as the user; a
+                 test must not FAIL in either pass nor SKIP in both. --root also runs
+                 regression/contract as root.
   -v             show every PASS line / every failing case
 
 environment: AGENT_IMAGE (agent-c), ORACLE_IMAGE (default: the lock's "<util>_oracle_image",
              e.g. agentic-grep-oracle:latest for grep, else agentic-linux-utilities:latest),
-             RUN_TESTS_OUT (runs/run-tests: builds and JSON reports),
+             RUN_TESTS_OUT (runs/run-tests: builds and JSON reports; contract results
+             in <util>/contract/results-<gnu|candidate>-<checkpoint>-<set>.json),
              RUN_TESTS_GROUP (supplementary gid for unit/coverage; default: the caller's
              first supplementary group, else primary gid + 1)
 exit status: 0 when everything selected passed, 1 on test failures, 2 on usage or setup errors
@@ -127,6 +152,7 @@ ensure_oracle_image() {
 # ---------------------------------------------------------------- layout
 has_gnu() { [ -f "$HERE/$1/gnu/Makefile" ]; }
 has_unit() { [ -f "$HERE/$1/testcases/harness/unit/Makefile" ]; }
+has_contract() { [ -f "$HERE/$1/testcases/harness/contract/Makefile" ]; }
 has_shared() { grep -q '^shared:' "$HERE/$1/testcases/harness/unit/Makefile"; }
 has_suite() { [ -f "$HERE/$1/testcases/$2/run" ] && [ -f "$HERE/$1/testcases/$2/cases.json.gz" ]; }
 
@@ -136,6 +162,8 @@ require_layout() {
   case $what in
     gnu) has_gnu "$util" || die "coreutils/$util/gnu/Makefile is missing (no vendored GNU source yet)";;
     unit) has_unit "$util" || die "coreutils/$util/testcases/harness/unit/Makefile is missing (no unit tests yet)";;
+    contract) has_contract "$util" ||
+      die "coreutils/$util/testcases/harness/contract/Makefile is missing (no contract tests yet)";;
     visible|hidden) has_suite "$util" "$what" ||
       die "coreutils/$util/testcases/$what/{run,cases.json.gz} is missing (no regression suite yet)";;
   esac
@@ -146,13 +174,13 @@ case_count() {  # number of cases in a cases.json.gz
 }
 
 cmd_list() {
-  printf '%-8s %-6s %-22s %-9s %-9s\n' utility gnu "unit tests" public held-out
-  local d util gnu unit pub hid files set
+  printf '%-8s %-6s %-22s %-9s %-9s %s\n' utility gnu "unit tests" public held-out contract
+  local d util gnu unit pub hid files set con
   for d in "$HERE"/*/; do
     util=$(basename "$d")
     # Only utility directories (coreutils/docs, coreutils/lineage are not).
     [ -d "$d/gnu" ] || continue
-    gnu=no; unit=-; pub=-; hid=-
+    gnu=no; unit=-; pub=-; hid=-; con=-
     has_gnu "$util" && gnu=yes
     if has_unit "$util"; then
       files=0
@@ -164,7 +192,15 @@ cmd_list() {
     fi
     has_suite "$util" visible && pub=$(case_count "$d/testcases/visible/cases.json.gz")
     has_suite "$util" hidden && hid=$(case_count "$d/testcases/hidden/cases.json.gz")
-    printf '%-8s %-6s %-22s %-9s %-9s\n' "$util" "$gnu" "$unit" "$pub" "$hid"
+    if has_contract "$util"; then
+      files=0
+      for set in visible hidden; do
+        [ -d "$d/testcases/$set/contract" ] || continue
+        files=$(( files + $(find "$d/testcases/$set/contract" -maxdepth 1 -name 'test_*.c' | wc -l) ))
+      done
+      con="$files files"
+    fi
+    printf '%-8s %-6s %-22s %-9s %-9s %s\n' "$util" "$gnu" "$unit" "$pub" "$hid" "$con"
   done
 }
 
@@ -203,6 +239,7 @@ cmd_build() {
 # ---------------------------------------------------------------- unit / coverage
 UNIT_MAKEVARS=()
 UNIT_PROJECT=""
+TEST_SET=""          # --set: visible, hidden or all (empty: the Makefile's default, all)
 VERBOSE=0
 NO_SHARED=0
 
@@ -217,25 +254,69 @@ no_tests_ran() {  # no_tests_ran "<totals line>": true when the log had no test 
   return 1
 }
 
-run_unit_make() {  # run_unit_make <util> <target> <log>
-  local util=$1 target=$2 log=$3
+unit_set_missing() {  # unit_set_missing <util>: --set names a set with no unit tests here
+  [ -n "$TEST_SET" ] && [ "$TEST_SET" != all ] && [ ! -d "$HERE/$1/testcases/$TEST_SET/unit" ]
+}
+
+# Unit tests run in two passes in the same container (one build): first as the calling
+# user (uid:gid, plus the supplementary group), then as root, so tests that need a
+# normal user (permission denials) and tests that need root (chown to other ids) all
+# run. A test may SKIP in one pass, never in both (except GNU-only pins, which are not
+# run against another tree), and must not FAIL in either. --user or --root: one pass.
+UNIT_PASSES=(user root)
+
+run_unit_make() {  # run_unit_make <util> <target> <logbase>: writes <logbase>-<pass>.log
+  # for each pass in UNIT_PASSES and sets UNIT_RC_<pass> to make's exit status.
+  local util=$1 target=$2 base=$3
   ensure_agent_image
   # Mount all of coreutils/, so the unit build reaches the test sets in ../../visible/unit
   # and ../../hidden/unit and another utility's tests (mv's `make shared` builds cp's
   # copy-layer tests from coreutils/cp/testcases/visible/unit).
   local mounts=(-v "$HERE:/c:ro" -w "/c/$util/testcases/harness/unit")
-  if [ -n "$GROUP_ADD" ] && [ "$USER_FLAG" != 0:0 ]; then mounts+=(--group-add "$GROUP_ADD"); fi
   local vars=("${UNIT_MAKEVARS[@]}")
+  [ -z "$TEST_SET" ] || vars+=(SET="$TEST_SET")
   if [ -n "$UNIT_PROJECT" ]; then
     mounts+=(-v "$UNIT_PROJECT:/p:ro")
     vars+=(PROJECT=/p)
+    # The utility's own GNU tree given with --project is still the GNU reference.
+    [ "$UNIT_PROJECT" != "$(cd "$HERE/$util/gnu" && pwd -P)" ] &&
+      [ "$UNIT_PROJECT" != "$HERE/$util/gnu" ] || vars+=(REFERENCE=gnu)
   fi
-  local rc=0
+  local uid gid groups
+  uid=$(id -u); gid=$(id -g); groups=${GROUP_ADD:-}
+  local combined="$base-passes.log" pass
+  for pass in "${UNIT_PASSES[@]}"; do rm -f "$base-$pass.log"; done
   set +e
-  docker_run "$AGENT_IMAGE" "${mounts[@]}" -- make "$target" "${vars[@]}" >"$log" 2>&1
-  rc=$?
+  # Root runs make itself; the user pass goes through setpriv (no capabilities).
+  # $1..$4: uid gid groups passes; then the make target and variables. The root pass of
+  # `make coverage` keeps the user pass's build and counters (COVERAGE_KEEP=1), so its
+  # table covers both passes.
+  docker run --rm --network none --tmpfs /tmp:exec,size=2g --user 0:0 -e HOME=/tmp \
+    "${mounts[@]}" "$AGENT_IMAGE" sh -c '
+      uid=$1 gid=$2 groups=$3 passes=$4 target=$5; shift 5
+      for pass in $passes; do
+        echo "@@pass $pass"
+        if [ "$pass" = user ]; then
+          if [ -n "$groups" ]; then g="--groups=$groups"; else g="--clear-groups"; fi
+          setpriv --reuid="$uid" --regid="$gid" "$g" --inh-caps=-all make "$target" "$@"
+        elif [ "$target" = coverage ] && [ "$passes" != root ]; then
+          make "$target" "$@" COVERAGE_KEEP=1
+        else
+          make "$target" "$@"
+        fi
+        echo "@@rc $pass $?"
+      done' sh "$uid" "$gid" "$groups" "${UNIT_PASSES[*]}" "$target" "${vars[@]}" >"$combined" 2>&1
+  local rc=$?
   set -e
-  return $rc
+  awk -v base="$base" '/^@@pass / { out = base "-" $2 ".log"; next }
+    /^@@rc / { next } out { print > out }' "$combined"
+  for pass in "${UNIT_PASSES[@]}"; do
+    local prc
+    prc=$(awk -v p="$pass" '$1 == "@@rc" && $2 == p { print $3 }' "$combined")
+    # No exit line: the container failed (rc $rc) before or during this pass.
+    [ -n "$prc" ] || { prc=2; [ -f "$base-$pass.log" ] || cp "$combined" "$base-$pass.log"; }
+    printf -v "UNIT_RC_$pass" '%s' "$prc"
+  done
 }
 
 show_log() {  # show_log <log> <rc>: everything (-v), or the test results that are not PASS
@@ -247,82 +328,181 @@ show_log() {  # show_log <log> <rc>: everything (-v), or the test results that a
   fi
 }
 
+skips_of() {  # skips_of <log>: "<test binary> <test>" for each SKIP (not GNU-only pins)
+  awk '/^== / { bin = $2 } /^SKIP / && !/\(GNU-only: / { print bin, $2 }' "$1" | LC_ALL=C sort -u
+}
+
+# judge_passes <name> <label> <logbase>: per-pass summary lines and the merged verdict.
+judge_passes() {
+  local name=$1 label=$2 base=$3 pass totals failed status=0 rc
+  local -a per=()
+  for pass in "${UNIT_PASSES[@]}"; do
+    local log="$base-$pass.log" rcvar="UNIT_RC_$pass"
+    rc=${!rcvar}
+    totals=$(totals_of "$log")
+    failed=$(echo "$totals" | sed -n 's/.* \([0-9]*\) failed.*/\1/p')
+    echo "$name ($pass): $totals (log: $log)"
+    if [ "$rc" = 0 ] && no_tests_ran "$totals"; then
+      add_summary "$(printf '%-11s' "$label") FAIL  $pass: no test ran (no test file matched ${UNIT_MAKEVARS[*]:-})"
+      status=1; continue
+    fi
+    if [ "$rc" != 0 ] || [ "${failed:-1}" != 0 ]; then
+      add_summary "$(printf '%-11s' "$label") FAIL  $pass: $totals"; status=1
+    else
+      add_summary "$(printf '%-11s' "$label") PASS  $pass: $totals"
+    fi
+  done
+  if [ ${#UNIT_PASSES[@]} -eq 2 ]; then
+    local both
+    both=$(LC_ALL=C comm -12 <(skips_of "$base-user.log") <(skips_of "$base-root.log"))
+    if [ -n "$both" ]; then
+      echo "$name: skipped as the user AND as root (never run):"; echo "$both" | sed 's/^/  /'
+      add_summary "$(printf '%-11s' "$label") FAIL  merged: $(echo "$both" | wc -l) tests skipped in both passes"
+      status=1
+    else
+      if [ $status = 0 ]; then
+        add_summary "$(printf '%-11s' "$label") PASS  merged: every test ran in at least one pass, no failure in either"
+      else
+        add_summary "$(printf '%-11s' "$label") FAIL  merged: every test ran in at least one pass, but a pass failed (above)"
+      fi
+    fi
+  fi
+  return $status
+}
+
 cmd_unit() {
   local util=$1
   require_layout "$util" unit
+  if unit_set_missing "$util"; then
+    echo "run-tests: coreutils/$util has no testcases/$TEST_SET/unit" >&2
+    add_summary "unit        FAIL  no $TEST_SET unit tests (coreutils/$util/testcases/$TEST_SET/unit)"
+    return 1
+  fi
   mkdir -p "$OUT_ROOT/$util"
-  local log="$OUT_ROOT/$util/unit.log" rc=0
-  note "$util: unit tests (make test ${UNIT_MAKEVARS[*]:-}${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
-  run_unit_make "$util" test "$log" || rc=$?
-  show_log "$log" "$rc"
-  local totals failed
-  totals=$(totals_of "$log")
-  failed=$(echo "$totals" | sed -n 's/.* \([0-9]*\) failed.*/\1/p')
-  echo "unit: $totals (log: $log)"
-  if [ $rc -eq 0 ] && no_tests_ran "$totals"; then
-    add_summary "unit        FAIL  no test ran (no test file matched ${UNIT_MAKEVARS[*]:-})"
-    return 1
-  fi
-  if [ $rc -ne 0 ] || [ "${failed:-1}" != 0 ]; then
-    add_summary "unit        FAIL  $totals"
-    return 1
-  fi
-  add_summary "unit        PASS  $totals"
+  local base="$OUT_ROOT/$util/unit" pass rcvar
+  note "$util: unit tests, passes: ${UNIT_PASSES[*]} (make test ${UNIT_MAKEVARS[*]:-}${TEST_SET:+ SET=$TEST_SET}${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
+  run_unit_make "$util" test "$base"
+  for pass in "${UNIT_PASSES[@]}"; do
+    rcvar="UNIT_RC_$pass"
+    echo "== pass: $pass"
+    show_log "$base-$pass.log" "${!rcvar}"
+  done
+  judge_passes unit unit "$base"
 }
 
 cmd_shared() {  # `make shared`: another utility's unit tests built against this tree
   local util=$1
   mkdir -p "$OUT_ROOT/$util"
-  local log="$OUT_ROOT/$util/shared.log" rc=0
-  note "$util: shared unit tests (make shared${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
+  local base="$OUT_ROOT/$util/shared" pass rcvar
+  note "$util: shared unit tests, passes: ${UNIT_PASSES[*]} (make shared${TEST_SET:+ SET=$TEST_SET}${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
   local saved=("${UNIT_MAKEVARS[@]}")
   UNIT_MAKEVARS=(-j8)
-  run_unit_make "$util" shared "$log" || rc=$?
+  run_unit_make "$util" shared "$base"
   UNIT_MAKEVARS=("${saved[@]}")
-  show_log "$log" "$rc"
-  local totals failed
-  totals=$(totals_of "$log")
-  failed=$(echo "$totals" | sed -n 's/.* \([0-9]*\) failed.*/\1/p')
-  echo "shared: $totals (log: $log)"
-  if [ $rc -ne 0 ] || [ "${failed:-1}" != 0 ] || no_tests_ran "$totals"; then
-    add_summary "shared      FAIL  $totals"
-    return 1
-  fi
-  add_summary "shared      PASS  $totals"
+  for pass in "${UNIT_PASSES[@]}"; do
+    rcvar="UNIT_RC_$pass"
+    echo "== pass: $pass"
+    show_log "$base-$pass.log" "${!rcvar}"
+  done
+  judge_passes shared shared "$base"
 }
 
 run_shared() {  # run_shared <util>: true when `make shared` applies to this unit run
   has_shared "$1" && [ "$NO_SHARED" = 0 ] && [ ${#UNIT_MAKEVARS[@]} -eq 0 ] || return 1
-  # cp's copy-layer tests assume a normal user (18 fail as root): skip them as root.
-  if [ "$USER_FLAG" = 0:0 ]; then note "$1: shared unit tests skipped as root (cp's tests assume a normal user)"; return 1; fi
+  unit_set_missing "$1" && return 1
+  return 0
 }
 
 cmd_coverage() {
   local util=$1
   require_layout "$util" unit
+  if unit_set_missing "$util"; then
+    echo "run-tests: coreutils/$util has no testcases/$TEST_SET/unit" >&2
+    add_summary "coverage    FAIL  no $TEST_SET unit tests (coreutils/$util/testcases/$TEST_SET/unit)"
+    return 1
+  fi
   mkdir -p "$OUT_ROOT/$util"
-  local log="$OUT_ROOT/$util/coverage.log" rc=0
-  note "$util: unit tests with coverage (make coverage ${UNIT_MAKEVARS[*]:-}${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
-  run_unit_make "$util" coverage "$log" || rc=$?
-  # Test failures do not stop `make coverage`, so judge them from the log.
-  grep -aE '^(FAIL|XPASS) ' "$log" || true
+  local base="$OUT_ROOT/$util/coverage" pass status=0 joined
+  joined=$(IFS=+; echo "${UNIT_PASSES[*]}")
+  note "$util: unit tests with coverage, passes: ${UNIT_PASSES[*]} (make coverage ${UNIT_MAKEVARS[*]:-}${TEST_SET:+ SET=$TEST_SET}${UNIT_PROJECT:+ PROJECT=$UNIT_PROJECT})"
+  run_unit_make "$util" coverage "$base"
+  # Test failures do not stop `make coverage`, so judge them from the logs. The last
+  # pass's table counts every pass (the root pass reuses the user pass's counters).
+  local last="${UNIT_PASSES[${#UNIT_PASSES[@]}-1]}"
+  for pass in "${UNIT_PASSES[@]}"; do
+    echo "== pass: $pass"
+    grep -aE '^(FAIL|XPASS) ' "$base-$pass.log" || true
+  done
+  local log="$base-$last.log"
   sed -n '/^function /,$p' "$log"
   grep -aq '^function ' "$log" || { echo "-- last lines of $log:"; tail -40 "$log"; }
-  local totals failed funcs lines
-  totals=$(totals_of "$log")
-  failed=$(echo "$totals" | sed -n 's/.* \([0-9]*\) failed.*/\1/p')
+  local funcs lines
   funcs=$(grep -aE 'functions executed' "$log" | tail -1 || true)
   lines=$(awk '/::/ { split($3, a, "/"); c += a[1]; t += a[2] } END { if (t) printf "%d/%d lines", c, t }' "$log")
-  echo "coverage: ${funcs:-no coverage table}; ${lines:-?}; tests: $totals (log: $log)"
-  if [ $rc -eq 0 ] && no_tests_ran "$totals"; then
-    add_summary "coverage    FAIL  no test ran (no test file matched ${UNIT_MAKEVARS[*]:-})"
+  echo "coverage ($joined): ${funcs:-no coverage table}; ${lines:-?}"
+  # make coverage exits 0 even when tests fail; only a missing table is a harness error.
+  for pass in "${UNIT_PASSES[@]}"; do printf -v "UNIT_RC_$pass" '%s' 0; done
+  judge_passes coverage coverage "$base" || status=1
+  if [ -z "$funcs" ]; then
+    add_summary "coverage    FAIL  no coverage table (log: $log)"
     return 1
   fi
-  if [ $rc -ne 0 ] || [ "${failed:-1}" != 0 ] || [ -z "$funcs" ]; then
-    add_summary "coverage    FAIL  ${funcs:-no coverage table}; $totals"
+  add_summary "coverage    $( [ $status = 0 ] && echo PASS || echo FAIL)  $joined: $funcs; $lines"
+  return $status
+}
+
+# ---------------------------------------------------------------- contract
+CON_CHECKPOINT=""
+CON_CANDIDATE=""
+
+cmd_contract() {
+  local util=$1
+  require_layout "$util" contract
+  ensure_agent_image
+  local target=gnu checkpoint=${CON_CHECKPOINT:-all} set=${TEST_SET:-all}
+  local mounts=(-v "$HERE:/c:ro" -w "/c/$util/testcases/harness/contract")
+  local vars=(CHECKPOINT="$checkpoint" SET="$set" OUT=/tmp/contract-build "${UNIT_MAKEVARS[@]}")
+  if [ -n "$CON_CANDIDATE" ]; then
+    [ -n "$CON_CHECKPOINT" ] || die "--candidate needs --checkpoint (the lineage checkpoint it implements)"
+    [ -f "$CON_CANDIDATE" ] || die "--candidate $CON_CANDIDATE is not a file"
+    local cdir cfile
+    cdir=$(cd "$(dirname "$CON_CANDIDATE")" && pwd); cfile=$(basename "$CON_CANDIDATE")
+    mounts+=(-v "$cdir:/w:ro")
+    vars+=(CANDIDATE="/w/$cfile")
+    target=candidate
+  fi
+  if [ -n "$UNIT_PROJECT" ]; then
+    mounts+=(-v "$UNIT_PROJECT:/p:ro")
+    vars+=(PROJECT=/p)
+  fi
+  local dir="$OUT_ROOT/$util/contract"
+  mkdir -p "$dir"
+  local tag="$target-$checkpoint-$set"
+  local log="$dir/$tag.log" report="$dir/results-$tag.json" rc=0
+  rm -f "$report"
+  note "$util: contract tests, ${CON_CANDIDATE:-the GNU adapter}, checkpoint $checkpoint, set $set (make test ${vars[*]})"
+  set +e
+  docker_run "$AGENT_IMAGE" "${mounts[@]}" -v "$dir:/out" -- \
+    sh -c 'make --no-print-directory test "$@"; rc=$?; cp /tmp/contract-build/results.json "/out/$0" 2>/dev/null; exit $rc' \
+    "results-$tag.json" "${vars[@]}" >"$log" 2>&1
+  rc=$?
+  set -e
+  if [ "$VERBOSE" = 1 ]; then cat "$log"
+  else grep -aE '^(FAIL|SKIP|MISS) |error:' "$log" | head -60 || true
+  fi
+  local line
+  line=$(grep -a '^contract tests (' "$log" | tail -1 | sed 's/ -> .*//; s/^contract tests (//; s/): /: /' || true)
+  if [ ! -f "$report" ]; then
+    echo "-- last lines of $log:"; tail -40 "$log"
+    add_summary "contract    FAIL  $target, checkpoint $checkpoint, set $set: no results (log: $log)"
     return 1
   fi
-  add_summary "coverage    PASS  $funcs; $lines"
+  echo "contract: $line${line:+ }(report: $report, log: $log)"
+  if [ $rc -ne 0 ]; then
+    add_summary "contract    FAIL  $line"
+    return 1
+  fi
+  add_summary "contract    PASS  $line"
 }
 
 # ---------------------------------------------------------------- regression
@@ -415,13 +595,19 @@ case $1 in
   list) cmd_list; exit 0;;
 esac
 UTIL=$1; shift
-[ $# -ge 1 ] || die "missing subcommand for $UTIL (build, unit, coverage, regression, all)"
+[ $# -ge 1 ] || die "missing subcommand for $UTIL (build, unit, coverage, regression, contract, all)"
 CMD=$1; shift
 [ -d "$HERE/$UTIL" ] || die "no such utility: coreutils/$UTIL (try: coreutils/run-tests list)"
 command -v docker >/dev/null || die "docker is required"
 
 while [ $# -gt 0 ]; do
   case $1 in
+    --set) [ $# -ge 2 ] || die "--set needs visible, hidden or all"; TEST_SET=$2; shift;;
+    --set=*) TEST_SET=${1#*=};;
+    --checkpoint) [ $# -ge 2 ] || die "--checkpoint needs a checkpoint id"; CON_CHECKPOINT=$2; shift;;
+    --checkpoint=*) CON_CHECKPOINT=${1#*=};;
+    --candidate) [ $# -ge 2 ] || die "--candidate needs a file"; CON_CANDIDATE=$2; shift;;
+    --candidate=*) CON_CANDIDATE=${1#*=};;
     --heldout) REG_SUITES=(hidden);;
     --all) REG_SUITES=(visible hidden);;
     --oracle) REG_ORACLE=1;;
@@ -433,7 +619,8 @@ while [ $# -gt 0 ]; do
                  UNIT_PROJECT=$(cd "$REG_PROJECT" && pwd);;
     --image) [ $# -ge 2 ] || die "--image needs a name"; REG_IMAGE=$2; shift;;
     --image=*) REG_IMAGE=${1#*=};;
-    --root) USER_FLAG="0:0";;
+    --root) USER_FLAG="0:0"; UNIT_PASSES=(root);;
+    --user) UNIT_PASSES=(user);;
     --no-shared) NO_SHARED=1;;
     --no-group) GROUP_ADD="";;
     -v|--verbose) VERBOSE=1;;
@@ -442,9 +629,15 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+case $TEST_SET in ""|visible|hidden|all) ;; *) die "--set must be visible, hidden or all";; esac
+case $CMD in contract) ;; *)
+  [ -z "$CON_CHECKPOINT" ] && [ -z "$CON_CANDIDATE" ] || die "--checkpoint/--candidate apply to contract only";;
+esac
 case $CMD in
-  unit|coverage) [ "$REG_ORACLE" = 0 ] || die "--oracle applies to regression only";;
-  regression) [ ${#UNIT_MAKEVARS[@]} -eq 0 ] || die "VAR=value applies to unit/coverage only"
+  unit|coverage|contract) [ "$REG_ORACLE" = 0 ] || die "--oracle applies to regression only";;
+  regression) [ ${#UNIT_MAKEVARS[@]} -eq 0 ] || die "VAR=value applies to unit/coverage/contract only"
+              case $TEST_SET in visible) REG_SUITES=(visible);; hidden) REG_SUITES=(hidden);;
+                                all) REG_SUITES=(visible hidden);; esac
               [ "$REG_ORACLE" = 0 ] || [ -z "$REG_PROJECT" ] || die "use --project or --oracle, not both";;
 esac
 
@@ -455,16 +648,19 @@ case $CMD in
         if run_shared "$UTIL"; then cmd_shared "$UTIL" || status=1; fi;;
   coverage) cmd_coverage "$UTIL" || status=1;;
   regression) cmd_regression "$UTIL" || status=1;;
+  contract) cmd_contract "$UTIL" || status=1;;
   all)
     [ -z "$REG_PROJECT" ] && [ "$REG_ORACLE" = 0 ] || die "all always uses the vendored GNU source"
     REG_SUITES=(visible hidden)
+    case $TEST_SET in visible) REG_SUITES=(visible);; hidden) REG_SUITES=(hidden);; esac
     cmd_build "$UTIL" || status=1
     cmd_unit "$UTIL" || status=1
     if run_shared "$UTIL"; then cmd_shared "$UTIL" || status=1; fi
     cmd_coverage "$UTIL" || status=1
+    if has_contract "$UTIL"; then cmd_contract "$UTIL" || status=1; fi
     if [ -n "$BUILT" ]; then cmd_regression "$UTIL" || status=1; fi
     ;;
-  *) die "unknown subcommand: $CMD (build, unit, coverage, regression, all)";;
+  *) die "unknown subcommand: $CMD (build, unit, coverage, regression, contract, all)";;
 esac
 print_summary
 exit $status

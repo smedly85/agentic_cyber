@@ -103,6 +103,8 @@ TEST (core_copy_source_name_too_long)
 
 TEST (core_copy_source_unreadable)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; core_opts (&x);
   write_file ("a", "secret", 0000);
   CAP_ERR ();
@@ -116,6 +118,8 @@ TEST (core_copy_source_unreadable)
 
 TEST (core_copy_dest_dir_unwritable)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; core_opts (&x);
   write_file ("a", "x", 0644);
   make_dir ("d", 0555);

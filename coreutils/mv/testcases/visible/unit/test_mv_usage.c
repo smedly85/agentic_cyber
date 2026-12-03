@@ -622,7 +622,7 @@ TEST_XFAIL (oputs_tab_separated_description,
 }
 
 /* What 9.11 does output for that line (pins the current behaviour).  */
-TEST (oputs_tab_separated_description_current_output)
+TEST_GNU_PIN (oputs_tab_separated_description_current_output, "oputs_tab_separated_description")
 {
   setenv ("TERM", "xterm", 1);
   int rc;

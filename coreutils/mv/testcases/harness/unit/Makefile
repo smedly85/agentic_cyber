@@ -17,10 +17,20 @@ CC = clang
 endif
 PROJECT ?= ../../../gnu
 P := $(abspath $(PROJECT))
+# TEST_XFAIL (a documented GNU bug) is an expected failure only when PROJECT is this
+# utility's own GNU tree (REFERENCE=gnu, which defines UNIT_REFERENCE_GNU); against any
+# other tree (REFERENCE=other, e.g. a depth rewrite) the test must pass. Detected from
+# PROJECT; set REFERENCE=gnu for a pristine copy of the GNU tree mounted elsewhere.
+GNU_TREE := $(abspath $(CURDIR)/../../../gnu)
+REFERENCE ?= $(if $(filter $(or $(realpath $(GNU_TREE)),$(GNU_TREE)),$(or $(realpath $(P)),$(P))),gnu,other)
+$(if $(filter-out gnu other,$(REFERENCE)),$(error REFERENCE must be gnu or other))
+# Test binaries depend on this stamp, so switching REFERENCE rebuilds them.
+REFSTAMP = $(OUT)/.reference-$(REFERENCE)
 OUT ?= /tmp/mv-unit-build
 # mv's translation units: its own (mv, remove) and the copy layer it shares with cp.
 TUS = mv remove copy copy-file-data cp-hash force-link selinux
 CPPFLAGS = -I$(CURDIR) -I$(P) -I$(P)/lib -I$(P)/src
+CPPFLAGS += $(if $(filter gnu,$(REFERENCE)),-DUNIT_REFERENCE_GNU)
 WARN = -Wno-format-extra-args -Wno-implicit-const-int-float-conversion \
        -Wno-tautological-constant-out-of-range-compare -Wno-unused-function
 CFLAGS ?= -g -O0
@@ -57,10 +67,14 @@ SHARED_TESTS = $(sort $(foreach d,$(CP_UNIT),$(foreach t,$(SHARED_TUS),$(wildcar
 SHARED_BINS = $(patsubst %.c,$(OUT)/shared/%,$(sort $(notdir $(SHARED_TESTS))))
 shared_src = $(firstword $(filter %/test_$(1).c,$(SHARED_TESTS)))
 
+$(OUT)/.reference-%:
+	@mkdir -p $(dir $@); rm -f $(OUT)/.reference-*; touch $@
+
 .PHONY: test shared coverage clean check-names
 # Keep the shared objects between runs (they are otherwise intermediate files).
 .SECONDARY:
 test: check-names $(BINS)
+	@echo "== reference: $(REFERENCE) (TEST_XFAIL $(if $(filter gnu,$(REFERENCE)),is an expected failure: PROJECT is the GNU tree,must pass: PROJECT is not the GNU tree))"
 	@rc=0; for b in $(BINS); do echo "== $$(basename $$b)"; $$b || rc=1; done; exit $$rc
 
 shared: $(SHARED_BINS)
@@ -80,18 +94,18 @@ $(OUT)/obj/%.o: $(P)/src/%.c
 	$(CC) -std=gnu23 $(CPPFLAGS) $(WARN) $(CFLAGS) $(COV) $(if $(filter mv,$*),-Dmain=mv_main) -c -o $@ $<
 
 .SECONDEXPANSION:
-$(OUT)/test_%: test_%.c $(HELPERS) $$(call others,$$<)
+$(OUT)/test_%: test_%.c $(REFSTAMP) $(HELPERS) $$(call others,$$<)
 	@mkdir -p $(OUT)
 	$(CC) -std=gnu23 $(CPPFLAGS) $(WARN) $(CFLAGS) $(COV) -o $@ $(abspath $<) \
 	  $(call others,$<) $(LIBS)
 
-$(OUT)/shared/test_%: $$(call shared_src,$$*) $(wildcard $(CP_HELPERS)/*.h) $$(call others,test_$$*.c)
+$(OUT)/shared/test_%: $$(call shared_src,$$*) $(REFSTAMP) $(wildcard $(CP_HELPERS)/*.h) $$(call others,test_$$*.c)
 	@mkdir -p $(OUT)/shared
 	$(CC) -std=gnu23 -I$(CP_HELPERS) $(CPPFLAGS) $(WARN) $(CFLAGS) $(COV) -o $@ $< \
 	  $(call others,$<) $(LIBS)
 
 coverage:
-	rm -rf $(OUT)-cov
+	$(if $(COVERAGE_KEEP),,rm -rf $(OUT)-cov)
 	$(MAKE) test OUT=$(OUT)-cov COV="--coverage -DUNIT_COVERAGE" || true
 	if [ -n "$(SHARED_TESTS)" ] && [ -z "$(T)" ]; then \
 	  $(MAKE) shared OUT=$(OUT)-cov COV="--coverage -DUNIT_COVERAGE" || true; fi

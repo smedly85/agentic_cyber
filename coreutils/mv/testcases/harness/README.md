@@ -30,13 +30,20 @@ each case through GNU mv 9.11 and records what it did.
 
 A checkpoint runs only the cases whose `flags` are all implemented and that
 carry no tag in `config.json` `excluded_tags` (a case listing `absent_flags`
-also needs those options to be unimplemented; the current corpus has none):
+also needs those options to be unimplemented; the current corpus has none).
+Since the option-spelling rule (`src/harness/checkpoint_scope.py`), a checkpoint
+also drops every case whose argv, fixtures, environment or expected output spell an
+option the checkpoint does not implement (a later checkpoint's, or one outside the
+ladder; `--help`/`--version` exempt), together with its dual in the other corpus.
+Bundle, visible judge and held-out judge share that selection and see cases under
+neutral ids (`case-0001`, ...) without tags or flags. In scope per checkpoint
+(before the rule in brackets):
 
 | Checkpoint | Implemented | Public | Held-out |
 |---|---|---|---|
-| 000 base | none | 154 | 154 |
-| 001 force | -f | 175 | 175 |
-| 002 interactive | -f -i | 230 | 230 |
+| 000 base | none | 151 [154] | 151 [154] |
+| 001 force | -f | 172 [175] | 172 [175] |
+| 002 interactive | -f -i | 229 [230] | 229 [230] |
 | GNU mv (`--all-flags`) | all | 1296 | 1296 |
 
 Of the public cases, 354 are tagged `gnu-only`, 1066 freeze GNU's exact stderr,
@@ -154,4 +161,4 @@ the oracle image) freezes the corpus twice, checks bundle isolation and runs the
 oracle self-pass at every checkpoint; the frozen corpora
 `../{visible,hidden}/cases.json.gz` are also the depth suites' corpora, run
 with `coreutils/run-tests mv regression`. The vendored `../../gnu` build and
-`/opt/gnu/bin/mv` pass 1296/1296 on each; as `c_mv`, 230/230 (1066 out of scope).
+`/opt/gnu/bin/mv` pass 1296/1296 on each; as `c_mv`, 229/229 at 002.

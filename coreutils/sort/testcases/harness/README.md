@@ -37,6 +37,10 @@ tag (`config.json`: `debug`, `doc`, `compress`, `files0`, `obsolete`,
 `gnu-only`; an argument `-y[DIGITS]` counts as `obsolete`); a case listing
 `absent_flags` also needs those options to be unimplemented. A case with
 several stdin modes runs once per mode, except `file` in stdin-only scope.
+The option-spelling rule (`src/harness/checkpoint_scope.py`: no case may spell
+an option its checkpoint does not implement, duals dropped together) removes no
+sort case at any checkpoint; cases leave the controller under neutral ids
+(`case-0001`, ...) without tags or flags.
 Executed runs per checkpoint (`validation.json`; the original corpus alone gave
 14/20/25/60/83 and 6/10/13/26/37):
 

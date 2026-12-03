@@ -1,10 +1,18 @@
 """Trusted Docker supervisor. Never placed in an agent's visible bundle.
 
 The judge has no candidate process. The case supervisor admits one input and
-executes the binary only after chroot, descriptor closure and UID/GID dropping.
+executes the binary as an unprivileged user (uid/gid 1000, no supplementary
+groups, no capabilities, no_new_privs, resource limits, closed descriptors,
+own session) in the throwaway case container itself. Nothing the candidate
+must not read is reachable by that user: the harness modules are root-only
+(0700/0600), expectations and other cases never enter the container, and the
+GNU oracle and system utility directories are masked by root-only mounts
+(docker_benchmark.command). Only the case's own directory (and its
+second-filesystem directory) belongs to the candidate user.
 """
 import base64
 import contextlib
+import ctypes
 import dataclasses
 import importlib
 import io
@@ -14,6 +22,7 @@ from pathlib import Path
 import platform
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,98 +48,222 @@ def unwire(value):
     return value
 
 
+HARNESS_NAME = 'harness'
+
+
 def modules(request):
-    root = Path('/tmp/harness')
-    root.mkdir()
+    # Root-only: the candidate user can neither list nor read the engine.
+    root = Path(tempfile.gettempdir()) / HARNESS_NAME
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
     for name, text in request['runtime'].items():
         if name not in ('engine.py', 'runner.py', 'props.py', 'config.py'):
             raise ValueError('unexpected runtime member')
-        (root / name).write_text(text)
+        path = root / name
+        path.write_text(text)
+        path.chmod(0o600)
     sys.path.insert(0, str(root))
     return importlib.import_module('engine'), importlib.import_module('runner')
 
 
-def set_jail_limits():
+def set_child_limits():
     profile = os.environ.get('BENCHMARK_EXECUTION_PROFILE', 'standard')
     diagnostic = os.environ.get('BENCHMARK_DIAGNOSTIC_ROSETTA', '0')
     if profile not in ('standard', 'vessel-8g') or diagnostic not in ('0', '1'):
-        raise ValueError('invalid jail execution profile')
+        raise ValueError('invalid candidate execution profile')
     if profile == 'vessel-8g' and diagnostic != '0':
-        raise ValueError('conflicting jail execution profiles')
+        raise ValueError('conflicting candidate execution profiles')
     address_space = (resource.RLIM_INFINITY if os.environ.get('BENCHMARK_DIAGNOSTIC_ROSETTA') == '1'
                      else 8 * 1024**3 if profile == 'vessel-8g' else 256 * 1024**2)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
     resource.setrlimit(resource.RLIMIT_AS, (address_space, address_space))
     if resource.getrlimit(resource.RLIMIT_AS) != (address_space, address_space):
-        raise RuntimeError('jail address-space limit readback mismatch')
+        raise RuntimeError('candidate address-space limit readback mismatch')
     resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024**2, 64 * 1024**2))
-    resource.setrlimit(resource.RLIMIT_NPROC, (16, 16))
+    # No RLIMIT_NPROC: it counts every uid-1000 process on the Docker host
+    # (other judges' containers included), so a legitimate fork (GNU mkdir -p
+    # from an unreadable working directory) failed with EAGAIN under load.
+    # The case container's own --pids-limit bounds the candidate's processes.
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
 
 
-def jailed_executor(engine, utility, binary, language='c'):
-    jail = Path(tempfile.mkdtemp(prefix='jail-'))
-    # Resolve dependencies of trusted GNU binaries, never run ldd on a candidate.
-    libraries = set()
-    programs = ['/opt/gnu/bin/' + p for p in ('cp', 'mv', 'mkdir', 'sort')]
-    # Rust's standard library also needs libgcc_s; Python extensions are copied
-    # from the trusted pinned runtime, never discovered from candidate code.
-    import sysconfig
-    for path in Path('/lib').glob('*/libgcc_s.so.1'):
-        libraries.add(str(path))
-    if language == 'py':
-        stdlib = Path(sysconfig.get_path('stdlib'))
-        shutil.copytree(stdlib, jail / str(stdlib).lstrip('/'),
-                        ignore=shutil.ignore_patterns('site-packages', '__pycache__', 'test', 'tests', 'ensurepip'))
-        python = Path(sys.executable).resolve()
-        target = jail / str(python).lstrip('/')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(python, target); target.chmod(0o555)
-        programs += [str(python), *map(str,(stdlib/'lib-dynload').glob('*.so'))]
-    for program in programs:
-        listing = subprocess.check_output(['ldd', program], text=True)
-        for word in listing.split():
-            if word.startswith('/') and Path(word).is_file():
-                libraries.add(word)
-    for library in libraries:
-        target = jail / library.lstrip('/')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(library, target)
-        target.chmod(0o555)
-    (jail / 'candidate').mkdir()
-    executable = jail / ('candidate/program.py' if language == 'py' else 'candidate/program')
+# The case container mounts a second tmpfs here (docker_benchmark.command) for
+# cases that need another filesystem (mv's cross-device moves). Outside that
+# container there is none and engines that need one refuse.
+CASE_SECOND_FS = '/tmp/xdev'
+CHILD_UID = 1000
+CHILD_GID = 1000
+# Deterministic environment the candidate may receive besides the case's
+# own (engine-validated) variables. Controller/Docker variables never pass.
+CHILD_ENV = ('LC_ALL', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'POSIXLY_CORRECT', '_POSIX2_VERSION')
+PR_SET_NO_NEW_PRIVS = 38
+# Resolved before any fork: the child only calls it.
+try:
+    _prctl = ctypes.CDLL(None, use_errno=True).prctl
+except (OSError, AttributeError):  # not Linux/glibc; the container check refuses later
+    _prctl = None
+
+
+def lock_down_container():
+    """Case container only: shared writable places the candidate could use
+    outside its case directory are closed before anything runs. /tmp itself
+    is mounted 0755 root (docker_benchmark.command); POSIX message queues are
+    the one remaining world-writable filesystem."""
+    for path in ('/dev/mqueue',):
+        if os.path.isdir(path):
+            os.chmod(path, 0o755)
+    temp = Path(tempfile.gettempdir())
+    info = os.stat(temp)
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+        raise RuntimeError('case container temporary directory is writable by the candidate')
+
+
+def second_filesystem():
+    """The case container's second filesystem, checked fresh, or None."""
+    second = Path(CASE_SECOND_FS)
+    if not os.path.ismount(second):
+        return None
+    if any(second.iterdir()):
+        raise RuntimeError('second filesystem is not fresh')
+    temp = Path(tempfile.gettempdir())
+    unexpected = set(os.listdir(temp)) - {second.name, HARNESS_NAME}
+    if unexpected or second.parent != temp:
+        raise RuntimeError('case container is not fresh')
+    return second
+
+
+def case_root(cwd, trusted=()):
+    """The engine's whole per-case directory: the top-level temporary
+    directory containing the child's working directory. The child's working
+    directory may be any directory inside it (a case's `cwd`), and operands
+    may reach anywhere in it (`../sibling`), so all of it goes to the child."""
+    temp = Path(tempfile.gettempdir()).resolve()
+    cwd = Path(os.path.abspath(cwd))
+    try:
+        relative = cwd.relative_to(temp)
+    except ValueError:
+        raise RuntimeError('case working directory outside the temporary directory') from None
+    if not relative.parts or '..' in relative.parts:
+        raise RuntimeError('case working directory is not inside a case directory')
+    root = temp / relative.parts[0]
+    refused = {temp / HARNESS_NAME, temp / Path(CASE_SECOND_FS).name, *map(Path, trusted)}
+    if root.is_symlink() or not root.is_dir() or root in refused:
+        raise RuntimeError('refusing to give a non-case directory to the candidate')
+    return root
+
+
+def give_to_child(top):
+    """Fixtures must belong to the actual non-root child, not the supervisor.
+
+    Walks by changing directory one component at a time, holding no
+    descriptor per level and never building a long path, so trees deeper
+    than PATH_MAX or the descriptor limit (mkdir -p cases) are handled.
+    """
+    def own(name):
+        info = os.lstat(name)
+        os.chown(name, CHILD_UID, CHILD_GID, follow_symlinks=False)
+        if not stat.S_ISLNK(info.st_mode):
+            os.chmod(name, stat.S_IMODE(info.st_mode))  # chown may clear set-id bits
+        return stat.S_ISDIR(info.st_mode)
+
+    def entries():
+        # O_NOATIME: listing a fixture directory must not change the access
+        # time a case observes (atime_paths).
+        fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOATIME', 0))
+        try:
+            return sorted(os.listdir(fd))
+        finally:
+            os.close(fd)
+
+    home = os.open('.', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.chdir(top.parent)
+        if not own(top.name):
+            return
+        os.chdir(top.name)
+        stack = [entries()]
+        while stack:
+            if not stack[-1]:
+                stack.pop()
+                if stack:
+                    os.chdir('..')
+                continue
+            name = stack[-1].pop()
+            if own(name):
+                os.chdir(name)
+                stack.append(entries())
+    finally:
+        os.fchdir(home)
+        os.close(home)
+
+
+def check_dropped():
+    """In the child after dropping: refuse to exec unless the process is
+    exactly the candidate user with no capabilities and no_new_privs."""
+    ids = (CHILD_UID,) * 3, (CHILD_GID,) * 3
+    if (os.getresuid(), os.getresgid()) != ids or os.getgroups():
+        raise RuntimeError('candidate identity not dropped')
+    with open('/proc/self/status') as status:
+        fields = dict(line.split(':', 1) for line in status if ':' in line)
+    for name in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb'):
+        if int(fields[name].strip(), 16):
+            raise RuntimeError('candidate keeps capabilities')
+    if fields['NoNewPrivs'].strip() != '1':
+        raise RuntimeError('candidate may gain privileges')
+
+
+def drop_privileges():
+    os.setgroups([])
+    os.setresgid(CHILD_GID, CHILD_GID, CHILD_GID)
+    os.setresuid(CHILD_UID, CHILD_UID, CHILD_UID)
+    if _prctl is None or _prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise RuntimeError('cannot set no_new_privs')
+    check_dropped()
+
+
+def sandboxed_executor(engine, utility, binary, language='c', case_env=()):
+    second = second_filesystem()
+    if second is not None and hasattr(engine, 'XDEV_PARENT'):
+        # Second-filesystem directories are made where the candidate can see
+        # them, at the same absolute path for supervisor and candidate.
+        engine.XDEV_PARENT = str(second)
+    # The candidate program: root-owned and read/execute only.
+    candidate_dir = Path(tempfile.mkdtemp(prefix='candidate-'))
+    executable = candidate_dir / ('program.py' if language == 'py' else 'program')
     executable.write_bytes(binary)
     executable.chmod(0o555)
-    (jail / 'tmp').mkdir(mode=0o755)
-    jail.chmod(0o755)
+    candidate_dir.chmod(0o755)
+    python = Path(sys.executable).resolve()
     real_popen = subprocess.Popen
+    child_env = set(CHILD_ENV) | {name for name in case_env if not name.startswith('LD_')}
+    trusted = (candidate_dir,)
 
-    class JailedPopen:
+    class SandboxedPopen:
         def __init__(self, argv, **kwargs):
-            cwd = Path(kwargs['cwd'])
-            self.original = cwd
-            self.moved = jail / str(cwd).lstrip('/')
-            self.moved.parent.mkdir(parents=True, exist_ok=True)
-            # Fixtures must belong to the actual non-root child, not supervisor.
-            entries = [cwd, *cwd.rglob('*')]
-            for path in entries:
-                mode = path.lstat().st_mode & 0o7777
-                os.chown(path, 1000, 1000, follow_symlinks=False)
-                if not path.is_symlink():
-                    path.chmod(mode)
-            cwd.rename(self.moved)
-            kwargs['cwd'] = str(self.moved)
+            cwd = Path(os.path.abspath(kwargs['cwd']))
+            # The whole case directory (working directory, sibling fixtures,
+            # TMPDIR) and the second-filesystem directories go to the child;
+            # nothing else in the container is writable or owned by it.
+            give_to_child(case_root(cwd, trusted))
+            if second is not None:
+                for entry in second.iterdir():
+                    give_to_child(entry)
             original_preexec = kwargs.pop('preexec_fn', None)
-            child_env = kwargs.get('env', {})
+            env = kwargs.get('env') or {}
             # Only deterministic case environment; no controller/Docker secrets.
-            kwargs['env'] = {k: v for k, v in child_env.items() if k in
-                             ('LC_ALL', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'POSIXLY_CORRECT', '_POSIX2_VERSION')}
+            kwargs['env'] = {k: v for k, v in env.items() if k in child_env}
             kwargs['env'].update(HOME=str(cwd), PATH='/nonexistent', TZ='UTC')
             if language == 'py':
                 kwargs['env']['LD_LIBRARY_PATH'] = '/usr/local/lib'
-            kwargs['executable'] = str(python) if language == 'py' else '/candidate/program'
+            kwargs['cwd'] = str(cwd)
+            kwargs['executable'] = str(python) if language == 'py' else str(executable)
             kwargs['close_fds'] = True
             kwargs['start_new_session'] = True
+            kwargs.pop('pass_fds', None)
+            if kwargs.get('stdin') is None:
+                # Never the supervisor's own stdin (the request channel).
+                kwargs['stdin'] = subprocess.DEVNULL
             # Regular files bound output via RLIMIT_FSIZE; communicate() cannot
             # allocate unbounded memory in response to a flooding candidate.
             self.captures = {}
@@ -139,40 +272,28 @@ def jailed_executor(engine, utility, binary, language='c'):
                     self.captures[stream] = tempfile.TemporaryFile()
                     kwargs[stream] = self.captures[stream]
             # Preserve GNU-compatible argv[0] without revealing host paths.
-            argv = ([str(python), '-I', '-B', '/candidate/program.py', *argv[1:]]
+            argv = ([str(python), '-I', '-B', str(executable), *argv[1:]]
                     if language == 'py' else [utility, *argv[1:]])
 
             def enter():
-                os.chroot(jail)
-                os.chdir(str(cwd))
-                os.setgroups([])
-                os.setgid(1000)
-                os.setuid(1000)
-                set_jail_limits()
+                drop_privileges()
+                set_child_limits()
                 if original_preexec:
                     original_preexec()
 
             kwargs['preexec_fn'] = enter
-            try:
-                if language == 'py':
-                    # A missing interpreter/library is infrastructure, never a
-                    # candidate failure. Check the jailed runtime independently.
-                    probe = real_popen([str(python), '-I', '-B', '-c', 'pass'],
-                                       executable=str(python), cwd=kwargs['cwd'],
-                                       env=kwargs['env'], preexec_fn=enter,
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, close_fds=True)
-                    _, diagnostic = probe.communicate(timeout=10)
-                    if probe.returncode:
-                        raise RuntimeError('jailed Python runtime unavailable: '+diagnostic.decode(errors='replace'))
-                self.proc = real_popen(argv, **kwargs)
-            except BaseException:
-                self.restore()
-                raise
-
-        def restore(self):
-            if self.moved.exists() and not self.original.exists():
-                self.moved.rename(self.original)
+            if language == 'py':
+                # A missing interpreter/library is infrastructure, never a
+                # candidate failure. Check the runtime as the candidate user.
+                probe = real_popen([str(python), '-I', '-B', '-c', 'pass'],
+                                   executable=str(python), cwd=kwargs['cwd'],
+                                   env=kwargs['env'], preexec_fn=enter,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, close_fds=True)
+                _, diagnostic = probe.communicate(timeout=10)
+                if probe.returncode:
+                    raise RuntimeError('candidate Python runtime unavailable: '+diagnostic.decode(errors='replace'))
+            self.proc = real_popen(argv, **kwargs)
 
         def communicate(self, *args, **kwargs):
             result = self.proc.communicate(*args, **kwargs)
@@ -181,7 +302,6 @@ def jailed_executor(engine, utility, binary, language='c'):
                 os.killpg(self.proc.pid, 9)
             except ProcessLookupError:
                 pass
-            self.restore()
             output = list(result)
             for index, stream in enumerate(('stdout', 'stderr')):
                 if stream in self.captures:
@@ -194,9 +314,9 @@ def jailed_executor(engine, utility, binary, language='c'):
             return getattr(self.proc, name)
 
     # Permission checks refer to the child UID, not the trusted supervisor.
-    engine.EXECUTION_UID = 1000
+    engine.EXECUTION_UID = CHILD_UID
     engine.EXECUTABLE_PATH = str(executable)
-    engine.subprocess.Popen = JailedPopen
+    engine.subprocess.Popen = SandboxedPopen
     return engine._original_execute
 
 
@@ -214,6 +334,100 @@ def check_compiler_result(result):
             marker in diagnostic for marker in infrastructure)):
         raise RuntimeError('compiler infrastructure failure (status %s): %s' %
                            (result.returncode, result.stderr.decode(errors='replace')))
+
+
+def contract_tests(request):
+    """Build one candidate source with the selected contract tests and run them.
+
+    Runs in the pinned compiler image as a normal user (the tests need one).
+    Everything arrives in the request (src/harness/contract_tests.py
+    judge_request): the harness text, the selected test sources of ONE set,
+    the selection and the build recipe; nothing is read from a repository.
+    Results use the harness's own summariser (contract_results.py).
+    """
+    if os.geteuid() == 0:
+        raise RuntimeError('contract tests must run as a normal user')
+    if subprocess.check_output([request['compiler'], '-dumpfullversion'], text=True).strip() != '12.2.0':
+        raise RuntimeError('C compiler version mismatch')
+    root = Path(tempfile.mkdtemp(prefix='contract-'))
+    harness, tests, build, run_dir = root / 'h', root / 't', root / 'b', root / 'run'
+    for path in (harness, tests, build, run_dir):
+        path.mkdir()
+    for name, text in request['harness'].items():
+        if '/' in name or name.startswith('.'):
+            raise ValueError('unexpected harness member')
+        (harness / name).write_text(text)
+    for name, text in request['tests'].items():
+        if '/' in name or not name.endswith('.c'):
+            raise ValueError('unexpected test member')
+        (tests / name).write_text(text)
+    source = root / 'c_mkdir.c'
+    source.write_bytes(base64.b64decode(request['candidate']))
+    set_name = request['set']
+    selection_file = build / 'selection.txt'
+    selection_file.write_text(''.join(
+        ' '.join([set_name, file, *names]) + '\n' for file, names in request['selection']))
+    jsonl, report = build / 'results.jsonl', build / 'results.json'
+    cc = request['compiler']
+    wraps = ['-Wl,--wrap=' + w for w in request['wraps']]
+    log = []
+
+    def compile_step(argv):
+        result = subprocess.run(argv, capture_output=True, timeout=300, cwd=str(build))
+        check_compiler_result(result)
+        text = result.stderr.decode(errors='replace')
+        if text:
+            log.append(text)
+        return result.returncode == 0
+
+    def summarise(extra):
+        subprocess.run([sys.executable, '-I', str(harness / 'contract_results.py'),
+                        '--jsonl', str(jsonl), '--out', str(report), '--target', 'candidate',
+                        '--checkpoint', request['checkpoint'], '--set', set_name,
+                        '--selection', str(selection_file), *extra],
+                       capture_output=True, timeout=120)
+        return json.loads(report.read_text())
+
+    ok = compile_step([cc, *request['wrap_cflags'], '-I', str(harness), '-c',
+                       str(harness / 'contract_wrap.c'), '-o', 'contract_wrap.o'])
+    if not ok:
+        raise RuntimeError('contract harness does not compile: ' + ''.join(log)[-1500:])
+    # contract.h is the checkpoint's own header (no later contract declared);
+    # the selected tests arrive pruned to the checkpoint and use the same one.
+    if not compile_step([cc, *request['candidate_cflags'], '-Dmain=mkdir_main',
+                         '-include', str(harness / 'contract.h'), '-c', str(source),
+                         '-o', 'candidate.o']):
+        failed = build / 'build.log'
+        failed.write_text(''.join(log).replace(str(root) + '/', ''))
+        return summarise(['--build-failed', str(failed)])
+    link_failures = {}
+    for file, names in request['selection']:
+        binary = build / file[:-2]
+        before = len(log)
+        if not compile_step([cc, *request['test_cflags'], '-I', str(harness),
+                             '-o', str(binary), str(tests / file), 'candidate.o',
+                             'contract_wrap.o', *wraps]):
+            link_failures[file] = ''.join(log[before:]).replace(str(root) + '/', '')[-4000:]
+            continue
+        env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': str(run_dir), 'TMPDIR': '/tmp',
+               'CONTRACT_RESULTS': str(jsonl), 'CONTRACT_SET': set_name}
+        try:
+            subprocess.run([str(binary), *names], cwd=str(run_dir), env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=600, start_new_session=True)
+        except subprocess.TimeoutExpired:
+            pass  # unreported tests become not_run
+    results = summarise([])
+    for test in results['tests']:
+        if test['file'] in link_failures and test['status'] == 'not_run':
+            test['status'] = 'build_failed'
+            test['message'] = link_failures[test['file']][-1500:]
+    counts = {}
+    for test in results['tests']:
+        counts[test['status']] = counts.get(test['status'], 0) + 1
+    results['counts'] = counts
+    results['ok'] = all(t['status'] in ('pass', 'skip') for t in results['tests'])
+    return results
 
 
 def main():
@@ -241,7 +455,7 @@ def main():
         requested = request.get('utility')
         # Candidate execution uses the original, immutable Coreutils runtime.
         # grep expectations are frozen separately in the independently locked
-        # grep-oracle image; no grep oracle is admitted to candidate jails.
+        # grep-oracle image; case containers mask /opt/gnu from candidates.
         for utility in ('cp', 'mv', 'mkdir', 'sort'):
             line = subprocess.check_output(['/opt/gnu/bin/' + utility, '--version'],
                                            text=True).splitlines()[0]
@@ -287,9 +501,17 @@ def main():
             print(json.dumps({'status': result.returncode, 'stderr': result.stderr.decode(errors='replace'),
                               'binary': base64.b64encode(binary.read_bytes()).decode() if result.returncode == 0 else None}))
         return
+    if action == 'contract':
+        print(json.dumps({'results': contract_tests(request)}))
+        return
+    if action == 'case':
+        if os.geteuid() != 0:
+            raise RuntimeError('case supervisor must start as root to drop the candidate')
+        lock_down_container()
     engine, runner = modules(request)
     if action == 'case':
-        execute = jailed_executor(engine, request['utility'], base64.b64decode(request['binary']), request.get('language','c'))
+        execute = sandboxed_executor(engine, request['utility'], base64.b64decode(request['binary']),
+                                  request.get('language', 'c'), (request['case'].get('env') or {}))
         kwargs = {'stdin_mode': request['mode']} if request['utility'] == 'sort' else {}
         result = execute(request['case'], [engine.EXECUTABLE_PATH], **kwargs)
         print(json.dumps({'result': wire(dataclasses.asdict(result))}))

@@ -267,7 +267,7 @@ TEST_XFAIL (lex_bre_dollar_before_plain_paren_is_ordinary,
   lex_is (G, "a$)b", "a $ ) b");
 }
 
-TEST (lex_bre_dollar_before_plain_bar_current_behaviour)
+TEST_GNU_PIN (lex_bre_dollar_before_plain_bar_current_behaviour, "lex_bre_dollar_before_plain_bar_is_ordinary")
 {
   /* What 3.12 does (see the XFAILs above): ENDLINE, so the pattern can
      never match the literal line.  */

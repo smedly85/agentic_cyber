@@ -735,7 +735,7 @@ TEST_XFAIL (exec_mb_end_of_line_after_multibyte_character,
   CHECK_INT (eucjp_dollar (), 2);
 }
 
-TEST (exec_mb_end_of_line_after_multibyte_character_current_behaviour)
+TEST_GNU_PIN (exec_mb_end_of_line_after_multibyte_character_current_behaviour, "exec_mb_end_of_line_after_multibyte_character")
 {
   /* What 3.12 does: the match is found at END (offset 3), which
      EGexecute treats as no match.  Single-byte line ends are fine.  */
@@ -772,7 +772,7 @@ TEST_XFAIL (exec_mb_match_across_character_boundary,
   CHECK_INT (eucjp_straddle ("\xa4\xa2x*"), -1);
 }
 
-TEST (exec_mb_match_across_character_boundary_current_behaviour)
+TEST_GNU_PIN (exec_mb_match_across_character_boundary_current_behaviour, "exec_mb_match_across_character_boundary")
 {
   /* What 3.12 does: a match ending after the A2 byte (offset 3).  A
      line that really contains A is matched the same way, and with no

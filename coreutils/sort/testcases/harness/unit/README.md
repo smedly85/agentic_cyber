@@ -48,7 +48,8 @@ coreutils/run-tests sort unit --project DIR           # against another sort tre
 
 Current result (GNU 9.11, in `agent-c`): 937 tests in 35 files. As a normal user 928 pass,
 0 fail, 9 strict `XFAIL` (real GNU bugs), 0 skip, identical over two runs; as root 912
-pass, 9 xfail, 16 skip (permission-denial tests). `make coverage`: 135/135 functions
+pass, 9 xfail, 16 skip (permission-denial tests); `coreutils/run-tests sort unit` runs both
+passes (2026-12-02: skipped in both 0). `make coverage` (both passes): 135/135 functions
 executed, 2541/2550 lines. The files by area:
 
 | Area | Files | Tests |
@@ -88,8 +89,10 @@ bypasses; such tests `SKIP` as root. Against another sort tree, such as a depth-
 rewrite, pass `PROJECT=<dir>` (mount it into the container); it must have the same
 `src/`/`lib/` layout.
 
-Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented bug, strict: an
-unexpected pass fails), or `SKIP` (cannot run here), then a summary per file. `make test`
+Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented GNU bug: an expected
+failure only when `PROJECT` is this utility's own `gnu/` tree, where it is strict and an
+unexpected pass fails; against any other tree it is an ordinary test that must pass, and a
+failure is reported as `FAIL` with the bug it must not reproduce), or `SKIP` (cannot run here), then a summary per file. `make test`
 exits non-zero if anything fails or if a test file's name does not start with a known
 `test_<tu>_`.
 
@@ -119,5 +122,20 @@ exits non-zero if anything fails or if a test file's name does not start with a 
   when the result depends on it. Lines passed to `compare`/`keycompare` need the trailing
   delimiter in their `length`, as `fillbuf` produces them.
 - `-R` is deterministic with a `--random-source` file (`random_md5_state_init ("file")`).
-- `TEST_XFAIL(name, "reason")` documents a real bug; `SKIP("reason")` inside a test.
+- `TEST_XFAIL(name, "reason")` documents a real GNU bug: the test asserts the CORRECT
+  behaviour. The Makefile defines `UNIT_REFERENCE_GNU` only when `PROJECT` is this
+  utility's own `gnu/` tree (`REFERENCE=gnu`; detected from `PROJECT`, or set
+  `REFERENCE=gnu` for a pristine copy mounted elsewhere); then the test is a strict expected
+  failure. Against any other tree (`REFERENCE=other`, e.g. a depth rewrite) it must pass:
+  a rewrite must not reproduce GNU's bugs.
+- A test that pins GNU's actual, buggy behaviour (so the GNU run notices if it changes)
+  must never bind another tree: `TEST_GNU_PIN(name, "xfail_test")` for a whole test (not
+  run, reported `SKIP (GNU-only: ...)`, against another tree), `GNU_BUG(gnu_value,
+  correct_value)` for one expected value, or `if (UNIT_IS_GNU)` around an assertion whose
+  correct result is open.
+- `SKIP("reason")` inside a test. `coreutils/run-tests <util> unit` runs every test twice
+  in one container, as the calling user (with a supplementary group) and then as root, and
+  fails if a test FAILs in either pass or SKIPs in both (GNU-only pins aside). A test that
+  needs a normal user (a permission denial, which root bypasses) starts with
+  `if (geteuid () == 0) SKIP ("...")`; a test that needs root skips otherwise.
 - Test names must be unique within one binary (they are C identifiers).

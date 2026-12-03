@@ -136,7 +136,9 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
         # 126/127/2 from a missing judge, harness module or suite.
         assert meta["build_exit_code"] == 0
         assert meta["feature_test_exit_code"] == 1 and meta["extra_test_exit_code"] == 1, meta
-        assert "1/70 pass" in (attempt / "feature-tests.log").read_text()
+        # sort 000: 35 visible executions (checkpoint_scope selection); only the
+        # closed-pipe case passes (SIGPIPE is an allowed outcome there).
+        assert "1/35 pass" in (attempt / "feature-tests.log").read_text()
         assert "Held-out evaluation complete" in (attempt / "extra-tests.log").read_text()
         assert (attempt / "agent" / "session-01" / "out" / "trajectory-worker.json").is_file()
         assert (attempt / "candidate" / "c_sort.c").read_text().strip() == wrong

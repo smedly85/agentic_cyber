@@ -184,9 +184,11 @@ TEST (core_link_symlink_preserve_ownership_foreign_group)
   struct stat st;
   char const *sys = NULL;
   char const *cands[] = { "/proc/1/cwd", "/bin", "/lib", "/sbin", "/lib64" };
+  /* The link must also be readable (/proc/1/cwd is not when PID 1 is root's). */
+  char lbuf[256];
   for (size_t i = 0; i < sizeof cands / sizeof *cands; i++)
     if (lstat (cands[i], &st) == 0 && S_ISLNK (st.st_mode)
-        && st.st_uid != geteuid ())
+        && st.st_uid != geteuid () && readlink (cands[i], lbuf, sizeof lbuf) >= 0)
       { sys = cands[i]; break; }
   if (!sys)
     SKIP ("no symlink owned by another user available");

@@ -255,6 +255,8 @@ TEST (core_exist_update_older_relinks_earlier_hardlink)
 
 TEST (core_exist_update_older_relink_fails)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; core_opts (&x);
   x.update = UPDATE_OLDER;
   x.preserve_links = true;

@@ -511,7 +511,7 @@ TEST_XFAIL (mvr_backup_then_rename_fails_restores_dest,
   CHECK (!exists ("b~"));
 }
 
-TEST (mvr_backup_then_rename_fails_keeps_backup)
+TEST_GNU_PIN (mvr_backup_then_rename_fails_keeps_backup, "mvr_backup_then_rename_fails_restores_dest")
 {
   /* What 9.11 does in the case above: the source's directory is read-only,
      so the move fails only after the destination was renamed to its backup,
@@ -1793,7 +1793,7 @@ TEST_XFAIL (mvr_exchange_missing_dest,
   CHECK_STR (err, "mv: cannot exchange 'a' and 'b': No such file or directory\n");
 }
 
-TEST (mvr_exchange_missing_dest_current_message)
+TEST_GNU_PIN (mvr_exchange_missing_dest_current_message, "mvr_exchange_missing_dest")
 {
   /* What 9.11 prints today for the case above (the source is kept). */
   struct cp_options x; mc_opts (&x);

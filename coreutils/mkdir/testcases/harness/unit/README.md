@@ -37,12 +37,30 @@ coreutils/run-tests mkdir unit                         # every test file
 coreutils/run-tests mkdir unit T='test_savewd_*.c'     # one area
 coreutils/run-tests mkdir coverage                     # per-function line coverage
 coreutils/run-tests mkdir unit --project DIR           # against another mkdir tree
-coreutils/run-tests mkdir unit --root                  # as root (root-only tests run)
+coreutils/run-tests mkdir unit --root                  # only the root pass (--user: only the user pass)
+coreutils/run-tests mkdir unit --set hidden            # one set (visible, hidden, all)
 ```
 
-Current result (GNU 9.11, normal user): 480 tests in 35 files, 471 pass, 0 fail, 3 strict
-xfail, 6 skip (5 need root to change ownership, 1 needs a supplementary group); as root 414
-pass, 3 xfail, 63 skip. `make coverage`: 31/31 functions executed, 657/660 lines.
+`unit` and `coverage` run each test twice in one container, as the calling user (with a
+supplementary group) and then as root; a test may SKIP in one pass, never in both, and
+must not FAIL in either. Both passes, both sets, 2026-12-02: user 944 pass, 6 xfail, 10
+skip (they need root); root 828 pass, 6 xfail, 126 skip (permission denials); skipped in
+both: 0. Coverage counts both passes. Earlier single-pass figures: per set
+480 tests in 35 files, 472 pass, 0 fail, 3 strict xfail, 5 skip (they need root to change
+ownership); both sets 960 tests in 70 files, 944 pass, 6 xfail, 10 skip. Without a
+supplementary group (`--no-group`) one more test per set skips. As root (visible set, earlier
+run) 414 pass, 3 xfail, 63 skip. `make coverage`: 31/31 functions executed, 657/660 lines,
+for each set alone and for both.
+
+## Hidden duals
+
+`../../hidden/unit/` holds one dual per visible file, named `<visible stem>_hidden.c`
+(the Makefile rejects a file name present in both sets). A dual has the same test names,
+in the same order, with the same `TEST_XFAIL` markers, and checks the same behaviour with
+other names, modes, umasks, errnos and expected values. Where the behaviour leaves no room
+(a fixed GNU string, a boundary such as pid 1 or the digit '8'), the dual keeps the value
+and varies the rest. Both sets kill the same GNU mutants: main area 169/175, `mkdir-p`/
+`mkancesdirs`/`savewd`/`dirchownmod` 333/369, `modechange` 371/418 (each set alone).
 
 The tests build with the toolchain in the `agent-c` image (clang 21, the same as `../../../gnu`'s
 prebuilt gnulib). From the repository root:
@@ -66,8 +84,10 @@ tests check permission-denied behaviour, which root bypasses; tests that need pr
 depth-mode rewrite, pass `PROJECT=<dir>` (mount it into the container); it must have the
 same `src/`/`lib/` layout.
 
-Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented bug, strict: an
-unexpected pass fails), or `SKIP` (cannot run here), then a summary per file. `make test`
+Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented GNU bug: an expected
+failure only when `PROJECT` is this utility's own `gnu/` tree, where it is strict and an
+unexpected pass fails; against any other tree it is an ordinary test that must pass, and a
+failure is reported as `FAIL` with the bug it must not reproduce), or `SKIP` (cannot run here), then a summary per file. `make test`
 exits non-zero if anything fails or if a test file's name does not start with a known
 `test_<tu>_`.
 
@@ -86,5 +106,20 @@ exits non-zero if anything fails or if a test file's name does not start with a 
   `CHECK`, `CHECK_INT`, `CHECK_STR`, `CHECK_ERRNO`, `CHECK_EXITS(status, stmt)` for
   functions that exit; helpers `write_file`, `read_file`, `exists`, `file_mode`,
   `make_dir`, `set_stdin`, `capture`.
-- `TEST_XFAIL(name, "reason")` documents a real bug; `SKIP("reason")` inside a test.
+- `TEST_XFAIL(name, "reason")` documents a real GNU bug: the test asserts the CORRECT
+  behaviour. The Makefile defines `UNIT_REFERENCE_GNU` only when `PROJECT` is this
+  utility's own `gnu/` tree (`REFERENCE=gnu`; detected from `PROJECT`, or set
+  `REFERENCE=gnu` for a pristine copy mounted elsewhere); then the test is a strict expected
+  failure. Against any other tree (`REFERENCE=other`, e.g. a depth rewrite) it must pass:
+  a rewrite must not reproduce GNU's bugs.
+- A test that pins GNU's actual, buggy behaviour (so the GNU run notices if it changes)
+  must never bind another tree: `TEST_GNU_PIN(name, "xfail_test")` for a whole test (not
+  run, reported `SKIP (GNU-only: ...)`, against another tree), `GNU_BUG(gnu_value,
+  correct_value)` for one expected value, or `if (UNIT_IS_GNU)` around an assertion whose
+  correct result is open.
+- `SKIP("reason")` inside a test. `coreutils/run-tests <util> unit` runs every test twice
+  in one container, as the calling user (with a supplementary group) and then as root, and
+  fails if a test FAILs in either pass or SKIPs in both (GNU-only pins aside). A test that
+  needs a normal user (a permission denial, which root bypasses) starts with
+  `if (geteuid () == 0) SKIP ("...")`; a test that needs root skips otherwise.
 - Test names must be unique within one binary (they are C identifiers).

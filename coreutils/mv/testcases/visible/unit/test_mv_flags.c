@@ -658,7 +658,7 @@ TEST_XFAIL (flag_exchange_missing_destination,
 
 /* What 9.11 does output (pins the current behaviour), also into a
    directory and with several sources.  */
-TEST (flag_exchange_missing_destination_current_output)
+TEST_GNU_PIN (flag_exchange_missing_destination_current_output, "flag_exchange_missing_destination")
 {
   write_file ("a", "A", 0644);
   CHECK_INT (MV ("--exchange", "a", "b"), 1);
@@ -772,7 +772,7 @@ TEST_XFAIL (flag_strip_trailing_slashes_two_operands,
 }
 
 /* What 9.11 does (pins the current behaviour).  */
-TEST (flag_strip_trailing_slashes_two_operands_current_output)
+TEST_GNU_PIN (flag_strip_trailing_slashes_two_operands_current_output, "flag_strip_trailing_slashes_two_operands")
 {
   make_dir ("real", 0755);
   CHECK (symlink ("real", "l") == 0);

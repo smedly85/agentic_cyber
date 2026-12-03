@@ -270,6 +270,8 @@ TEST (core_v_mv_failed_rename_forgets_created_dir)
 
 TEST (core_v_mv_exchange_failure_message)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   /* [M126] A failed exchange is reported as "cannot exchange", both files
      stay where they were.  */
   struct cp_options x; vmv_opts (&x);

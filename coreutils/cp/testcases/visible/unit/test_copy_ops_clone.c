@@ -284,6 +284,8 @@ TEST (copy_ops_hcf_always_cannot_remove_dst)
 
 TEST (copy_ops_hcf_always_cannot_remove_dst_permission)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   make_dir ("ro", 0755);
   write_file ("ro/d", "", 0644);
   chmod ("ro", 0555);

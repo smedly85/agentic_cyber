@@ -132,6 +132,8 @@ TEST (copy_ops_link_source_directory)
 
 TEST (copy_ops_link_dst_parent_missing_or_unwritable)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   write_file ("s", "data", 0644);
   make_dir ("ro", 0555);
   write_file ("f", "", 0644);
@@ -148,6 +150,8 @@ TEST (copy_ops_link_dst_parent_missing_or_unwritable)
 
 TEST (copy_ops_link_replace_in_unwritable_dir)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   /* replace needs a temporary name next to dst: EACCES from that */
   write_file ("s", "data", 0644);
   make_dir ("ro", 0755);

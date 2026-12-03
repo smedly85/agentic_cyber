@@ -189,6 +189,38 @@ Lineage mode adds:
 The build and judge steps need the linux-utilities benchmark images pinned in
 `coreutils/images.lock.json`. `LINUX_BENCHMARK_LOCK` selects another lock.
 
+### Function contracts (C, mkdir pilot)
+
+A lineage manifest can also fix a few **function contracts**: functions the agent's single
+C11 file must define, with GNU's names and meaning but neutral plain-C signatures, so they
+can be tested at function level while the rest of the design stays free. Only
+`coreutils/mkdir/lineage/manifests/c.json` (c-mkdir) opts in, through `contract_map` and
+per-checkpoint `contracts`:
+
+| checkpoint | flags | contracts introduced |
+|---|---|---|
+| 000 base | none | `main` (as `mkdir_main`), `process_dir` |
+| 001 parents | `-p` | `mkancesdirs`, `make_dir_parents`, `process_dir_parents` |
+| 002 mode | `-p -m` | `mode_compile`, `mode_free`, `mode_adjust`, `make_dir_parents_mode`, `process_dir_mode` |
+
+Contracts are checkpoint-local: a checkpoint sees only the contracts introduced up to it
+(its own generated `contract.h` and docs), later checkpoints add new contracts instead of
+widening earlier signatures, and an exposure check rejects any later contract, option or
+out-of-ladder term in what a checkpoint ships. The full source is
+`coreutils/mkdir/contracts/contract.h`, one behaviour doc per contract beside it. The
+contracts specify correct behaviour; where GNU 9.11 deviates (the `-m` sticky/set-ID
+write-bit bug), the test is `CONTRACT_TEST_GNU_BUG`, a strict expected failure for GNU only,
+and the regression cases freezing that bug are tagged `gnu-bug` and never selected by
+lineage. Each prompt gets a generated `## Function contracts` section
+(`src/harness/contract_tests.py render-prompts`). The bundle ships the visible contract tests
+that checkpoint selects (51, 154, 281), the checkpoint judge runs them after the regression
+cases (repair feedback), and the held-out judge runs their hidden duals (counts only). GNU,
+through `coreutils/mkdir/gnu/contract_gnu.c`, passes every test except its 10 GNU-bug
+tests per set (strict xfail); run them with
+`coreutils/run-tests mkdir contract [--candidate FILE --checkpoint N]`. Rust and Python
+lineage, and every other C utility, are unchanged. Details:
+[coreutils/mkdir/contracts/README.md](coreutils/mkdir/contracts/README.md).
+
 The agent's sandbox keeps the historical layout (`src/<prog>/…`, `build/<prog>`,
 `tests/<selector>-test-suite/` holding that checkpoint's test bundle and judge), so
 prompts and judge commands are unchanged; only the host-side sources moved into
@@ -233,7 +265,8 @@ The pipeline builds the program first, so a suite finds the binary inside `<proj
 
 `coreutils/run-tests` builds and tests any utility vendored with the standard layout
 (`coreutils/<util>/gnu` and `coreutils/<util>/testcases/{visible,hidden,harness/unit}`;
-today cp, mv, mkdir, sort and GNU grep 3.12). Everything runs in Docker (`agent-c`, built on first use; for `--oracle` the lock's
+today cp, mv, mkdir, sort and GNU grep 3.12; mkdir also has lineage contract tests in
+`testcases/harness/contract`). Everything runs in Docker (`agent-c`, built on first use; for `--oracle` the lock's
 `<util>_oracle_image` if it has one, so `agentic-grep-oracle:latest` for grep, else
 `agentic-linux-utilities:latest`; `ORACLE_IMAGE` overrides) as the calling user, with a
 tmpfs `/tmp` and no network:
@@ -241,10 +274,12 @@ tmpfs `/tmp` and no network:
 ```bash
 coreutils/run-tests list                                   # utilities and what each has
 coreutils/run-tests mkdir build                            # build the vendored GNU binary (in a copy)
-coreutils/run-tests mkdir unit [T='test_savewd_*.c']       # function-level unit tests (SET=visible|hidden: one set)
+coreutils/run-tests mkdir unit [T='test_savewd_*.c']       # function-level unit tests (--set visible|hidden: one set)
 coreutils/run-tests mkdir coverage                         # unit tests + per-function line coverage
 coreutils/run-tests mkdir regression [--heldout|--all] [--project DIR | --oracle]
-coreutils/run-tests mkdir all                              # build, unit, coverage, regression --all
+coreutils/run-tests mkdir contract [--set S] [--checkpoint N] [--candidate FILE]
+                                                           # lineage contract tests (GNU by default)
+coreutils/run-tests mkdir all                              # build, unit, coverage, contract, regression --all
 coreutils/run-tests sort unit T='test_sort_cmp*.c'         # the same commands for sort (or cp)
 coreutils/run-tests mv all                                 # mv: unit also runs cp's copy-layer tests
 coreutils/run-tests grep unit T='test_dfa_*.c'             # grep: one area of its unit tests
@@ -256,8 +291,9 @@ holding `<util>` or `c_<util>` (or builds a source tree with a Makefile first). 
 summary and exits non-zero if anything fails; logs and JSON reports go to `runs/run-tests/`.
 When a unit Makefile has a `shared` target (mv's builds cp's copy-layer tests against mv's
 tree), `unit` runs it after `make test`; the container user gets a supplementary group so
-group-ownership tests run (`--no-shared`, `--no-group` turn these off; `--root` implies
-`--no-shared`, since cp's copy-layer tests assume a normal user).
+group-ownership tests run (`--no-shared`, `--no-group` turn these off). Unit, coverage and
+shared tests run twice in one container, as the calling user and then as root (`--user`
+or `--root` keeps one pass); a test must not FAIL in either pass nor SKIP in both.
 Each utility's `gnu/README.md`, `testcases/harness/README.md` and
 `testcases/harness/unit/README.md` describe the parts in detail.
 

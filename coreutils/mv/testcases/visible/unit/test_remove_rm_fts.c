@@ -612,7 +612,7 @@ TEST_XFAIL (rm_fts_traversal_error_skip_keeps_next_entry, SKIP_TREE_BUG)
   next_entry_survives_skip (FTS_ERR);
 }
 
-TEST (rm_fts_dc_and_err_skip_consumes_next_entry)
+TEST_GNU_PIN (rm_fts_dc_and_err_skip_consumes_next_entry, "rm_fts_cycle_skip_keeps_next_entry")
 {
   /* GNU 9.11 behaviour pinned (see SKIP_TREE_BUG).  */
   unsigned short infos[] = { FTS_DC, FTS_ERR };

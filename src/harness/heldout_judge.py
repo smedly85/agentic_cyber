@@ -16,13 +16,13 @@ Three things it deliberately does not do:
     and inherits its comparison semantics exactly. A second comparator could
     disagree with the visible pass and nobody would know which was right.
 
-  * It does not choose which cases to run. The suite's runner already applies
-    the cumulative `implemented` flags and the bundle's filtering/scope
-    contract, which is how the visible pass gets per-checkpoint selection. This
-    reads that same contract out of the bundled config in the sandbox -- the one
-    `stage_test_bundle.py` wrote for this checkpoint -- so the held-out pass is
-    scoped to exactly the checkpoint being judged, with no per-checkpoint
-    configuration of its own to drift.
+  * It does not choose which cases to run. It reads the checkpoint (the
+    cumulative `implemented` flags) out of the bundled config in the sandbox --
+    the one `stage_test_bundle.py` wrote for this checkpoint -- and, for the
+    Linux selectors, docker_benchmark.judge selects the held-out cases with the
+    same rule the visible pass and the bundle use (checkpoint_scope), so the
+    held-out pass is scoped to exactly the checkpoint being judged, with no
+    per-checkpoint configuration of its own to drift.
 
   * It does not feed anything back. `run_experiment.sh` runs the extra command
     once, after the last repair loop, and never renders its output into a
@@ -159,10 +159,16 @@ def main(argv: list[str] | None = None) -> int:
         from docker_benchmark import judge, InfrastructureError
         try:
             contract = hidden_runner_config(bundled_config(args.workdir, args.test_dir), args.candidate)
+            # The hidden contract tests (C lineage manifests that declare
+            # contracts) build the candidate's source from this workdir; their
+            # results go to the report and a counts line only.
+            from linux_utilities_catalog import manifest_path
+            source = json.loads(manifest_path(args.repo.resolve(), args.utility).read_text())["source_path"]
             return judge(args.utility, (args.workdir / args.candidate).resolve(),
                          contract["implemented"], hidden=True,
                          report_path=args.json_report or (Path(os.environ["HELDOUT_JSON_REPORT"])
-                             if os.environ.get("HELDOUT_JSON_REPORT") else None))["status"]
+                             if os.environ.get("HELDOUT_JSON_REPORT") else None),
+                         contract_source=(args.workdir / source).resolve())["status"]
         except (InfrastructureError, OSError, ValueError) as error:
             print("heldout_judge: infrastructure failure: " + str(error), file=sys.stderr)
             return HELDOUT_INFRASTRUCTURE_EXIT

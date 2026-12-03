@@ -64,7 +64,7 @@ Case fields:
                  recorded before it is relaxed for inspection); otherwise
                  such directories are listed but not entered, as before
 The snapshot walks with directory file descriptors, so trees deeper than
-PATH_MAX (made by `mkdir -p` on a very long operand) are recorded in full.
+PATH_MAX (made from a very long operand) are recorded in full.
 """
 from __future__ import annotations
 
@@ -302,8 +302,8 @@ def canonical_tree_entry(entry: dict) -> dict:
 
     So the canonical policy is: for a symlink, compare path, type and target,
     and ignore `mode`. Everything else is untouched -- a directory's or a
-    regular file's mode is core mkdir behavior (umask interaction, explicit
-    mode requests, setuid / setgid / sticky) and stays fully checked.
+    regular file's mode is core mkdir behavior (umask interaction and the
+    special bits) and stays fully checked.
     """
     if entry.get("type") != "symlink":
         return dict(entry)

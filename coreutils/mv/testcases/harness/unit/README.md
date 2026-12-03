@@ -57,7 +57,7 @@ drop it), so the three group-ownership tests run instead of skipping:
 coreutils/run-tests mv unit                          # every test file, then make shared
 coreutils/run-tests mv unit T='test_remove_*.c'      # one area (T= skips the shared tests)
 coreutils/run-tests mv unit --no-shared              # mv's own tests only
-coreutils/run-tests mv unit --root                   # as root (skips the shared tests)
+coreutils/run-tests mv unit --root                   # only the root pass (--user: only the user pass)
 coreutils/run-tests mv coverage                      # per-function line coverage (both;
                                                      # with T= only the matching files)
 coreutils/run-tests mv unit --project DIR            # against another mv tree
@@ -85,8 +85,10 @@ bypasses; tests that need privileges `SKIP`. Against another mv tree, such as a 
 rewrite, pass `PROJECT=<dir>` (mount it into the container); it must have the same
 `src/`/`lib/` layout. `-j8` builds in parallel.
 
-Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented bug, strict: an
-unexpected pass fails), or `SKIP` (cannot run here), then a summary per file. `make test`
+Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented GNU bug: an expected
+failure only when `PROJECT` is this utility's own `gnu/` tree, where it is strict and an
+unexpected pass fails; against any other tree it is an ordinary test that must pass, and a
+failure is reported as `FAIL` with the bug it must not reproduce), or `SKIP` (cannot run here), then a summary per file. `make test`
 exits non-zero if anything fails or if a test file's name does not start with a known
 `test_<tu>_`.
 
@@ -108,13 +110,14 @@ documented in cp's tests), 0 skip (1 skip without a supplementary group). `make 
 unreachable or compiled out in this build: `remove.c:247` (`prompt`), `copy_internal` 3,
 `copy_reg` 7 and `same_file_ok` 2 lines (xattr/ACL, `fclonefileat` and impossible default
 cases), `copy_debug_string`/`copy_debug_sparse_string` 2 each (default cases), and
-`system.h` `is_nul` 6 (dead code: `word` is `unsigned char`). As root, `make test` gives
-515 pass, 0 fail, 8 xfail, 88 skip (permission and terminal tests skip); cp's shared tests
-assume a normal user (18 of them fail as root, as in cp's own directory), so
-`coreutils/run-tests mv unit --root` skips them (`--root` implies `--no-shared`).
+`system.h` `is_nul` 6 (dead code: `word` is `unsigned char`). `coreutils/run-tests mv unit` runs `make test` and `make shared`
+twice, as the user and then as root (2026-12-02): `make test` user 600 pass, 10 xfail, 1
+skip; root 515 pass, 8 xfail, 88 skip (permission and terminal tests skip); `make shared`
+user 954 pass, 7 xfail, 0 skip; root 871 pass, 7 xfail, 83 skip (cp's tests that need a
+normal user now SKIP as root); skipped in both passes: 0.
 
-The 10 strict xfails are real GNU 9.11 bugs, each paired with a plain test that pins the
-current behaviour:
+The 10 strict xfails are real GNU 9.11 bugs, each paired with a GNU-only pin of the current
+behaviour (`TEST_GNU_PIN`, or `GNU_BUG` for one value), which never binds another tree:
 
 - `flag_strip_trailing_slashes_two_operands` (`mv.c:477-480`, `517-519`): with two operands
   main renames the unstripped operands first and copy() reuses that errno, so
@@ -147,7 +150,22 @@ current behaviour:
   `CHECK`, `CHECK_INT`, `CHECK_STR`, `CHECK_ERRNO`, `CHECK_EXITS(status, stmt)` for
   functions that exit; helpers `write_file`, `read_file`, `exists`, `file_mode`,
   `make_dir`, `set_stdin`, `capture`.
-- `TEST_XFAIL(name, "reason")` documents a real bug; `SKIP("reason")` inside a test.
+- `TEST_XFAIL(name, "reason")` documents a real GNU bug: the test asserts the CORRECT
+  behaviour. The Makefile defines `UNIT_REFERENCE_GNU` only when `PROJECT` is this
+  utility's own `gnu/` tree (`REFERENCE=gnu`; detected from `PROJECT`, or set
+  `REFERENCE=gnu` for a pristine copy mounted elsewhere); then the test is a strict expected
+  failure. Against any other tree (`REFERENCE=other`, e.g. a depth rewrite) it must pass:
+  a rewrite must not reproduce GNU's bugs.
+- A test that pins GNU's actual, buggy behaviour (so the GNU run notices if it changes)
+  must never bind another tree: `TEST_GNU_PIN(name, "xfail_test")` for a whole test (not
+  run, reported `SKIP (GNU-only: ...)`, against another tree), `GNU_BUG(gnu_value,
+  correct_value)` for one expected value, or `if (UNIT_IS_GNU)` around an assertion whose
+  correct result is open.
+- `SKIP("reason")` inside a test. `coreutils/run-tests <util> unit` runs every test twice
+  in one container, as the calling user (with a supplementary group) and then as root, and
+  fails if a test FAILs in either pass or SKIPs in both (GNU-only pins aside). A test that
+  needs a normal user (a permission denial, which root bypasses) starts with
+  `if (geteuid () == 0) SKIP ("...")`; a test that needs root skips otherwise.
 - Test names must be unique within one binary (they are C identifiers).
 - Do not copy cp's copy-layer tests here (they already run on mv through `make shared`);
   copy-layer tests here are the move-mode cases cp's tests do not reach, as

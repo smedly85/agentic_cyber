@@ -391,13 +391,15 @@ TEST (create_no_mode_bits_unreadable_dir_is_not_entered)
   CHECK (cwd_is (BASE));
   CHECK_INT (wd.state, INITIAL_STATE);
   /* A special bit in MODE (S_ISVTX) does force the fix-up: the dir is
-     entered with chdir and stays 01311 (the bug below: MODE_BITS 0).  */
+     entered with chdir; GNU stays 01311 (the XFAIL
+     create_sticky_only_mode_bits_keeps_group_other_write: MODE_BITS 0), any
+     other tree must give 01333.  */
   CHECK (mdp ("e", &wd, false, 01333, 0, NOUID, NOGID, true));
   CHECK (cwd_is (in_base ("e")));
   CHECK_INT (wd.state, FD_POST_CHDIR_STATE);
   CHECK_INT (savewd_restore (&wd, 0), 0);
   savewd_finish (&wd);
-  CHECK_INT (perm ("e"), 01311);
+  CHECK_INT (perm ("e"), GNU_BUG (01311, 01333));
 }
 
 TEST (create_owner_request_without_mode_bits_still_chowns)

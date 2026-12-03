@@ -666,12 +666,18 @@ TEST (main_fd_limit_parents_need_descriptors)
    reopens the new directory to verify/fix its mode; when that open fails it
    reports the failure as "cannot create directory" although the directory
    was made (lib/mkdir-p.c make_dir_parents: savewd_chdir failure sets
-   mkdir_errno).  Pinned here as observed 9.11 behaviour.  */
+   mkdir_errno).  That diagnostic and exit status are pinned for GNU only
+   (UNIT_IS_GNU): another tree need not report a directory it made as a
+   failure; the directory and its mode are required everywhere.  */
 TEST (main_fd_limit_mode_reports_created_dir_as_failure)
 {
-  CHECK_INT (LIMITED (3, "-v", "-m", "700", "d"), 1);
-  CHECK_STR (mk_out, "mkdir: created directory 'd'\n");
-  CHECK_STR (mk_err, "mkdir: cannot create directory 'd': Too many open files\n");
+  int rc = LIMITED (3, "-v", "-m", "700", "d");
+  if (UNIT_IS_GNU)
+    {
+      CHECK_INT (rc, 1);
+      CHECK_STR (mk_out, "mkdir: created directory 'd'\n");
+      CHECK_STR (mk_err, "mkdir: cannot create directory 'd': Too many open files\n");
+    }
   CHECK (IS_DIR ("d"));
   CHECK_INT (PERM ("d"), 0700);
   /* a mode the umask cannot affect (special bits aside) needs no reopen */

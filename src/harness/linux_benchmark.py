@@ -281,8 +281,14 @@ def verify_frozen_bundles(selector, payload):
                     matches = [n for n in needles if n in data]
                     raise RuntimeError('frozen held-out value overlap in ' + selector + ': ' + name + ': ' + repr(matches[:1]))
                 if name.startswith('suites/'):
+                    # Bundle cases carry neutral ids and no flags; map them back
+                    # (controller side) to the frozen cases they show.
+                    import checkpoint_scope
+                    names = checkpoint_scope.case_names(selector, checkpoint['implemented_flags'],
+                                                        'visible', repo=root)
                     for case in json.loads(data)['cases']:
-                        if not set(case.get('flags', [])) <= set(checkpoint['implemented_flags']):
+                        original = public[names[case['name']]]
+                        if not set(original.get('flags', [])) <= set(checkpoint['implemented_flags']):
                             raise RuntimeError('future-checkpoint input leaked into bundle')
 
 
@@ -290,6 +296,7 @@ def static_report(selectors):
     import lineage_plan
     import stage_test_bundle
     import checkpoint_boundary_gate
+    import checkpoint_scope
     report = {'status': 'Static plans plus recorded Docker oracle evidence; no new functional execution', 'utilities': {}}
     for selector in selectors:
         plan = lineage_plan.resolve_plan(REPO, selector, '', '0', None, 0, 0)
@@ -302,7 +309,8 @@ def static_report(selectors):
             implemented = set(checkpoint['implemented_flags'])
             rows.append({'checkpoint': checkpoint['id'],
                          'public_inputs': bundle['manifest']['cases_included'],
-                         'heldout_inputs': sum(set(c.get('flags', [])) <= implemented for c in inputs['heldout']),
+                         'heldout_inputs': len(checkpoint_scope.checkpoint_cases(
+                             selector, checkpoint['implemented_flags'], 'hidden', repo=REPO)),
                          'oracle_cases_executed': 0, 'functional_pass': None, 'functional_fail': None,
                          'bundle_fingerprint': bundle['manifest']['bundle_fingerprint']})
             if evidence:

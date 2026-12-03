@@ -8,7 +8,7 @@ the goldens were frozen from GNU mkdir.
 
 Key differences from a naive runner:
   - the golden is FILESYSTEM STATE (a `tree` snapshot: every path's type/
-    mode/symlink-target after the run), not stdout -- plus stdout (for -v),
+    mode/symlink-target after the run), not stdout -- plus stdout,
     stderr, and exit code
   - config-driven flag filtering: only run cases whose flags are implemented
     (see config.json / config.py -- no path or flag list is hardcoded here)

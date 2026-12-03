@@ -13,12 +13,22 @@ CC = clang
 endif
 PROJECT ?= ../../../gnu
 P := $(abspath $(PROJECT))
+# TEST_XFAIL (a documented GNU bug) is an expected failure only when PROJECT is this
+# utility's own GNU tree (REFERENCE=gnu, which defines UNIT_REFERENCE_GNU); against any
+# other tree (REFERENCE=other, e.g. a depth rewrite) the test must pass. Detected from
+# PROJECT; set REFERENCE=gnu for a pristine copy of the GNU tree mounted elsewhere.
+GNU_TREE := $(abspath $(CURDIR)/../../../gnu)
+REFERENCE ?= $(if $(filter $(or $(realpath $(GNU_TREE)),$(GNU_TREE)),$(or $(realpath $(P)),$(P))),gnu,other)
+$(if $(filter-out gnu other,$(REFERENCE)),$(error REFERENCE must be gnu or other))
+# Test binaries depend on this stamp, so switching REFERENCE rebuilds them.
+REFSTAMP = $(OUT)/.reference-$(REFERENCE)
 OUT ?= /tmp/mkdir-unit-build
 # mkdir's own translation units (src/) and the vendored gnulib modules (lib/).
 SRC_TUS = mkdir prog-fprintf selinux
 LIB_TUS = mkdir-p mkancesdirs savewd dirchownmod modechange
 TUS = $(SRC_TUS) $(LIB_TUS)
 CPPFLAGS = -I$(CURDIR) -I$(P) -I$(P)/lib -I$(P)/src
+CPPFLAGS += $(if $(filter gnu,$(REFERENCE)),-DUNIT_REFERENCE_GNU)
 WARN = -Wno-format-extra-args -Wno-implicit-const-int-float-conversion \
        -Wno-tautological-constant-out-of-range-compare -Wno-unused-function
 # Upstream's lib_libcoreutils_a_CFLAGS warning switches, for the gnulib sources.
@@ -50,10 +60,14 @@ tu_of = $(firstword $(foreach t,$(TUS),$(if $(filter test_$(t)_%,$(notdir $(1)))
 src_of = $(firstword $(wildcard $(P)/src/$(1).c $(P)/lib/$(1).c))
 others = $(foreach t,$(filter-out $(call tu_of,$(1)),$(TUS)),$(OUT)/obj/$(t).o)
 
+$(OUT)/.reference-%:
+	@mkdir -p $(dir $@); rm -f $(OUT)/.reference-*; touch $@
+
 .PHONY: test coverage clean check-names
 # Keep the shared objects between runs (they are otherwise intermediate files).
 .SECONDARY:
 test: check-names $(BINS)
+	@echo "== reference: $(REFERENCE) (TEST_XFAIL $(if $(filter gnu,$(REFERENCE)),is an expected failure: PROJECT is the GNU tree,must pass: PROJECT is not the GNU tree))"
 	@rc=0; for b in $(BINS); do echo "== $$(basename $$b)"; $$b || rc=1; done; exit $$rc
 
 # Every test file must name a known TU.
@@ -70,13 +84,13 @@ $(OUT)/obj/%.o: $$(call src_of,$$*)
 	$(CC) -std=gnu23 $(CPPFLAGS) $(if $(filter $*,$(LIB_TUS)),$(LIBWARN),$(WARN)) $(CFLAGS) $(COV) \
 	  $(if $(filter mkdir,$*),-Dmain=mkdir_main) -c -o $@ $<
 
-$(OUT)/test_%: test_%.c $(HELPERS) $$(call others,$$<)
+$(OUT)/test_%: test_%.c $(REFSTAMP) $(HELPERS) $$(call others,$$<)
 	@mkdir -p $(OUT)
 	$(CC) -std=gnu23 $(CPPFLAGS) $(WARN) $(CFLAGS) $(COV) -o $@ $(abspath $<) \
 	  $(call others,$<) $(LIBS)
 
 coverage:
-	rm -rf $(OUT)-cov
+	$(if $(COVERAGE_KEEP),,rm -rf $(OUT)-cov)
 	$(MAKE) test OUT=$(OUT)-cov COV="--coverage -DUNIT_COVERAGE" || true
 	python3 coverage.py $(OUT)-cov $(P)
 

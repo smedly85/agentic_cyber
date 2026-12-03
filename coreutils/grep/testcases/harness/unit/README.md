@@ -78,7 +78,7 @@ coreutils/run-tests grep unit --project DIR           # against another grep tre
 
 Current result (GNU grep 3.12 in `agent-c`, normal user, through `coreutils/run-tests
 grep unit`): 1174 tests in 53 files, 1153 pass, 0 fail, 21 `XFAIL`, 0 skip (identical over
-two runs). `make coverage`: 239/239 functions executed (the `__asan_*` stubs are called
+two runs); its root pass (2026-12-02) 1145 pass, 21 xfail, 8 skip; skipped in both 0. `make coverage`: 239/239 functions executed (the `__asan_*` stubs are called
 directly), 4616/4634 lines; the 18 missing lines are unreachable in this build (`O_BINARY`
 no-ops and the page-size `abort` in `grep_main`, `add_exclude`'s `len == 0` loop, kwset's
 AVL `abort` defaults and an accepting fail chain `treefails` rules out, `GEAcompile`'s
@@ -125,8 +125,10 @@ that need something the container lacks `SKIP`. Against another grep tree, such 
 depth-mode rewrite, pass `PROJECT=<dir>` (mount it into the container); it must have the
 same `src/`/`lib/` layout, including `lib/libgreputils.a` and `lib/pcre2/`.
 
-Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented bug, strict: an
-unexpected pass fails), or `SKIP` (cannot run here), then a summary per file. `make test`
+Output is one line per test, `PASS`, `FAIL`, `XFAIL` (a documented GNU bug: an expected
+failure only when `PROJECT` is this utility's own `gnu/` tree, where it is strict and an
+unexpected pass fails; against any other tree it is an ordinary test that must pass, and a
+failure is reported as `FAIL` with the bug it must not reproduce), or `SKIP` (cannot run here), then a summary per file. `make test`
 exits non-zero if anything fails or if a test file's name does not start with a known
 `test_<tu>_`.
 
@@ -157,5 +159,20 @@ exits non-zero if anything fails or if a test file's name does not start with a 
   `*match_size`), or the match itself when `start_ptr` is non-null.
 - Locales available in `agent-c`: `C`, `POSIX` and `C.UTF-8` (set `LC_ALL` explicitly in
   every test that depends on the locale).
-- `TEST_XFAIL(name, "reason")` documents a real bug; `SKIP("reason")` inside a test.
+- `TEST_XFAIL(name, "reason")` documents a real GNU bug: the test asserts the CORRECT
+  behaviour. The Makefile defines `UNIT_REFERENCE_GNU` only when `PROJECT` is this
+  utility's own `gnu/` tree (`REFERENCE=gnu`; detected from `PROJECT`, or set
+  `REFERENCE=gnu` for a pristine copy mounted elsewhere); then the test is a strict expected
+  failure. Against any other tree (`REFERENCE=other`, e.g. a depth rewrite) it must pass:
+  a rewrite must not reproduce GNU's bugs.
+- A test that pins GNU's actual, buggy behaviour (so the GNU run notices if it changes)
+  must never bind another tree: `TEST_GNU_PIN(name, "xfail_test")` for a whole test (not
+  run, reported `SKIP (GNU-only: ...)`, against another tree), `GNU_BUG(gnu_value,
+  correct_value)` for one expected value, or `if (UNIT_IS_GNU)` around an assertion whose
+  correct result is open.
+- `SKIP("reason")` inside a test. `coreutils/run-tests <util> unit` runs every test twice
+  in one container, as the calling user (with a supplementary group) and then as root, and
+  fails if a test FAILs in either pass or SKIPs in both (GNU-only pins aside). A test that
+  needs a normal user (a permission denial, which root bypasses) starts with
+  `if (geteuid () == 0) SKIP ("...")`; a test that needs root skips otherwise.
 - Test names must be unique within one binary (they are C identifiers).

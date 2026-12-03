@@ -14,7 +14,8 @@
    - Every test runs in its own forked child, inside a fresh temporary directory
      that is its working directory, so global state, exit() and crashes cannot
      leak between tests.
-   - TEST_XFAIL documents a real bug in GNU mkdir or gnulib (strict: passing
+   - TEST_XFAIL documents a real bug in GNU mkdir or gnulib (an expected failure only
+     against the GNU tree itself, where it is strict: passing
      unexpectedly fails). */
 
 #ifndef MKDIR_UNIT_H
@@ -44,28 +45,59 @@ extern void __gcov_dump (void);
 #endif
 
 typedef void (*unit_fn) (void);
-struct unit_test { char const *name; unit_fn fn; char const *xfail; char const *file; };
+struct unit_test { char const *name; unit_fn fn; char const *xfail; char const *file;
+                   char const *pin; };
 
 #define UNIT_MAX_TESTS 1024
 static struct unit_test unit_tests[UNIT_MAX_TESTS];
 static int unit_count;
 
 static void
-unit_register (char const *name, unit_fn fn, char const *xfail, char const *file)
+unit_register (char const *name, unit_fn fn, char const *xfail, char const *file,
+               char const *pin)
 {
   if (unit_count == UNIT_MAX_TESTS)
     abort ();
-  unit_tests[unit_count++] = (struct unit_test) { name, fn, xfail, file };
+  unit_tests[unit_count++] = (struct unit_test) { name, fn, xfail, file, pin };
 }
 
-#define UNIT_DEFINE(name, xfail)                                            \
+#define UNIT_DEFINE(name, xfail) UNIT_DEFINE_PIN (name, xfail, NULL)
+#define UNIT_DEFINE_PIN(name, xfail, pin)                                   \
   static void unit_test_##name (void);                                      \
   __attribute__ ((constructor)) static void unit_reg_##name (void)          \
-  { unit_register (#name, unit_test_##name, xfail, __FILE__); }             \
+  { unit_register (#name, unit_test_##name, xfail, __FILE__, pin); }        \
   static void unit_test_##name (void)
 
 #define TEST(name) UNIT_DEFINE (name, NULL)
+/* TEST_XFAIL(name, "reason") documents a real bug in the GNU reference: the test
+   asserts the CORRECT behaviour, which GNU gets wrong. It is an expected failure
+   (strict: an unexpected pass fails) only when the tests are built against the
+   utility's own GNU tree, for which the Makefile defines UNIT_REFERENCE_GNU. Against
+   any other tree (e.g. a depth rewrite) it is an ordinary test that must pass: a
+   rewrite must not reproduce GNU's bugs. */
+#ifdef UNIT_REFERENCE_GNU
+# define UNIT_XFAIL_ACTIVE 1
+#else
+# define UNIT_XFAIL_ACTIVE 0
+#endif
 #define TEST_XFAIL(name, reason) UNIT_DEFINE (name, reason)
+
+/* Pins of GNU's actual, buggy behaviour, kept so that the GNU reference run notices
+   when GNU changes; each goes with a TEST_XFAIL that asserts the correct behaviour.
+   Against any other tree they never require the bug:
+   - TEST_GNU_PIN(name, "xfail_test"): a whole test that pins the bug xfail_test
+     documents; against another tree it is not run and is reported as SKIP (GNU-only).
+   - GNU_BUG(gnu_value, correct_value): GNU's buggy value against the GNU tree, the
+     correct value against any other tree.
+   - UNIT_IS_GNU: 1 against the GNU tree, else 0 (for `if (UNIT_IS_GNU) CHECK (...)`
+     around an assertion that pins a bug whose correct result is not fixed). */
+#define UNIT_IS_GNU UNIT_XFAIL_ACTIVE
+#ifdef UNIT_REFERENCE_GNU
+# define GNU_BUG(gnu_value, correct_value) gnu_value
+#else
+# define GNU_BUG(gnu_value, correct_value) correct_value
+#endif
+#define TEST_GNU_PIN(name, xfail_test) UNIT_DEFINE_PIN (name, NULL, xfail_test)
 
 /* ---- signatures ----
    SIGNATURE(fn, ret, params...) fails to COMPILE if fn's type is not exactly
@@ -232,11 +264,19 @@ main (int argc, char **argv)
       if (only && !strstr (t->name, only))
         continue;
       run++;
+      if (t->pin && !UNIT_IS_GNU)
+        {
+          printf ("SKIP  %s  (GNU-only: pins the GNU bug that %s asserts fixed)\n",
+                  t->name, t->pin);
+          skipped++;
+          fflush (stdout);
+          continue;
+        }
       int rc = unit_run_one (t, base);
       bool ok = rc == 0;
       if (rc == UNIT_SKIP_CODE)
         { printf ("SKIP  %s\n", t->name); skipped++; }
-      else if (t->xfail)
+      else if (t->xfail && UNIT_XFAIL_ACTIVE)
         {
           if (ok)
             { printf ("XPASS %s  (strict xfail: %s)\n", t->name, t->xfail); failed++; }
@@ -245,6 +285,9 @@ main (int argc, char **argv)
         }
       else if (ok)
         { printf ("PASS  %s\n", t->name); passed++; }
+      else if (t->xfail)
+        { printf ("FAIL  %s  (%s; a GNU bug this tree must not reproduce: %s)\n", t->name,
+                  rc >= 128 ? "signal" : "assertion/exit", t->xfail); failed++; }
       else
         { printf ("FAIL  %s  (%s)\n", t->name, rc >= 128 ? "signal" : "assertion/exit"); failed++; }
       fflush (stdout);

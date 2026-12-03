@@ -28,14 +28,20 @@ with different names, contents, sizes, suffixes and answers.
 
 A checkpoint runs only the cases whose `flags` are all implemented (a case
 listing `absent_flags` also needs those options to be unimplemented; the
-current corpus has none):
+current corpus has none). Since the option-spelling rule (`src/harness/checkpoint_scope.py`), a checkpoint
+also drops every case whose argv, fixtures, environment or expected output spell an
+option the checkpoint does not implement (a later checkpoint's, or one outside the
+ladder; `--help`/`--version` exempt), together with its dual in the other corpus.
+Bundle, visible judge and held-out judge share that selection and see cases under
+neutral ids (`case-0001`, ...) without tags or flags. In scope per checkpoint
+(before the rule in brackets):
 
 | Checkpoint | Implemented | Public | Held-out |
 |---|---|---|---|
-| 000 base | none | 148 | 148 |
-| 001 force | -f | 172 | 172 |
-| 002 interactive | -f -i | 209 | 209 |
-| 003 recursive | -f -i -r | 306 | 306 |
+| 000 base | none | 137 [148] | 137 [148] |
+| 001 force | -f | 161 [172] | 161 [172] |
+| 002 interactive | -f -i | 198 [209] | 198 [209] |
+| 003 recursive | -f -i -r | 301 [306] | 301 [306] |
 | GNU cp (`--all-flags`) | all | 979 | 979 |
 
 ## Case fields

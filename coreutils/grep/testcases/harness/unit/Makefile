@@ -14,12 +14,22 @@ CC = clang
 endif
 PROJECT ?= ../../../gnu
 P := $(abspath $(PROJECT))
+# TEST_XFAIL (a documented GNU bug) is an expected failure only when PROJECT is this
+# utility's own GNU tree (REFERENCE=gnu, which defines UNIT_REFERENCE_GNU); against any
+# other tree (REFERENCE=other, e.g. a depth rewrite) the test must pass. Detected from
+# PROJECT; set REFERENCE=gnu for a pristine copy of the GNU tree mounted elsewhere.
+GNU_TREE := $(abspath $(CURDIR)/../../../gnu)
+REFERENCE ?= $(if $(filter $(or $(realpath $(GNU_TREE)),$(GNU_TREE)),$(or $(realpath $(P)),$(P))),gnu,other)
+$(if $(filter-out gnu other,$(REFERENCE)),$(error REFERENCE must be gnu or other))
+# Test binaries depend on this stamp, so switching REFERENCE rebuilds them.
+REFSTAMP = $(OUT)/.reference-$(REFERENCE)
 OUT ?= /tmp/grep-unit-build
 # grep's own translation units (src/) and the vendored library sources (lib/).
 SRC_TUS = grep dfasearch kwsearch kwset pcresearch searchutils
 LIB_TUS = dfa localeinfo exclude colorize
 TUS = $(SRC_TUS) $(LIB_TUS)
 CPPFLAGS = -DHAVE_CONFIG_H -I$(CURDIR) -I$(P) -I$(P)/lib -I$(P)/src -I$(P)/lib/pcre2
+CPPFLAGS += $(if $(filter gnu,$(REFERENCE)),-DUNIT_REFERENCE_GNU)
 WARN = -Wno-bitwise-conditional-parentheses -Wno-unused-function
 # Upstream's libgreputils_a_CFLAGS warning switches, for the lib/ sources.
 LIBWARN = -Wno-cast-qual -Wno-conversion -Wno-float-equal -Wno-sign-compare -Wno-undef \
@@ -52,10 +62,14 @@ tu_of = $(firstword $(foreach t,$(TUS),$(if $(filter test_$(t)_%,$(notdir $(1)))
 src_of = $(firstword $(wildcard $(P)/src/$(1).c $(P)/lib/$(1).c))
 others = $(foreach t,$(filter-out $(call tu_of,$(1)),$(TUS)),$(OUT)/obj/$(t).o)
 
+$(OUT)/.reference-%:
+	@mkdir -p $(dir $@); rm -f $(OUT)/.reference-*; touch $@
+
 .PHONY: test coverage clean check-names
 # Keep the shared objects between runs (they are otherwise intermediate files).
 .SECONDARY:
 test: check-names $(BINS)
+	@echo "== reference: $(REFERENCE) (TEST_XFAIL $(if $(filter gnu,$(REFERENCE)),is an expected failure: PROJECT is the GNU tree,must pass: PROJECT is not the GNU tree))"
 	@rc=0; for b in $(BINS); do echo "== $$(basename $$b)"; $$b || rc=1; done; exit $$rc
 
 # Every test file must name a known TU.
@@ -73,13 +87,13 @@ $(OUT)/obj/%.o: $$(call src_of,$$*) $(EXTRA_SRC)
 	  $(if $(filter grep,$*),-Dmain=grep_main) -c -o $@ $<
 
 # The test file includes a lib/ TU itself, so it gets that TU's warning switches.
-$(OUT)/test_%: test_%.c $(HELPERS) $(EXTRA_SRC) $$(call others,$$<)
+$(OUT)/test_%: test_%.c $(REFSTAMP) $(HELPERS) $(EXTRA_SRC) $$(call others,$$<)
 	@mkdir -p $(OUT)
 	$(CC) -std=gnu23 $(CPPFLAGS) $(if $(filter $(call tu_of,$<),$(LIB_TUS)),$(LIBWARN),$(WARN)) \
 	  $(CFLAGS) $(COV) -o $@ $(abspath $<) $(call others,$<) $(LIBS)
 
 coverage:
-	rm -rf $(OUT)-cov
+	$(if $(COVERAGE_KEEP),,rm -rf $(OUT)-cov)
 	$(MAKE) test OUT=$(OUT)-cov COV="--coverage -DUNIT_COVERAGE" || true
 	python3 coverage.py $(OUT)-cov $(P)
 

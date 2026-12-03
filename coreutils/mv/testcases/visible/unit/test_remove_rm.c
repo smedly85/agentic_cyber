@@ -541,7 +541,7 @@ TEST (rm_interactive_declined_dir_keeps_parents)
   CHECK_INT (getchar (), 'y');   /* d is not asked about */
 }
 
-TEST (rm_interactive_declined_file_asks_for_parents)
+TEST_GNU_PIN (rm_interactive_declined_file_asks_for_parents, "rm_interactive_declined_file_keeps_parents")
 {
   /* GNU 9.11 behaviour pinned (see DECLINED_FILE_BUG).  */
   declined_file_tree ();
@@ -575,7 +575,7 @@ TEST_XFAIL (rm_interactive_declined_file_keeps_parents, DECLINED_FILE_BUG)
   CHECK_INT (s, RM_USER_DECLINED);
 }
 
-TEST (rm_terminal_write_protected_prompt)
+TEST_GNU_PIN (rm_terminal_write_protected_prompt, "rm_interactive_declined_file_keeps_parents")
 {
   /* GNU 9.11 behaviour pinned: the kept file's directory is then tried
      (DECLINED_FILE_BUG) and fails without a question (it is writable).  */
@@ -705,8 +705,9 @@ TEST (rm_traversal_error_reported)
   CHECK_INT (rm_d_then_e_with_one_free_fd (), RM_ERROR);
   CHECK_STR (err (), "mv: traversal failed: d: Too many open files\n");
   CHECK (exists ("d/x"));
-  /* GNU 9.11: the next operand was silently skipped (see the xfail).  */
-  CHECK (exists ("e"));
+  /* GNU 9.11 silently skips the next operand (a bug, see the xfail); any
+     other tree must remove it.  */
+  CHECK (exists ("e") == GNU_BUG (true, false));
 }
 
 TEST_XFAIL (rm_traversal_error_keeps_processing_next_argument,

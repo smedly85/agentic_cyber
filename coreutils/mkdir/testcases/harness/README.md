@@ -31,15 +31,32 @@ one held-out dual (`dual_of`): the same options, structure and behaviour under
 test, with different names, contents and answers.
 
 A checkpoint runs only the cases whose `flags` are all implemented and that
-carry no excluded tag (`config.json`: `selinux`, `doc`, `gnu-only`); a case
-listing `absent_flags` also needs those options to be unimplemented:
+carry no excluded tag (`config.json`: `selinux`, `doc`, `gnu-only`, `gnu-bug`); a case
+listing `absent_flags` also needs those options to be unimplemented.
+Since the option-spelling rule (`src/harness/checkpoint_scope.py`), a checkpoint
+also drops every case whose argv, fixtures, environment or expected output spell an
+option the checkpoint does not implement (a later checkpoint's, or one outside the
+ladder; `--help`/`--version` exempt), together with its dual in the other corpus.
+Bundle, visible judge and held-out judge share that selection and see cases under
+neutral ids (`case-0001`, ...) without tags or flags. In scope per checkpoint
+(before the rule in brackets):
 
 | Checkpoint | Implemented | Public | Held-out |
 |---|---|---|---|
-| 000 base | none | 140 | 118 |
-| 001 parents | -p | 279 | 240 |
-| 002 mode | -p -m | 729 | 604 |
+| 000 base | none | 134 [140] | 112 [118] |
+| 001 parents | -p | 274 [279] | 235 [240] |
+| 002 mode | -p -m | 708 [713] | 586 [591] |
 | GNU mkdir (`--all-flags`) | all | 980 | 855 |
+
+`gnu-bug` marks a case whose frozen answer is a GNU 9.11 bug, so lineage (every
+language) never asks a model to reproduce it; depth mode (`../visible/run`,
+`../hidden/run`, `coreutils/run-tests mkdir regression`) still runs it against GNU
+and a depth rewrite. 16 public and 13 held-out cases carry it, all `-m` cases of
+one bug (group/other write lost when the mode sets the sticky bit or addresses a
+set-ID bit, see `../../contracts/README.md`, "GNU 9.11 deviations"). They were
+found by judging both corpora against a GNU build with that bug fixed
+(`lib/mkdir-p.c` passes `mode_bits | (mode & ~mkdir_mode & S_IRWXUGO)` to
+`dirchownmod`): exactly these 29 cases differ, each by the lost write bits.
 
 ## Case fields
 
@@ -151,3 +168,15 @@ After merging, `src/harness/linux_benchmark.py validate --utility c-mkdir` (see
 `selfcheck.sh`) refreezes the whole corpus and checks it. The depth suites
 `coreutils/mkdir/testcases/{visible,hidden}/run` read the frozen public and
 held-out corpora (`cases.json.gz`) stored beside them, the only copy of each.
+
+## Other harnesses in this directory
+
+- `unit/`: the white-box unit tests of GNU's own functions (depth mode), built from
+  `../visible/unit/` and `../hidden/unit/`; see `unit/README.md`.
+- `contract/`: the black-box function-contract tests of lineage mode (C), built from
+  `../visible/contract/` and `../hidden/contract/` against GNU (through
+  `../../gnu/contract_gnu.c`) or a candidate `c_mkdir.c`; see `contract/README.md` and
+  `../../contracts/README.md`.
+
+`coreutils/run-tests mkdir all` runs the GNU build, both unit sets with coverage, every
+contract test against GNU and both regression corpora.

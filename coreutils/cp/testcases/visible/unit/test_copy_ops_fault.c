@@ -361,6 +361,8 @@ TEST (copy_ops_fault_reg_no_preserve_mode_chmod_fails)
 
 TEST (copy_ops_fault_reg_force_unlink_reports_enoent)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   /* open fails with EACCES, and by the time cp unlinks it the file is
      gone (ENOENT): that is not an error, and cp creates the file.  */
   struct cp_options x; ops_opts (&x);

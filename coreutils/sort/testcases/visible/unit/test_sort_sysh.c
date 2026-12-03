@@ -297,7 +297,7 @@ TEST_XFAIL (oputs_markup_tab_directly_after_option_terminates,
              "  " LINK ("sort", "-x") BOLD "-x" UNBOLD LEND "\tdesc here\n");
 }
 
-TEST (oputs_markup_tab_directly_after_option_current_output)
+TEST_GNU_PIN (oputs_markup_tab_directly_after_option_current_output, "oputs_markup_tab_directly_after_option_terminates")
 {
   /* What GNU 9.11 prints today for the XFAIL above.  */
   setenv ("TERM", "xterm", 1);

@@ -217,6 +217,8 @@ TEST (copy_ops_dir_source_not_a_directory)
 
 TEST (copy_ops_dir_source_unreadable)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; dir_opts (&x);
   make_dir ("s", 0755);
   write_file ("s/a", "x", 0644);
@@ -231,6 +233,8 @@ TEST (copy_ops_dir_source_unreadable)
 
 TEST (copy_ops_dir_partial_failure_continues)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; dir_opts (&x);
   make_dir ("s", 0755);
   write_file ("s/a", "1", 0644);
@@ -250,6 +254,8 @@ TEST (copy_ops_dir_partial_failure_continues)
 
 TEST (copy_ops_dir_unreadable_subdir_reported)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; dir_opts (&x);
   make_dir ("s", 0755);
   make_dir ("s/sub", 0755);

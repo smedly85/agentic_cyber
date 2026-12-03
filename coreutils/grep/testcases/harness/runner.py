@@ -239,7 +239,6 @@ def main() -> None:
     parser.add_argument("--only", help="only cases with this tag")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
     parser.add_argument("--json-report")
-    parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(opt_argv)
 
     if not cmd:

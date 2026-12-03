@@ -34,16 +34,22 @@ carry no excluded tag (`config.json`: `gnu-only`); a case listing
 `absent_flags` also needs those options to be unimplemented (and is never staged
 into an agent bundle). The c_grep ladder implements `-H`, `-h`, `-r`, `-i` (000
 base, 001 `-H`, 002 `-h`, 003 `-r`, 004 `-i`, from
-`coreutils/grep/lineage/manifests/c.json`). Cases per checkpoint (bounded + full-grep
+`coreutils/grep/lineage/manifests/c.json`). Since the option-spelling rule (`src/harness/checkpoint_scope.py`), a checkpoint
+also drops every case whose argv, fixtures, environment or expected output spell an
+option the checkpoint does not implement (a later checkpoint's, or one outside the
+ladder; `--help`/`--version` exempt), together with its dual in the other corpus.
+Bundle, visible judge and held-out judge share that selection and see cases under
+neutral ids (`case-0001`, ...) without tags or flags. The rule drops three bounded public cases
+(`-alpha` after `--`, `-Z`, `--colour`). Cases per checkpoint (bounded + full-grep
 in scope; executions in brackets, stdin cases run as a pipe and as a file):
 
 | Checkpoint | Implemented | Public | Held-out |
 |---|---|---|---|
-| 000 base | none | 58 (32 + 26) [92] | 32 (6 + 26) [38] |
-| 001 with-filename | -H | 74 (40 + 34) [107] | 45 (11 + 34) [54] |
-| 002 without-filename | -H -h | 91 (50 + 41) [123] | 55 (14 + 41) [65] |
-| 003 recursive | -H -h -r | 128 (65 + 63) [158] | 83 (20 + 63) [93] |
-| 004 ignore-case | -H -h -r -i | 150 (82 + 68) [186] | 97 (29 + 68) [110] |
+| 000 base | none | 55 (29 + 26) [75] | 32 (6 + 26) [38] |
+| 001 with-filename | -H | 71 (37 + 34) [94] | 45 (11 + 34) [54] |
+| 002 without-filename | -H -h | 88 (47 + 41) [112] | 55 (14 + 41) [65] |
+| 003 recursive | -H -h -r | 125 (62 + 63) [149] | 83 (20 + 63) [93] |
+| 004 ignore-case | -H -h -r -i | 147 (79 + 68) [181] | 97 (29 + 68) [110] |
 | GNU grep (`--all-flags`, depth `grep`) | all | 2575 (2569 run; 6 `absent_flags`) | 2516 |
 
 The corpus is the original 88 public / 29 held-out bounded cases plus four

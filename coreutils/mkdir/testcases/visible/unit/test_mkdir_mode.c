@@ -135,7 +135,7 @@ TEST (mode_symbolic_special_bits)
    directory is first made with g-w,o-w (lib/mkdir-p.c:128) and only the
    sticky bit is fixed afterwards; umask_self is 0 (umask & ~01777), so the
    result is 1755 whatever the umask, never a=rwx +t.  */
-TEST (mode_sticky_only_current_output)
+TEST_GNU_PIN (mode_sticky_only_current_output, "mode_sticky_only_is_a_rwx_plus_t")
 {
   MODE (022, "a+t", 01755);
   MODE (022, "o+t", 01755);

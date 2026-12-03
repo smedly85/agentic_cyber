@@ -183,6 +183,8 @@ TEST (copy_ops_reg_missing_dst_sets_new_dst)
 
 TEST (copy_ops_reg_existing_dst_unwritable_fails)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; ops_opts (&x);
   write_file ("s", "new", 0644);
   write_file ("d", "old", 0444);
@@ -199,6 +201,8 @@ TEST (copy_ops_reg_existing_dst_unwritable_fails)
 
 TEST (copy_ops_reg_existing_dst_unwritable_force_replaces)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; ops_opts (&x);
   x.unlink_dest_after_failed_open = true;
   umask (022);
@@ -221,6 +225,8 @@ TEST (copy_ops_reg_existing_dst_unwritable_force_replaces)
 
 TEST (copy_ops_reg_force_verbose_reports_removal)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; ops_opts (&x);
   x.unlink_dest_after_failed_open = true;
   x.verbose = true;
@@ -236,6 +242,8 @@ TEST (copy_ops_reg_force_verbose_reports_removal)
 
 TEST (copy_ops_reg_force_unlink_fails)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; ops_opts (&x);
   x.unlink_dest_after_failed_open = true;
   x.verbose = true;
@@ -350,6 +358,8 @@ TEST (copy_ops_reg_new_dst_parent_not_dir)
 
 TEST (copy_ops_reg_new_dst_unwritable_parent)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; ops_opts (&x);
   write_file ("s", "new", 0644);
   make_dir ("ro", 0555);
@@ -492,6 +502,8 @@ TEST (copy_ops_reg_source_missing)
 
 TEST (copy_ops_reg_source_unreadable)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; ops_opts (&x);
   write_file ("s", "secret", 0000);
   ops_capture ();
@@ -585,6 +597,8 @@ TEST (copy_ops_reg_source_fifo)
 
 TEST (copy_ops_reg_uses_dirfd_and_relname)
 {
+  if (geteuid () == 0)
+    SKIP ("root bypasses permission checks");
   struct cp_options x; ops_opts (&x);
   umask (022);
   write_file ("s", "in dir", 0644);

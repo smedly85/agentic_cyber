@@ -394,7 +394,7 @@ def _files0_names(case: dict, root: str) -> list[str] | None:
     parsed = parse_args(case.get("args", []), case.get("env"))
     source = None
     for option in parsed["options"]:
-        if option["opt"] == "files0-from" and option["value"] is not None:
+        if _FILE_VALUED.get(option["opt"]) == "list" and option["value"] is not None:
             source = option["value"]
     if source is None:
         return None
@@ -465,7 +465,7 @@ def validate_case(case: dict, root: str) -> None:
         _lexical(name, role)
     for name in _files0_names(case, root) or []:
         if name not in ALLOWED_ABSOLUTE:
-            _lexical(name, "files0-from list entry")
+            _lexical(name, "file list entry")
     if "stdin_gen" in case:
         _gen_spec(case["stdin_gen"])
     if "stdin_b64" in case:
@@ -980,8 +980,10 @@ def _spawn(full, exe, env, td, timeout, input_bytes, stdin_fh,
         popen_kwargs["stdin"] = subprocess.PIPE
 
     if closed_pipe:
-        # Provoke EPIPE: give sort a pipe, close the read end right away.
+        # Provoke EPIPE: give sort a pipe whose read end is already closed,
+        # so every write fails the same way however early the program writes.
         r_fd, w_fd = os.pipe()
+        os.close(r_fd)
         popen_kwargs["stdout"] = w_fd
         capture_out = False
     elif capture_out:
@@ -992,7 +994,6 @@ def _spawn(full, exe, env, td, timeout, input_bytes, stdin_fh,
     proc = subprocess.Popen(full, **popen_kwargs)
     if closed_pipe:
         os.close(w_fd)
-        os.close(r_fd)  # nothing reads it -> writer gets EPIPE
     if helpers is not None:
         helpers.start()
 

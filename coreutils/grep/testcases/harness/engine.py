@@ -149,6 +149,11 @@ def _short_table() -> dict[str, str]:
 
 
 SHORT_KINDS = _short_table()
+# Options (canonical keys, as in LONG_SPEC) that supply the patterns, so every
+# operand is a file; and options whose value names a file to read. Tables, so
+# a checkpoint's bundle can restrict them (src/harness/checkpoint_scope.py).
+PATTERN_SOURCES = ("-e", "-f")
+FILE_VALUED = ("-f", "exclude-from")
 
 
 def canonical_long(key: str) -> str:
@@ -247,12 +252,12 @@ def file_arguments(args: list[str], env: dict | None = None) -> list[str]:
     when -e or -f supplies the patterns, else all but the first) plus the
     values of -f and exclude-from. '-' (standard input) is not a path."""
     options, operands, _ = parse_grep_args(args, env)
-    given = any(c in ("-e", "-f") for c, _, _ in options)
+    given = any(c in PATTERN_SOURCES for c, _, _ in options)
     files = list(operands if given else operands[1:])
     # Long names stay bare in this file (see LONG_SPEC): a held-out case may spell an
     # option in full, and staged files must not contain held-out argv tokens.
-    from_file = "--" + LONG_SPEC["exclude-from"][1]
-    files += [v for c, _, v in options if c in ("-f", from_file) and v is not None]
+    from_file = {canonical_long(key) for key in FILE_VALUED}
+    files += [v for c, _, v in options if c in from_file and v is not None]
     return [f for f in files if f != "-"]
 
 
@@ -422,6 +427,11 @@ def pinned_env(extra: dict | None = None, sanitizer: bool = False) -> dict:
 
 
 def is_root() -> bool:
+    # The Docker case supervisor runs as root and executes the candidate as
+    # EXECUTION_UID (docker_benchmark_worker); like the other engines, judge
+    # by the uid that runs the candidate.
+    if "EXECUTION_UID" in globals():
+        return globals()["EXECUTION_UID"] == 0
     getter = getattr(os, "geteuid", None)
     return bool(getter and getter() == 0)
 
@@ -622,7 +632,7 @@ def _spawn(
 # Standardized Linux benchmark: the suite runtime may execute only the pinned
 # controller-side GNU oracle directly. Candidate execution is supplied by the
 # isolated Docker worker, which deliberately calls _original_execute after it
-# replaces subprocess.Popen with the jailed launcher.
+# replaces subprocess.Popen with its sandboxed launcher.
 _original_execute = execute
 def execute(case, cmd, *args, **kwargs):
     import platform

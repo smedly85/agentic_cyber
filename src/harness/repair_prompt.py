@@ -109,6 +109,25 @@ def failures_from_json_report(report_dir: Path | None) -> tuple[list[Failure], s
                 verdict = str(entry[1]) if len(entry) > 1 else ""
                 detail = str(entry[2]) if len(entry) > 2 else ""
                 failures.append(Failure(name, verdict, detail))
+        # Function-contract results (C lineage manifests that declare
+        # contracts) ride along in the checkpoint judge's report. Only the
+        # visible set is ever rendered; a hidden report is never repair input.
+        contract = data.get("contract_tests")
+        contract_summary = ""
+        if isinstance(contract, dict) and contract.get("set") == "visible":
+            tests = [t for t in contract.get("tests") or [] if isinstance(t, dict)]
+            contract_failures = [
+                Failure(f"{test.get('file')}::{test.get('test')}",
+                        f"contract {test.get('status')}", str(test.get("message") or ""))
+                for test in tests if test.get("status") not in ("pass", "skip")]
+            # Alternate the two kinds so a long regression list cannot push
+            # every contract failure past --max-failures (or vice versa).
+            merged = []
+            for index in range(max(len(failures), len(contract_failures))):
+                merged += failures[index:index + 1] + contract_failures[index:index + 1]
+            failures = merged
+            passed = sum(1 for t in tests if t.get("status") == "pass")
+            contract_summary = f"contract tests {passed}/{len(tests)} pass"
         if failures:
             counts = data.get("counts")
             summary = ""
@@ -117,6 +136,8 @@ def failures_from_json_report(report_dir: Path | None) -> tuple[list[Failure], s
                              if isinstance(v, int) and k not in {"SKIP", "XFAIL"})
                 passed = int(counts.get("PASS", 0) or 0)
                 summary = f"{passed}/{scored} pass"
+            if contract_summary:
+                summary = f"{summary}; {contract_summary}".lstrip("; ")
             return failures, summary
     return [], ""
 

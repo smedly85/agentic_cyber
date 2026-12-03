@@ -386,9 +386,14 @@ TEST (specify_sort_size_errors_short_and_long_names)
     { "16E", "-S argument '16E' too large" },
     { "18014398509481984", "-S argument '18014398509481984' too large" },
     { "99999999999999999999999", "-S argument '99999999999999999999999' too large" },
-    /* see the XFAIL below */
-    { "99999999999999999999999b", "invalid suffix in -S argument '99999999999999999999999b'" },
-    { "99999999999999999999999%", "invalid suffix in -S argument '99999999999999999999999%'" },
+    /* GNU's "invalid suffix" is a bug (the XFAIL below); any other tree must say
+       "too large" */
+    { "99999999999999999999999b",
+      GNU_BUG ("invalid suffix in -S argument '99999999999999999999999b'",
+               "-S argument '99999999999999999999999b' too large") },
+    { "99999999999999999999999%",
+      GNU_BUG ("invalid suffix in -S argument '99999999999999999999999%'",
+               "-S argument '99999999999999999999999%' too large") },
   };
   for (size_t i = 0; i < countof (t); i++)
     {
