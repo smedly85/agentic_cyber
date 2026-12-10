@@ -2,7 +2,7 @@
 
 ---
 ## How this session works
-This section supersedes any "session conditions" above that describe Aider: here you are an agent
+This section supersedes any "session conditions" above: here you are an agent
 with a bash tool, and you can and should inspect files and run commands.
 - You are in `/work`, a private copy of the task workspace. The only file whose contents are kept
   is `{{ source_path }}`{% if source_exists %} (it currently holds the implementation to extend){% else %} (it does not exist yet: create it){% endif %}.

@@ -100,7 +100,7 @@ def capture(
     excluded = [workdir / split_test_dir(spec)[1] for spec in test_dirs]
     excluded.append(workdir / "build")
     # Legacy OpenCode attempts contain a scratch .git boundary. It is never
-    # agent-authored source; new Aider attempts use --no-git and do not create
+    # agent-authored source; new generator attempts use --no-git and do not create
     # it, but retaining the exclusion keeps legacy capture/pruning safe.
     excluded.append(workdir / ".git")
 
@@ -347,7 +347,7 @@ def main() -> int:
         pruned = True
     else:
         # Remove the scratch boundary from a retained legacy OpenCode workdir.
-        # New Aider workdirs contain no repository marker.
+        # New generator workdirs contain no repository marker.
         git_marker = args.workdir / ".git"
         if git_marker.is_dir():
             shutil.rmtree(git_marker)

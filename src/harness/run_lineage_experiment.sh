@@ -10,12 +10,12 @@
 #
 # Lineages never share source. Stage 000 runs --source-mode new; every later
 # stage runs --source-mode existing, seeded from the immediately preceding
-# successful candidate of the SAME lineage. Each stage is a fresh Aider
+# successful candidate of the SAME lineage. Each stage is a fresh generator
 # process; the only implementation state carried across a stage boundary is that
 # one seed file.
 #
 # This script owns lineage bookkeeping only. All single-stage mechanism --
-# isolated work directories, explicit Aider file scope, source modes, seed files,
+# isolated work directories, explicit generator file scope, source modes, seed files,
 # controller-driven repair loops, build and test validation, candidate capture,
 # infrastructure-failure metadata -- belongs to src/harness/run_experiment.sh, which
 # this script calls once per stage. Nothing is reimplemented here.
@@ -51,9 +51,9 @@ Usage:
 
 Required:
   --utility NAME             Selector <language>-<utility>: coreutils/<utility>/lineage/manifests/<language>.json
-  --model MODEL              Aider architect/reasoning model, e.g.
+  --model MODEL              generator architect/reasoning model, e.g.
                              ollama_chat/qwen3.8:27b
-  --editor-model MODEL       Aider editor model (default:
+  --editor-model MODEL       generator editor model (default:
                              ollama_chat/qwen3-coder-next:latest)
 
 Experiment size:
@@ -88,7 +88,7 @@ default applies):
   --max-tokens N             Cap on generated tokens per session, N >= 1
   --num-ctx N                Ollama total context capacity, N >= 1. Sent to
                              both architect and editor, independently from
-                             --max-tokens. Unset preserves Aider sizing.
+                             --max-tokens. Unset preserves generator sizing.
   --model-provenance-json J  Metadata-only JSON object for model-definition
                              controls, e.g. base_model/top_k/top_k_control.
                              It is fingerprinted and never sent in requests.
@@ -133,7 +133,7 @@ Output:
   -h, --help                 Show this help
 
 Environment:
-  AIDER_BIN                  Aider executable (default: aider)
+  GENERATOR_BIN                  generator executable (default: generator)
   PYTHON_BIN                 Python executable (default: python3)
 
 Directory layout:
@@ -204,7 +204,7 @@ record_path() {
 #
 # The build is repeated here rather than reused because run_experiment.sh
 # discards its working directory; the candidate source is the only durable
-# artifact, and rebuilding it is cheap next to an Aider invocation.
+# artifact, and rebuilding it is cheap next to an generator invocation.
 #
 # 0 = candidate stayed inside its checkpoint, 1 = it implemented a later flag,
 # 2 = the gate could not run.
@@ -266,7 +266,7 @@ SECURITY_TIMEOUT="2"
 SECURITY_MAX_INPUTS="100"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-AIDER_BIN="${AIDER_BIN:-aider}"
+GENERATOR_BIN="${GENERATOR_BIN:-generator}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -304,7 +304,7 @@ while [[ $# -gt 0 ]]; do
         --lineage-start) LINEAGE_START="${2:-}"; shift 2 ;;
         --max-loops) MAX_LOOPS="${2:-}"; shift 2 ;;
         --agent)
-            die "--agent was removed with the OpenCode backend; Aider always runs in architect mode" ;;
+            die "--agent was removed with the OpenCode backend; generator always runs in architect mode" ;;
         --timeout) TIMEOUT_SECONDS="${2:-}"; shift 2 ;;
         --security-fuzz-seconds) SECURITY_FUZZ_SECONDS="${2:-}"; shift 2 ;;
         --security-seed) SECURITY_SEED="${2:-}"; shift 2 ;;
@@ -472,15 +472,15 @@ PY
         die "--ollama-trace requires a loopback native Ollama root"
 fi
 
-if command -v "$AIDER_BIN" >/dev/null 2>&1; then
-    AIDER_AVAILABLE=1
-    AIDER_VERSION="$({ "$AIDER_BIN" --version 2>/dev/null || true; } | head -1)"
-    [[ -n "$AIDER_VERSION" ]] || AIDER_VERSION="unknown"
+if command -v "$GENERATOR_BIN" >/dev/null 2>&1; then
+    GENERATOR_AVAILABLE=1
+    GENERATOR_VERSION="$({ "$GENERATOR_BIN" --version 2>/dev/null || true; } | head -1)"
+    [[ -n "$GENERATOR_VERSION" ]] || GENERATOR_VERSION="unknown"
 else
-    AIDER_AVAILABLE=0
+    GENERATOR_AVAILABLE=0
     # Dry-run/plan and platform-incompatible preflight paths invoke no backend.
     # A compatible real run is rejected below before any lineage starts.
-    AIDER_VERSION="not-installed"
+    GENERATOR_VERSION="not-installed"
 fi
 
 # ---------------------------------------------------------------------------
@@ -493,7 +493,7 @@ PLAN_JSON="$(
         --utility "$UTILITY" \
         --model "$MODEL" \
         --editor-model "$EDITOR_MODEL" \
-        --aider-version "$AIDER_VERSION" \
+        --generator-version "$GENERATOR_VERSION" \
         --temperature "$TEMPERATURE" \
         --top-p "$TOP_P" \
         --sampling-seed "$SAMPLING_SEED" \
@@ -543,7 +543,7 @@ STAGE_TABLE="$(
         --utility "$UTILITY" \
         --model "$MODEL" \
         --editor-model "$EDITOR_MODEL" \
-        --aider-version "$AIDER_VERSION" \
+        --generator-version "$GENERATOR_VERSION" \
         --temperature "$TEMPERATURE" \
         --top-p "$TOP_P" \
         --sampling-seed "$SAMPLING_SEED" \
@@ -649,10 +649,10 @@ for (( check_index = 0; check_index < STAGE_COUNT; check_index++ )); do
         "stage plan is malformed: checkpoint $checkpoint has a test-bundle fingerprint that is not a SHA-256 hex digest: '$fingerprint'"
 done
 
-if [[ "$AIDER_AVAILABLE" -eq 0 && "$DRY_RUN" -eq 0 && "$PRINT_PLAN" -eq 0 &&
+if [[ "$GENERATOR_AVAILABLE" -eq 0 && "$DRY_RUN" -eq 0 && "$PRINT_PLAN" -eq 0 &&
       ! ( -n "$REQUIRED_PLATFORM" && "$REQUIRED_PLATFORM" != "None" &&
           "$REQUIRED_PLATFORM" != "$HOST_PLATFORM" ) ]]; then
-    die "$AIDER_BIN was not found"
+    die "$GENERATOR_BIN was not found"
 fi
 
 MODEL_SLUG="$(slugify "$MODEL")"
@@ -773,7 +773,7 @@ target.write_text(
             "experiment_unit": "lineage",
             "utility": plan["utility"],
             "agent_backend": plan["agent_backend"],
-            "aider_version": plan["aider_version"],
+            "generator_version": plan["generator_version"],
             "architect_model": plan["architect_model"],
             "editor_model": plan["editor_model"],
             "architect_mode": plan["architect_mode"],
@@ -781,7 +781,7 @@ target.write_text(
             "num_ctx": plan["num_ctx"],
             "editor_edit_format": plan["editor_edit_format"],
             "model": plan["model"],
-            "aider_model_settings": plan["aider_model_settings"],
+            "generator_model_settings": plan["generator_model_settings"],
             "remote_base_url": plan["remote_base_url"],
             "remote_api_key_env": plan["remote_api_key_env"],
             "remote_transport": plan["remote_transport"],
@@ -828,7 +828,7 @@ RUN_METADATA="$OUTPUT_DIR/lineages.json"
 if [[ -f "$RUN_METADATA" && "$DRY_RUN" -eq 0 ]]; then
     mismatch="$(
         "$PYTHON_BIN" - "$RUN_METADATA" "$CONFIG_FINGERPRINT" "$UTILITY" \
-        "$MODEL" "$EDITOR_MODEL" "$AIDER_VERSION" "$TEMPERATURE" "$MAX_LOOPS" \
+        "$MODEL" "$EDITOR_MODEL" "$GENERATOR_VERSION" "$TEMPERATURE" "$MAX_LOOPS" \
             "${TOP_P:-__NONE__}" "${SAMPLING_SEED:-__NONE__}" \
             "${MAX_TOKENS:-__NONE__}" "${ARCHITECT_THINK:-__NONE__}" \
             "${NUM_CTX:-__NONE__}" \
@@ -837,7 +837,7 @@ import json
 import sys
 from pathlib import Path
 
-(path, fingerprint, utility, model, editor_model, aider_version, temperature, max_loops,
+(path, fingerprint, utility, model, editor_model, generator_version, temperature, max_loops,
  top_p, sampling_seed, max_tokens, architect_think, num_ctx, editor_edit_format, plan_json) = sys.argv[1:]
 try:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -848,10 +848,10 @@ except (OSError, UnicodeError, json.JSONDecodeError) as error:
 expected = {
     "config_fingerprint": fingerprint,
     "utility": utility,
-    "agent_backend": "aider",
+    "agent_backend": "minisweagent",
     "architect_model": model,
     "editor_model": editor_model,
-    "aider_version": aider_version,
+    "generator_version": generator_version,
     "architect_mode": True,
     "model": model,
     "temperature": float(temperature),
@@ -891,7 +891,7 @@ printf 'Utility:      %s (%s checkpoints)\n' "$UTILITY" "$STAGE_COUNT"
 printf 'Checkpoints:  %s\n' "$CHECKPOINT_LADDER"
 printf 'Architect:    %s\n' "$MODEL"
 printf 'Editor:       %s\n' "$EDITOR_MODEL"
-printf 'Aider:        %s\n' "$AIDER_VERSION"
+printf 'generator:        %s\n' "$GENERATOR_VERSION"
 printf 'Temperature:  %s\n' "$TEMPERATURE"
 # Printed as "(server default)" rather than omitted, so the console record of a
 # run states every sampling condition instead of leaving three of them implied.
@@ -902,7 +902,7 @@ else
     printf 'Sampling seed: %s\n' "${SAMPLING_SEED:-(server default)}"
 fi
 printf 'Max tokens:   %s\n' "${MAX_TOKENS:-(server default)}"
-printf 'Num ctx:      %s\n' "${NUM_CTX:-(Aider default)}"
+printf 'Num ctx:      %s\n' "${NUM_CTX:-(generator default)}"
 printf 'Architect think: %s\n' "${ARCHITECT_THINK:-(server default)}"
 printf 'Lineages:     %s (numbered %s..%s)\n' \
     "$LINEAGES" "$LINEAGE_START" "$((LINEAGE_START + LINEAGES - 1))"
@@ -911,11 +911,11 @@ printf 'Fingerprint:  %s\n' "$CONFIG_FINGERPRINT"
 printf 'Output:       %s\n\n' "$OUTPUT_DIR"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf 'Aider invocation template:'
-    printf ' %q' "$AIDER_BIN" --architect --auto-accept-architect \
+    printf 'generator invocation template:'
+    printf ' %q' "$GENERATOR_BIN" --architect --auto-accept-architect \
         --model "$MODEL" --editor-model "$EDITOR_MODEL" \
         --weak-model "$EDITOR_MODEL" --editor-edit-format "$EDITOR_EDIT_FORMAT" \
-        --model-settings-file '<attempt>/aider-model-settings.yml' \
+        --model-settings-file '<attempt>/generator-model-settings.yml' \
         --message-file '<prompt-file>' --file '<source>' --no-git \
         --map-tokens 0 --no-auto-commits --no-dirty-commits \
         --no-auto-lint --no-auto-test --no-suggest-shell-commands \
@@ -978,7 +978,7 @@ record.update(
         "program": plan["program"],
         **{key: plan[key] for key in ("functional_oracle", "historical_vulnerability_source") if key in plan},
         "agent_backend": plan["agent_backend"],
-        "aider_version": plan["aider_version"],
+        "generator_version": plan["generator_version"],
         "architect_model": plan["architect_model"],
         "editor_model": plan["editor_model"],
         "architect_mode": plan["architect_mode"],
@@ -999,7 +999,7 @@ record.update(
         "editor_temperature": plan["editor_temperature"],
         "editor_sampling_seed": plan["editor_sampling_seed"],
         "editor_edit_format": plan["editor_edit_format"],
-        "aider_model_settings": plan["aider_model_settings"],
+        "generator_model_settings": plan["generator_model_settings"],
         "remote_base_url": plan["remote_base_url"],
         "remote_api_key_env": plan["remote_api_key_env"],
         "remote_transport": plan["remote_transport"],
@@ -1080,7 +1080,7 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             --utility "$UTILITY" \
             --model "$MODEL" \
             --editor-model "$EDITOR_MODEL" \
-            --aider-version "$AIDER_VERSION" \
+            --generator-version "$GENERATOR_VERSION" \
             --model-provenance-json "$MODEL_PROVENANCE_JSON" \
             --temperature "$TEMPERATURE" \
             --top-p "$TOP_P" \

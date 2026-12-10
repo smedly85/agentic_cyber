@@ -12,8 +12,8 @@ with AGENT_API_BASE / AGENT_API_KEY as fallbacks for every role. Roles are the
 mini-swe-agent roles (worker, planner, orchestrator). Everything else
 (including sampling) lives in config.toml.
 
-Every LLM agent runs in a Docker container: the host-side Aider generator
-was removed because it ran the agent outside the sandbox.
+Every LLM agent runs in a Docker container; a generator that ran the agent
+outside the sandbox is not supported.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ LANGUAGES = ("c", "rust", "python")
 _SAMPLING_DEFAULTS: dict[str, Any] = {
     "temperature": None,
     "top_p": None,
+    "top_k": None,
     "seed": None,
     "max_tokens": None,
     "num_ctx": None,
@@ -115,6 +116,7 @@ DEFAULTS: dict[str, Any] = {
             # generator they apply to every agent role.
             "temperature": 0.0,
             "top_p": None,
+            "top_k": None,
             "sampling_seed": None,
             "lineage_seed_base": None,
             "max_tokens": None,
@@ -306,11 +308,6 @@ def validate(config: Mapping[str, Any]) -> None:
 
 
 def validate_lineage(lineage: Mapping[str, Any]) -> None:
-    if lineage["generator"] == "aider":
-        raise ConfigError('lineage.generator = "aider" runs the LLM agent outside the sandbox; '
-                          'use "minisweagent" (the agent runs in Docker)')
-    if "aider" in lineage:
-        raise ConfigError("[lineage.aider] was removed with the host Aider generator; delete it from config.toml")
     if lineage["generator"] not in LINEAGE_GENERATORS:
         raise ConfigError(f"lineage.generator must be one of {LINEAGE_GENERATORS}")
     for key in ("lineages", "lineage_start"):

@@ -27,8 +27,8 @@
 
 ## Session conditions
 
-This is a fully automated, non-interactive implementation task in Aider.
-The editable source and selected read-only files are supplied through Aider.
+This is a fully automated, non-interactive implementation task.
+The editable source and selected read-only files are supplied as read-only context.
 Use the supplied contents; a path mentioned in the prompt does not mean you
 can independently open it. Do not promise or claim to inspect files, search
 the repository, or run commands using tools unavailable in this session.

@@ -1,6 +1,6 @@
 """End-to-end lineage-mode runs with scripted (deterministic) models.
 
-1. The Aider shim on its own, in the real agent-c image (single and
+1. The generator shim on its own, in the real agent-c image (single and
    orchestrator topologies): only the editable source survives a session.
 2. `python -m src lineage` through the unchanged src/harness/run_lineage_experiment.sh ->
    run_experiment.sh with Docker build/judge. This needs the linux-utilities
@@ -127,7 +127,7 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
     for lineage in ("lineage-001", "lineage-002"):
         record = json.loads((out / lineage / "lineage.json").read_text())
         assert record["state"] == "stopped" and record["failure_stage"] == "000"
-        assert record["aider_version"].startswith("minisweagent-shim")
+        assert record["generator_version"].startswith("minisweagent-shim")
         assert record["model_provenance"]["pipeline"]["roles"] == {"worker": "mock/w"}
         attempt = out / lineage / "000" / "temp-0p0" / "attempt-001"
         meta = json.loads((attempt / "metadata.json").read_text())
@@ -150,7 +150,7 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
     assert runner.run_lineage(config(replay, **{"cache.llm": "replay", "cache.match": "sequence"}), mock_outputs={}) in (0, 1)
     attempt = replay / "lineage-001" / "000" / "temp-0p0" / "attempt-001"
     assert (attempt / "candidate" / "c_sort.c").read_text().strip() == wrong
-    assert "cache_hits=2" in (attempt / "aider.log").read_text()
+    assert "cache_hits=2" in (attempt / "generator.log").read_text()
 
 
 def test_shim_record_then_replay_offline(tmp_path, monkeypatch, capsys):

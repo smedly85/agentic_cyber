@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Classify concrete Aider editor-output protocol failures.
+"""Classify concrete generator editor-output protocol failures.
 
 This intentionally does not infer a malformed response from an unchanged
 candidate or failed validation. Those remain candidate outcomes. It recognizes
-only structurally invalid editor-diff markers or explicit Aider diagnostics
+only structurally invalid editor-diff markers or explicit generator diagnostics
 that name a malformed edit-format response.
 """
 
@@ -70,7 +70,7 @@ def has_invalid_editor_output(
     text: str, editor_edit_format: str, *,
     agent_exit_code: int | None = None, candidate_available: bool = False,
 ) -> bool:
-    # Aider can reject one response and apply its own retry in the SAME
+    # generator can reject one response and apply its own retry in the SAME
     # invocation. Only a successful process with a non-empty candidate can
     # discharge earlier protocol errors. Errors after the final applied edit
     # remain terminal. Compilation is deliberately not part of this decision:

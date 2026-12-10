@@ -1,14 +1,14 @@
-"""Aider-compatible executable that runs a pipeline mini-swe-agent session instead.
+"""Generator executable: speaks the lineage script's architect/editor CLI but runs a pipeline mini-swe-agent session.
 
 src/harness/run_experiment.sh runs its generator as
 
     cd <attempt>/workdir && env -i HOME=.. PATH=.. TMPDIR=.. GIT_CEILING_DIRECTORIES=.. \\
         timeout --signal=TERM --kill-after=30 SECONDS \\
-        "$AIDER_BIN" --architect ... --model M --editor-model E \\
-        --model-settings-file <attempt>/aider-model-settings.yml \\
+        "$GENERATOR_BIN" --architect ... --model M --editor-model E \\
+        --model-settings-file <attempt>/generator-model-settings.yml \\
         --message-file <prompt> --file <SOURCE_PATH> [--read <file>]... </dev/null
 
-`python -m src lineage` points AIDER_BIN at a generated wrapper that runs
+`python -m src lineage` points GENERATOR_BIN at a generated wrapper that runs
 
     python -m src.lineage.shim --agent-config <private json> <the same arguments>
 
@@ -19,8 +19,8 @@ capture, fingerprints) is unchanged. One invocation of this shim:
 2. runs `src.incontainer.agent_session run` (single / planner_worker /
    orchestrator) in a hardened language container with that copy at /work,
 3. copies back ONLY the editable source (--file); every other change is
-   discarded, which matches Aider's structural boundary,
-4. prints a log for aider.log (including Aider's "Applied edit to <file>" line
+   discarded, which matches generator's structural boundary,
+4. prints a log for generator.log (including generator's "Applied edit to <file>" line
    when the source changed) and exits 0, or 1 when the agent container
    produced no session record (an infrastructure failure).
 
@@ -50,7 +50,7 @@ from src.config import required_roles
 from src.sandbox import docker
 
 MSWEA_VERSION = "2.4.6"
-SAMPLING_KEYS = ("temperature", "top_p", "seed", "max_tokens", "num_ctx", "think")
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "num_ctx", "think")
 AGENT_BUILD = """#!/bin/sh
 exec python3 -m src.incontainer.lineage_build "$@"
 """
@@ -65,8 +65,8 @@ def version_string(config: dict[str, Any] | None = None) -> str:
     return f"minisweagent-shim {__version__} (mini-swe-agent {MSWEA_VERSION}, topology={topology})"
 
 
-def parse_aider_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="aider-shim", add_help=False)
+def parse_generator_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="generator-shim", add_help=False)
     parser.add_argument("--agent-config")
     parser.add_argument("--version", action="store_true")
     parser.add_argument("--model")
@@ -75,7 +75,7 @@ def parse_aider_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--message-file")
     parser.add_argument("--file", action="append", default=[])
     parser.add_argument("--read", action="append", default=[])
-    args, _unknown = parser.parse_known_args(argv)  # every other Aider flag is irrelevant here
+    args, _unknown = parser.parse_known_args(argv)  # every other generator flag is irrelevant here
     return args
 
 
@@ -245,7 +245,7 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
 
     def on_term(signum, _frame):  # `timeout` in run_experiment.sh signals this process only
         # Stop the container; docker.run then returns and the source written so
-        # far is still copied back (Aider likewise leaves partial edits in place).
+        # far is still copied back (generator likewise leaves partial edits in place).
         terminated.append(signum)
         docker.kill(name)
 
@@ -298,7 +298,7 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_aider_args(list(sys.argv[1:] if argv is None else argv))
+    args = parse_generator_args(list(sys.argv[1:] if argv is None else argv))
     config = json.loads(Path(args.agent_config).read_text()) if args.agent_config else None
     if args.version:
         print(version_string(config))

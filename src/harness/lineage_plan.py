@@ -12,7 +12,7 @@ not silently mix stage configurations, and comparing one hash is both cheaper
 and harder to get wrong than comparing a dozen fields: the fingerprint covers
 the resolved manifest, the *contents* of every checkpoint prompt, the contents
 of the judge script, each checkpoint's cumulative implemented flags, each
-checkpoint's visible test bundle, the Aider/model-pair/repair settings the stages run
+checkpoint's visible test bundle, the generator/model-pair/repair settings the stages run
 under, the editor edit format, the whole sampling configuration (temperature,
 architect_think, top_p, sampling_seed, max_tokens, num_ctx), explicit model-definition
 provenance, and the shared automation notice that is expanded into every
@@ -39,7 +39,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prompt_render  # noqa: E402
-import aider_settings  # noqa: E402
+import generator_settings  # noqa: E402
 import stage_test_bundle  # noqa: E402
 import temperature_value  # noqa: E402
 
@@ -166,28 +166,28 @@ def resolve_plan(
     num_ctx: Any = None,
     model_provenance_json: Any = None,
     editor_model: str = "ollama_chat/qwen3-coder-next:latest",
-    aider_version: str = "unknown",
+    generator_version: str = "unknown",
     remote_base_url: str = "",
     remote_api_key_env: str = "",
     architect_think: Any = None,
-    editor_edit_format: str = aider_settings.EDITOR_EDIT_FORMAT,
+    editor_edit_format: str = generator_settings.EDITOR_EDIT_FORMAT,
     lineage_seed_base: Any = None,
 ) -> dict[str, Any]:
     # `agent` remains only as a Python-call compatibility slot for older test
     # and analysis helpers. It is not emitted, fingerprinted or exposed by the
-    # shell CLIs; Aider always uses architect mode.
+    # shell CLIs; generator always uses architect mode.
     del agent
     schedule = seed_schedule(lineage_seed_base, sampling_seed)
     architect_model = model
     temperature = temperature_value.canonicalize(temperature)
     try:
-        architect_think = aider_settings.normalize_architect_think(architect_think)
+        architect_think = generator_settings.normalize_architect_think(architect_think)
     except ValueError as error:
         raise ManifestError(str(error)) from error
-    if editor_edit_format not in aider_settings.EDITOR_EDIT_FORMATS:
+    if editor_edit_format not in generator_settings.EDITOR_EDIT_FORMATS:
         raise ManifestError(
             "editor_edit_format must be one of "
-            + ", ".join(aider_settings.EDITOR_EDIT_FORMATS)
+            + ", ".join(generator_settings.EDITOR_EDIT_FORMATS)
         )
     if not remote_base_url:
         remote_transport = "default"
@@ -431,8 +431,8 @@ def resolve_plan(
         "base_test_command": base_test_command,
         "extra_test_command": extra_test_command,
         "checkpoints": resolved,
-        "agent_backend": "aider",
-        "aider_version": aider_version,
+        "agent_backend": "minisweagent",
+        "generator_version": generator_version,
         "architect_model": architect_model,
         "editor_model": editor_model,
         "architect_mode": True,
@@ -453,19 +453,19 @@ def resolve_plan(
         "sampling_seed": optional_int(sampling_seed, "sampling_seed"),
         "max_tokens": optional_int(max_tokens, "max_tokens"),
         # Ollama's total context capacity, independent from max_tokens (the
-        # generated-token cap). Null preserves Aider's dynamic sizing.
+        # generated-token cap). Null preserves generator's dynamic sizing.
         "num_ctx": parsed_num_ctx,
         # Native Ollama/Qwen architect thinking control. This is deliberately a
         # string, not reasoning_effort and not a boolean.
         "architect_think": architect_think,
-        "editor_temperature": aider_settings.EDITOR_TEMPERATURE,
-        "editor_sampling_seed": aider_settings.EDITOR_SEED,
+        "editor_temperature": generator_settings.EDITOR_TEMPERATURE,
+        "editor_sampling_seed": generator_settings.EDITOR_SEED,
         "editor_edit_format": editor_edit_format,
         # Bundle-only callers resolve checkpoints with an empty model because
         # they need no inference configuration. Formal shell entry points
         # require --model before resolving a runnable plan.
-        "aider_model_settings": (
-            aider_settings.build_model_settings(
+        "generator_model_settings": (
+            generator_settings.build_model_settings(
                 architect_model,
                 editor_model,
                 temperature,
@@ -496,8 +496,8 @@ def resolve_plan(
         # A protocol template, never an executable settings file. Explicit
         # markers distinguish variable seeds from server-default sampling.
         plan["sampling_seed"] = "per_lineage"
-        if plan["aider_model_settings"]:
-            plan["aider_model_settings"][0]["extra_params"]["seed"] = schedule["formula"]
+        if plan["generator_model_settings"]:
+            plan["generator_model_settings"][0]["extra_params"]["seed"] = schedule["formula"]
     plan["config_fingerprint"] = fingerprint(plan)
     if utility in LINUX_SELECTORS:
         # New identities only: do not change historical fingerprints. Changes to
@@ -535,7 +535,7 @@ def fingerprint(plan: dict[str, Any]) -> str:
     every checkpoint prompt and of the judge script, via their SHA-256; each
     checkpoint's cumulative implemented flags and its resolved judge command;
     each checkpoint's visible test bundle, via its bundle fingerprint; the
-    Aider version, architect/editor model pair, architect mode, fixed editor
+    generator version, architect/editor model pair, architect mode, fixed editor
     sampling, repair budget and per-invocation timeout the stages run under;
     the selected editor edit format; the full sampling configuration (temperature, architect_think, top_p,
     sampling_seed, max_tokens, num_ctx -- a null among them is itself a condition, meaning the server
@@ -555,7 +555,7 @@ def fingerprint(plan: dict[str, Any]) -> str:
     # Historical plans predate this optional key. Omitting the new control is
     # the same request condition as those plans, so preserve their fingerprint;
     # explicit false/low/medium/high values remain covered both here and in the
-    # generated Aider settings.
+    # generated generator settings.
     if material.get("architect_think") is None:
         material.pop("architect_think", None)
     # Preserve fingerprints from before the optional control existed when it
@@ -609,7 +609,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--utility")
     parser.add_argument("--model", default="")
     parser.add_argument("--editor-model", default="")
-    parser.add_argument("--aider-version", default="unknown")
+    parser.add_argument("--generator-version", default="unknown")
     parser.add_argument("--temperature", default="0")
     parser.add_argument("--max-loops", type=int, default=3)
     parser.add_argument("--timeout-seconds", type=int, default=1800)
@@ -622,7 +622,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-ctx", default="")
     parser.add_argument("--architect-think", default="")
     parser.add_argument(
-        "--editor-edit-format", default=aider_settings.EDITOR_EDIT_FORMAT
+        "--editor-edit-format", default=generator_settings.EDITOR_EDIT_FORMAT
     )
     parser.add_argument("--model-provenance-json", default="")
     parser.add_argument("--remote-base-url", default="")
@@ -663,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
         editor_edit_format=args.editor_edit_format,
         model_provenance_json=args.model_provenance_json,
         editor_model=args.editor_model,
-        aider_version=args.aider_version,
+        generator_version=args.generator_version,
         remote_base_url=args.remote_base_url,
         remote_api_key_env=args.remote_api_key_env,
     )

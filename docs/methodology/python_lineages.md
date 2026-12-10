@@ -1,6 +1,6 @@
 # Python functional lineages
 
-These utilities use the existing manifest, Aider architect/editor, stage-bundle,
+These utilities use the existing manifest, architect/editor generator, stage-bundle,
 repair, boundary-gate and promotion pipeline. No candidate implementation or
 seed is supplied. Checkpoint 000 starts with an absent source file; every later
 checkpoint inherits only the preceding candidate from the same lineage.
@@ -175,7 +175,7 @@ VALIDATION_JSON_REPORT=/tmp/python-cp-validation.json \
 ## One diagnostic lineage per utility
 
 These are explicit diagnostic settings, not new runner defaults. They require the
-existing Aider/backend setup and available models. CP/MV and the validated SORT
+existing generator/backend setup and available models. CP/MV and the validated SORT
 corpus can be used on vessel; run MKDIR on Linux. The commands
 are provided for a later operator invocation; infrastructure self-checks do not
 launch them. Use fresh output directories.

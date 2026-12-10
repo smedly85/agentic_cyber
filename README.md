@@ -210,11 +210,11 @@ Settings come from `[lineage]` in `config.toml`, plus `[retry]` (max_loops, sess
 |---|---|---|
 | `minisweagent` (the only generator) | `AGENT_WORKER_MODEL`, plus `AGENT_PLANNER_MODEL`/`AGENT_ORCHESTRATOR_MODEL` per topology | `src.lineage.shim`: a mini-swe-agent session in `agent-c` (C, Python) or `agent-rust` |
 
-The host-side Aider generator was removed: it ran the LLM agent outside the sandbox, and
-`generator = "aider"` is now a config error.
+A host-side generator that ran the LLM agent outside the sandbox is not supported;
+`lineage.generator` must be `minisweagent` (the agent runs in Docker).
 
-How the shim works: `run_experiment.sh` launches its generator as `$AIDER_BIN` with Aider's
-flags. The pipeline points `AIDER_BIN` at a generated wrapper around `python -m src.lineage.shim`.
+How the shim works: `run_experiment.sh` launches its generator as `$GENERATOR_BIN` with the architect/editor
+flags. The pipeline points `GENERATOR_BIN` at a generated wrapper around `python -m src.lineage.shim`.
 
 For each session, the shim:
 - copies the attempt's workdir to `/work` in a fresh container;

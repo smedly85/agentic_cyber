@@ -189,9 +189,9 @@ def test_needed():
     assert not lg.needed(make_config({"docker.agent_network": "bridge"}))
 
 
-def test_aider_generator_is_rejected():
-    with pytest.raises(ConfigError, match="outside the sandbox"):
-        make_config({"lineage.generator": "aider"})
+def test_unknown_generator_is_rejected():
+    with pytest.raises(ConfigError, match="must be one of"):
+        make_config({"lineage.generator": "nonexistent"})
 
 
 # ------------------------------------------------------------------ docker objects (faked CLI)

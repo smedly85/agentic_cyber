@@ -6,8 +6,8 @@ module only:
   * reads the utility manifest (to pick the agent image by source language),
   * maps config.toml [lineage]/[retry]/[agent]/[docker] and .env roles to the
     script's flags,
-  * writes a private (0600) shim config and an AIDER_BIN wrapper (the script
-    calls its generator "Aider"; here it is always the containerized
+  * writes a private (0600) shim config and a GENERATOR_BIN wrapper (the script
+    calls its generator "generator"; here it is always the containerized
     mini-swe-agent shim), and records the generator in the script's
     fingerprinted --model-provenance-json,
   * starts this run's LLM gateway and internal network (src/sandbox/llm_gateway.py)
@@ -16,7 +16,7 @@ module only:
   * runs the script, then optionally src/harness/analyze_lineages.py, then
     (output.keep = "lean") prunes the finished output (src/output/lean.py).
 
-The host-side Aider generator was removed: it ran the LLM agent outside the sandbox.
+The host-side generator generator was removed: it ran the LLM agent outside the sandbox.
 """
 
 from __future__ import annotations
@@ -133,6 +133,7 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
     args += ["--temperature", str(sampling["temperature"])]
     flag_for = {
         "top_p": "--top-p",
+        "top_k": "--top-k",
         "sampling_seed": "--sampling-seed",
         "lineage_seed_base": "--lineage-seed-base",
         "max_tokens": "--max-tokens",
@@ -207,7 +208,7 @@ def llm_cache_config(config: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mapping[str, Any] | None = None,
                llm_gateway: Mapping[str, str] | None = None) -> Path:
-    """Write the 0600 shim config (it holds API keys) and the AIDER_BIN wrapper."""
+    """Write the 0600 shim config (it holds API keys) and the GENERATOR_BIN wrapper."""
     cfg = shim_config(config, llm_gateway)
     if mock_outputs is not None:
         cfg["mock_outputs"] = mock_outputs
@@ -220,7 +221,7 @@ def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mappi
         if os.environ.get(var):  # run_experiment.sh runs the generator under `env -i`
             lines.append(f"export {var}={shlex.quote(os.environ[var])}")
     lines.append(f"exec {shlex.quote(sys.executable)} -m src.lineage.shim --agent-config {shlex.quote(str(cfg_path))} \"$@\"")
-    wrapper = private_dir / "aider"
+    wrapper = private_dir / "generator"
     wrapper.write_text("\n".join(lines) + "\n")
     wrapper.chmod(0o700)
     return wrapper
@@ -282,7 +283,7 @@ def _run_script(config: Mapping[str, Any], mode: str, args: list[str], env: dict
                 output_dir: Path, language: str, image: str, image_id: str | None,
                 mock_outputs: Mapping[str, Any] | None, gateway: Mapping[str, str] | None) -> int:
     lin = config["lineage"]
-    env["AIDER_BIN"] = str(write_shim(private, config, mock_outputs, gateway))
+    env["GENERATOR_BIN"] = str(write_shim(private, config, mock_outputs, gateway))
     argv = ["bash", str(LINEAGE_SCRIPT), *args]
     if mode == "run":
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -294,7 +295,7 @@ def _run_script(config: Mapping[str, Any], mode: str, args: list[str], env: dict
             "argv": sys.argv,
             "script_argv": argv,
             "generator": lin["generator"],
-            "aider_bin": "src.lineage.shim",
+            "generator_bin": "src.lineage.shim",
             "agent_network": config["docker"].get("agent_network", "isolated"),
             "utility": lin["utility"],
             "language": language,

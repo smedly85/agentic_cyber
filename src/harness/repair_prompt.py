@@ -355,7 +355,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
 
-    # A repair invocation is a fresh Aider process, so it needs the same
+    # A repair invocation is a fresh generator process, so it needs the same
     # operating instructions the initial session got. Expanded through the one
     # renderer rather than restated here: the continuation template carries
     # [AUTOMATION_NOTICE], and --original-prompt is deliberately the UNrendered
@@ -381,7 +381,7 @@ def main() -> int:
             "Do not restart the task. Do not revert to an earlier version. Do not redesign\nwork that already passes.",
             "Implement the original task using the validation feedback below.",
         ).replace("Your implementation so far:", "Required source path:").replace(
-            "This file is your own previous work, already on disk in this directory. It is\nnot a baseline and not a reference solution.\n\nRead its contents supplied through Aider before changing it.",
+            "This file is your own previous work, already on disk in this directory. It is\nnot a baseline and not a reference solution.\n\nRead its contents supplied through generator before changing it.",
             f"The source is {args.candidate_state}. There is no previous nonempty implementation to continue.",
         )
 

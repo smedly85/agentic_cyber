@@ -887,7 +887,7 @@ def normalize_repair_metadata(
         elif agent_exit == 124:
             agent_execution_stage = "timeout"
         elif explicit_agent_stage in {
-            "timeout", "opencode", "aider", "permission", "token_limit",
+            "timeout", "opencode", "generator", "permission", "token_limit",
             "editor_output",
         }:
             agent_execution_stage = str(explicit_agent_stage)
@@ -3605,7 +3605,7 @@ def main() -> int:
             feature_test = parse_test_log(attempt / "test.log")
             extra_test = parse_test_log(Path("/nonexistent"))
         agent_log = attempt / (
-            "aider.log" if (attempt / "aider.log").is_file() else "opencode.log"
+            "generator.log" if (attempt / "generator.log").is_file() else "opencode.log"
         )
         llm_tokens = parse_llm_tokens(agent_log)
 
@@ -4388,7 +4388,7 @@ def main() -> int:
         "output_directory": str(output_dir),
         "model": experiment_metadata.get("model"),
         "agent_backend": experiment_metadata.get("agent_backend", "opencode"),
-        "aider_version": experiment_metadata.get("aider_version"),
+        "generator_version": experiment_metadata.get("generator_version"),
         "architect_model": experiment_metadata.get(
             "architect_model", experiment_metadata.get("model")
         ),

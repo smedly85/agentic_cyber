@@ -116,7 +116,7 @@ def optional_int(value: str | None) -> int | None:
 
 
 def init_record(args: argparse.Namespace) -> dict[str, Any]:
-    from aider_settings import normalize_architect_think
+    from generator_settings import normalize_architect_think
 
     try:
         architect_think = normalize_architect_think(args.architect_think)
@@ -128,8 +128,8 @@ def init_record(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "lineage_id": args.lineage_id,
         "utility": args.utility,
-        "agent_backend": "aider",
-        "aider_version": args.aider_version,
+        "agent_backend": "minisweagent",
+        "generator_version": args.generator_version,
         "architect_model": args.model,
         "editor_model": args.editor_model,
         "architect_mode": True,
@@ -143,6 +143,7 @@ def init_record(args: argparse.Namespace) -> dict[str, Any]:
         # applied" is a different condition from "pinned to 0", and a lineage
         # record has to be readable on its own years later.
         "top_p": optional_float(args.top_p),
+        "top_k": optional_int(args.top_k),
         "sampling_seed": optional_int(args.sampling_seed),
         "max_tokens": optional_int(args.max_tokens),
         "num_ctx": optional_int(args.num_ctx),
@@ -242,10 +243,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start.add_argument("--utility", required=True)
     start.add_argument("--model", default="")
     start.add_argument("--editor-model", default="")
-    start.add_argument("--aider-version", default="unknown")
+    start.add_argument("--generator-version", default="unknown")
     start.add_argument("--model-provenance-json", default="")
     start.add_argument("--temperature", default="0")
     start.add_argument("--top-p", default="")
+    start.add_argument("--top-k", default="")
     start.add_argument("--sampling-seed", default="")
     start.add_argument("--max-tokens", default="")
     start.add_argument("--num-ctx", default="")

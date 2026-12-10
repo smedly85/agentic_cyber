@@ -4,7 +4,7 @@ Active name: **linux-utilities**. Execution protocol version **1**; expanded
 benchmark catalog revision **2**. C, Rust and Python now have 15 separate
 configurations and 60 checkpoints across cp, mv, mkdir, sort and grep.
 Linux/AMD64 infrastructure validation passed. Linux/ARM64 and formal
-Aider/Ollama generation for grep remain pending. No grep candidate implementation,
+Generator/Ollama generation for grep remain pending. No grep candidate implementation,
 development trace or lineage seed is supplied.
 
 The [canonical contract](linux-utilities-contract.md) defines observable behavior
@@ -84,7 +84,7 @@ Historical Rust safe/std-only constraints and 2021 edition are preserved. Neithe
 new Rust nor Python activates C AST/SVF or security analysis; those backends are
 unsupported/unverified for these standardized selectors, not recorded as passes.
 
-The manifest schema, Aider architect/editor workflow, prompt renderer/shared
+The manifest schema, architect/editor generator workflow, prompt renderer/shared
 automation notice, checkpoint inheritance, immutable bundle staging, public
 repair, promotion and separate held-out recording are reused. Narrow selector
 branches route build/public/hidden/boundary commands through Docker, bypass native

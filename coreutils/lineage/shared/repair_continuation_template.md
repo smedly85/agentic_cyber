@@ -27,7 +27,7 @@ Your implementation so far:
 This file is your own previous work, already on disk in this directory. It is
 not a baseline and not a reference solution.
 
-Read its contents supplied through Aider before changing it.
+Read its contents (supplied as read-only context) before changing it.
 
 Treat the supplied validation feedback as actionable implementation requirements
 under the original task's bounded contract. Address every reported failing case
@@ -85,7 +85,7 @@ The failures above come from the following visible tests:
 
     [TEST_DIR_PATHS]
 
-Use any visible test contents supplied as read-only context through Aider while
+Use any visible test contents supplied as read-only context while
 repairing the task. Do not assume the listed paths provide independent tool access.
 
 Do not modify, replace, weaken, disable, bypass, or delete any test.

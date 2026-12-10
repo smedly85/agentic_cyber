@@ -3,7 +3,7 @@
 Modes:
   depth    -- diversify functions selected by call-graph depth (signatures kept)
   lineage  -- checkpoint-by-checkpoint utility regeneration (drives
-              src/harness/run_lineage_experiment.sh with Aider or mini-swe-agent)
+              src/harness/run_lineage_experiment.sh with generator or mini-swe-agent)
 """
 
 from __future__ import annotations

@@ -17,7 +17,7 @@ Trajectories and a session record are written to /src/out.
 session["kind"] selects the task family and its prompt set:
   "depth"    (default) one function file, checked with `agent-test`
              (src/prompts/*.md)
-  "lineage"  one checkpoint of a utility lineage, driven through the Aider
+  "lineage"  one checkpoint of a utility lineage, driven through the generator
              shim by src/harness/run_experiment.sh; the agent edits the source
              in /work and may compile it with `agent-build`
              (src/prompts/lineage/*.md)

@@ -35,7 +35,7 @@ def make_attempt(lineage: Path, checkpoint: str, sessions: int, *, passed_loop: 
     write(stage / "test-bundle" / "tests" / "case.sh")
     write(stage / "temp-0p0" / "prompt.md", f"TASK {checkpoint}")
     attempt = stage / "temp-0p0" / "attempt-001"
-    for name in ("metadata.json", "aider.log", "build.log", "feature-tests.log", "COMPLETE"):
+    for name in ("metadata.json", "generator.log", "build.log", "feature-tests.log", "COMPLETE"):
         write(attempt / name)
     write(attempt / "candidate" / "x.c", "int main(){}")
     write(attempt / "security_artifacts" / "crash-1")

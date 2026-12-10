@@ -213,5 +213,5 @@ described in [benchmark.md](benchmark.md#building-and-validating-the-images).
 
 Compare observed image IDs, source/binary hashes and regenerated corpus hashes to
 the lock and this addendum. Do not substitute a host grep or mutable image tag.
-These commands validate infrastructure only; they do not launch Aider/Ollama or
+These commands validate infrastructure only; they do not launch the generator/Ollama or
 create a development trace.

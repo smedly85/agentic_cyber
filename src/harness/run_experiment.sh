@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Run repeated Aider code-generation experiments in isolated plain
+# Run repeated generator code-generation experiments in isolated plain
 # directories, with a controller-driven generate/validate/continue loop.
 #
 # Each attempt gets a fresh working directory containing only the prompt, any
-# --test-dir directories, and any --seed-file files. Aider runs from inside the
+# --test-dir directories, and any --seed-file files. generator runs from inside the
 # directory with Git and its repository map disabled. Only the source is
 # editable; the other text files in this directory are explicit read-only
 # context. No Git worktrees or scratch repositories are involved.
 #
-# After each Aider process the controller independently runs --build-cmd,
+# After each generator process the controller independently runs --build-cmd,
 # --base-test-cmd, and --feature-test-cmd. If any of them fails, it renders a
 # continuation prompt (coreutils/lineage/shared/repair_continuation_template.md) containing the
-# original task and the specific failures, and starts a NEW Aider process
+# original task and the specific failures, and starts a NEW generator process
 # against the SAME working directory, so the model picks up where it left off.
 # This repeats up to --max-loops times.
 #
@@ -35,9 +35,9 @@ Usage:
   run_experiment.sh --model MODEL --prompt FILE --source PATH [options]
 
 Required:
-  --model MODEL              Aider architect/reasoning model, e.g.
+  --model MODEL              generator architect/reasoning model, e.g.
                              ollama_chat/qwen3.8:27b
-  --editor-model MODEL       Aider editor model (default:
+  --editor-model MODEL       generator editor model (default:
                              ollama_chat/qwen3-coder-next:latest)
   --prompt FILE              Prompt file, repo-relative or absolute
   --source PATH              Path, relative to the working directory, that the
@@ -66,6 +66,8 @@ these flags existed):
                              (default: editor-diff).
   --top-p P                  Nucleus sampling mass, 0 <= P <= 1. Sent as
                              top_p.
+  --top-k N                  Top-k sampling cutoff, N >= 1. Sent as top_k to
+                             the architect role.
   --sampling-seed N          Pseudorandom seed for token selection, N >= 0.
                              Sent as seed. Deliberately NOT called --seed:
                              --seed-file is the checkpoint source-inheritance
@@ -75,14 +77,12 @@ these flags existed):
                              limit.
   --num-ctx N                Ollama total context capacity, N >= 1. Sent as
                              num_ctx to both architect and editor. Independent
-                             from --max-tokens; unset preserves Aider sizing.
+                             from --max-tokens; unset preserves generator sizing.
   --model-provenance-json J  Metadata-only JSON object for model-definition
-                             controls such as base_model/top_k/top_k_control.
-                             It is never added to an Aider request.
-
-                             There is no --top-k. See the SAMPLING PARAMETERS
-                             note in this script for the measurements behind
-                             that omission.
+                             controls such as base_model/top_k_control. It is
+                             never added to an generator request. (Note: runtime
+                             top-k sampling is set with --top-k above; this
+                             field is for model-definition provenance only.)
 
 Generation and repair:
   --max-loops N              Continuation sessions after the initial
@@ -91,7 +91,7 @@ Generation and repair:
                              coreutils/lineage/shared/repair_continuation_template.md)
   --allow-no-progress        Keep looping even when a session leaves the
                              source byte-identical. Default is to stop early.
-  --timeout SECONDS          Aider timeout per invocation; 0 disables
+  --timeout SECONDS          generator timeout per invocation; 0 disables
                              (default: 1800). Requires timeout or gtimeout;
                              without either, sessions run unwrapped and
                              metadata records timeout_enforced false.
@@ -145,7 +145,7 @@ Analysis:
   -h, --help                 Show this help
 
 Environment:
-  AIDER_BIN                  Aider executable (default: aider)
+  GENERATOR_BIN                  generator executable (default: generator)
   PYTHON_BIN                 Python executable (default: python3)
 
 Remote endpoints:
@@ -167,7 +167,7 @@ Directory layout:
       prompt.md
       baseline/<source-basename>
       attempt-001/
-        metadata.json  aider.log  aider-model-settings.yml  build.log
+        metadata.json  generator.log  generator-model-settings.yml  build.log
         base-tests.log  feature-tests.log  extra-tests.log security-tests.log
         security_results.json security_artifacts/
         repair-prompt-1.md ...
@@ -359,9 +359,9 @@ run_final_command() {
     printf '%s %s\n' "$status" "$(( (end_ns - start_ns) / 1000000 ))"
 }
 
-run_aider() {
-    # Usage: run_aider LOGFILE WORKDIR PROMPT_FILE INVOCATION KIND
-    # Each call is a new Aider process against the same working directory.
+run_generator() {
+    # Usage: run_generator LOGFILE WORKDIR PROMPT_FILE INVOCATION KIND
+    # Each call is a new generator process against the same working directory.
     local logfile="$1"
     local workdir="$2"
     local prompt="$3"
@@ -374,19 +374,19 @@ run_aider() {
     local -a pipeline_status
     local env_args
 
-    current_log="$attempt_dir/.aider-current.log"
+    current_log="$attempt_dir/.generator-current.log"
     printf '\n===== LLM INVOCATION %s: %s =====\n\n' \
         "$invocation" "$kind" >>"$logfile"
     start_ns="$(monotonic_ns)"
     # Preserve only the process essentials and the explicitly selected Ollama
-    # endpoint. In particular, no inherited AIDER_* variables can turn testing,
+    # endpoint. In particular, no inherited GENERATOR_* variables can turn testing,
     # Git, shell suggestions or a user's global config back on. Git's ceiling
-    # prevents Aider's startup discovery (which happens before --no-git is
+    # prevents generator's startup discovery (which happens before --no-git is
     # parsed) from walking into the parent agentic_cyber repository.
     env_args=(
-        "HOME=$AIDER_HOME"
+        "HOME=$GENERATOR_HOME"
         "PATH=$PATH"
-        "TMPDIR=$AIDER_HOME/tmp"
+        "TMPDIR=$GENERATOR_HOME/tmp"
         "GIT_CEILING_DIRECTORIES=$(dirname "$workdir")"
     )
     if [[ "$OLLAMA_TRACE" -eq 1 ]]; then
@@ -414,15 +414,15 @@ run_aider() {
     # every other visible text file is added with --read. No --yes-always is
     # needed, and stdin is closed so an unexpected prompt fails instead of
     # hanging an unattended experiment.
-    aider_command=(
-        "$AIDER_BIN"
+    generator_command=(
+        "$GENERATOR_BIN"
         --architect
         --auto-accept-architect
         --model "$MODEL"
         --editor-model "$EDITOR_MODEL"
         --weak-model "$EDITOR_MODEL"
         --editor-edit-format "$EDITOR_EDIT_FORMAT"
-        --model-settings-file "$AIDER_MODEL_SETTINGS_FILE"
+        --model-settings-file "$GENERATOR_MODEL_SETTINGS_FILE"
         --message-file "$prompt"
         --file "$SOURCE_PATH"
         --no-git
@@ -445,12 +445,12 @@ run_aider() {
         --no-browser
         --no-detect-urls
         --disable-playwright
-        --config "$AIDER_CONFIG_FILE"
-        --env-file "$AIDER_ENV_FILE"
+        --config "$GENERATOR_CONFIG_FILE"
+        --env-file "$GENERATOR_ENV_FILE"
         --input-history-file /dev/null
         --chat-history-file /dev/null
     )
-    aider_command+=("${AIDER_READ_ARGS[@]+"${AIDER_READ_ARGS[@]}"}")
+    generator_command+=("${GENERATOR_READ_ARGS[@]+"${GENERATOR_READ_ARGS[@]}"}")
 
     if [[ "$TIMEOUT_ENFORCED" == true ]]; then
         (
@@ -458,16 +458,16 @@ run_aider() {
             env -i "${env_args[@]}" \
                 "$TIMEOUT_BIN" --signal=TERM --kill-after=30 \
                 "$TIMEOUT_SECONDS" \
-                "${aider_command[@]}" </dev/null
+                "${generator_command[@]}" </dev/null
         )
     else
         (
             cd "$workdir" || exit 125
-            env -i "${env_args[@]}" "${aider_command[@]}" </dev/null
+            env -i "${env_args[@]}" "${generator_command[@]}" </dev/null
         )
     fi 2>&1 | tee "$current_log" >>"$logfile"
     # Snapshot the whole pipeline immediately: even a shell assignment resets
-    # PIPESTATUS. The Aider status remains the invocation status; tee's status
+    # PIPESTATUS. The generator status remains the invocation status; tee's status
     # is separate observable log-capture evidence and never replaces it.
     pipeline_status=("${PIPESTATUS[@]}")
     status="${pipeline_status[0]}"
@@ -475,7 +475,7 @@ run_aider() {
     end_ns="$(monotonic_ns)"
     runtime_ms=$(( (end_ns - start_ns) / 1000000 ))
 
-    # Aider has no OpenCode-style external-directory permission event. Its
+    # generator has no OpenCode-style external-directory permission event. Its
     # boundary is structural: no Git discovery/repo map, one explicit editable
     # source and explicit read-only context. Test tampering remains independently
     # detected by capture_candidate.py.
@@ -489,7 +489,7 @@ run_aider() {
 
     # These are observations derived from the per-invocation parser log. They
     # are tri-state: absence of the log means unknown, never false. In
-    # particular, do not let grep or aider_output.py touch a missing path: both
+    # particular, do not let grep or generator_output.py touch a missing path: both
     # produce misleading diagnostics, and pathlib emits a traceback.
     current_log_available=false
     token_limit=unknown
@@ -508,7 +508,7 @@ run_aider() {
             token_limit=true
         fi
         invalid_editor_output=false
-        if "$PYTHON_BIN" "$AIDER_OUTPUT_TOOL" \
+        if "$PYTHON_BIN" "$GENERATOR_OUTPUT_TOOL" \
                 --log "$current_log" \
                 --agent-exit-code "$status" \
                 --candidate "$workdir/$SOURCE_PATH" \
@@ -517,7 +517,7 @@ run_aider() {
         fi
         rm -f "$current_log"
     else
-        warn "Aider invocation $invocation current log unavailable after pipeline (tee_exit=$tee_status parent_directory_available=$current_log_parent_available parent_directory_writable=$current_log_parent_writable durable_log_available=$durable_log_available); token-limit and editor-output observations are unknown"
+        warn "generator invocation $invocation current log unavailable after pipeline (tee_exit=$tee_status parent_directory_available=$current_log_parent_available parent_directory_writable=$current_log_parent_writable durable_log_available=$durable_log_available); token-limit and editor-output observations are unknown"
     fi
     printf '%s %s %s %s %s %s %s %s %s %s %s %s\n' \
         "$status" "$runtime_ms" "$isolation_rejected" "$token_limit" \
@@ -527,7 +527,7 @@ run_aider() {
 }
 
 make_loop_record() {
-    "$PYTHON_BIN" - "$REPO/src/harness" "$AIDER_MODEL_SETTINGS_JSON" "$@" <<'PY'
+    "$PYTHON_BIN" - "$REPO/src/harness" "$GENERATOR_MODEL_SETTINGS_JSON" "$@" <<'PY'
 import json
 import sys
 sys.path.insert(0, sys.argv.pop(1))
@@ -609,7 +609,7 @@ print(json.dumps({
     "source_changed": changed,
     "new_candidate_produced": available and changed,
     "timeout_without_new_candidate": int(agent_exit) == 124 and not (available and changed),
-    "aider_reported_applied_edit": observed_boolean(applied_edit),
+    "generator_reported_applied_edit": observed_boolean(applied_edit),
     "validation_source": ("new_or_modified" if changed else "inherited") if available else "unavailable",
     "controller_validation_success": all(int(code) == 0 for code in
                                          (build_exit, base_test_exit, feature_test_exit)),
@@ -652,6 +652,7 @@ TEMP_LIST_SET=0
 # PARAMETERS note above the per-attempt config builder for what each one is
 # measured to do.
 TOP_P=""
+TOP_K=""
 SAMPLING_SEED=""
 MAX_TOKENS=""
 NUM_CTX=""
@@ -690,7 +691,7 @@ TEST_DIRS=()
 SEED_FILES=()
 KEEP_GLOBS=()
 
-AIDER_BIN="${AIDER_BIN:-aider}"
+GENERATOR_BIN="${GENERATOR_BIN:-generator}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 while [[ $# -gt 0 ]]; do
@@ -700,7 +701,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --model|--editor-model|--prompt|--source|--source-mode|--temperature|--temp-min| \
         --temp-max|--temp-points|--temp-list|--runs|--max-loops| \
-        --top-p|--sampling-seed|--max-tokens|--num-ctx|--architect-think|--editor-edit-format|--model-provenance-json| \
+        --top-p|--top-k|--sampling-seed|--max-tokens|--num-ctx|--architect-think|--editor-edit-format|--model-provenance-json| \
         --repair-prompt| \
         --test-dir|--seed-file|--keep-glob|--build-cmd|--base-test-cmd| \
         --feature-test-cmd|--test-cmd|--extra-test-cmd|--security-cmd| \
@@ -726,6 +727,7 @@ while [[ $# -gt 0 ]]; do
         --temp-list) TEMP_LIST="${2:-}"; TEMP_LIST_SET=1; shift 2 ;;
         --runs) RUNS="${2:-}"; shift 2 ;;
         --top-p) TOP_P="${2:-}"; shift 2 ;;
+        --top-k) TOP_K="${2:-}"; shift 2 ;;
         --sampling-seed) SAMPLING_SEED="${2:-}"; shift 2 ;;
         --max-tokens) MAX_TOKENS="${2:-}"; shift 2 ;;
         --num-ctx) NUM_CTX="${2:-}"; shift 2 ;;
@@ -745,7 +747,7 @@ while [[ $# -gt 0 ]]; do
         --repair-prompt) REPAIR_TEMPLATE="${2:-}"; shift 2 ;;
         --allow-no-progress) ALLOW_NO_PROGRESS=1; shift ;;
         --agent)
-            die "--agent was removed with the OpenCode backend; Aider always runs in architect mode" ;;
+            die "--agent was removed with the OpenCode backend; generator always runs in architect mode" ;;
         --test-dir) TEST_DIRS+=("${2:-}"); shift 2 ;;
         --seed-file) SEED_FILES+=("${2:-}"); shift 2 ;;
         --keep-glob) KEEP_GLOBS+=("${2:-}"); shift 2 ;;
@@ -811,10 +813,10 @@ resolve_repo_path() {
 CAPTURE_TOOL="$REPO/src/harness/capture_candidate.py"
 [[ -f "$CAPTURE_TOOL" ]] || die "capture helper not found: $CAPTURE_TOOL"
 
-AIDER_SETTINGS_TOOL="$REPO/src/harness/aider_settings.py"
-[[ -f "$AIDER_SETTINGS_TOOL" ]] || die "Aider settings helper not found: $AIDER_SETTINGS_TOOL"
-AIDER_OUTPUT_TOOL="$REPO/src/harness/aider_output.py"
-[[ -f "$AIDER_OUTPUT_TOOL" ]] || die "Aider output helper not found: $AIDER_OUTPUT_TOOL"
+GENERATOR_SETTINGS_TOOL="$REPO/src/harness/generator_settings.py"
+[[ -f "$GENERATOR_SETTINGS_TOOL" ]] || die "generator settings helper not found: $GENERATOR_SETTINGS_TOOL"
+GENERATOR_OUTPUT_TOOL="$REPO/src/harness/generator_output.py"
+[[ -f "$GENERATOR_OUTPUT_TOOL" ]] || die "generator output helper not found: $GENERATOR_OUTPUT_TOOL"
 OLLAMA_TRACE_TOOL="$REPO/src/harness/ollama_trace_proxy.py"
 if [[ "$OLLAMA_TRACE" -eq 1 ]]; then
     [[ -f "$OLLAMA_TRACE_TOOL" ]] ||
@@ -1053,7 +1055,7 @@ PROMPT_ABS="$(resolve_repo_path "$PROMPT")"
 # expanded into it (src/harness/prompt_render.py, the single expansion point). It is
 # rendered ONCE here and then used for every downstream purpose -- the durable
 # experiment copy, the copy placed in the sandbox, and the text handed to
-# `aider --message-file` -- so those cannot disagree: they are the same file.
+# `generator --message-file` -- so those cannot disagree: they are the same file.
 RENDER_TOOL="$REPO/src/harness/prompt_render.py"
 [[ -f "$RENDER_TOOL" ]] || die "prompt renderer not found: $RENDER_TOOL"
 RENDERED_PROMPT="$(mktemp)" || die "cannot create the rendered prompt file"
@@ -1251,9 +1253,9 @@ if [[ "$NO_ANALYSIS" -eq 0 ]]; then
 fi
 
 # Checked after argument validation so a bad flag reports the bad flag.
-command -v "$AIDER_BIN" >/dev/null 2>&1 || die "$AIDER_BIN was not found"
-AIDER_VERSION="$({ "$AIDER_BIN" --version 2>/dev/null || true; } | head -1)"
-[[ -n "$AIDER_VERSION" ]] || AIDER_VERSION="unknown"
+command -v "$GENERATOR_BIN" >/dev/null 2>&1 || die "$GENERATOR_BIN was not found"
+GENERATOR_VERSION="$({ "$GENERATOR_BIN" --version 2>/dev/null || true; } | head -1)"
+[[ -n "$GENERATOR_VERSION" ]] || GENERATOR_VERSION="unknown"
 
 TIMEOUT_BIN=""
 if command -v timeout >/dev/null 2>&1; then
@@ -1309,8 +1311,8 @@ write_metadata "$OUTPUT_DIR/sweep.json" \
     schema_version 1 \
     repository "$REPO" \
     repository_commit "$REPO_COMMIT" \
-    agent_backend aider \
-    aider_version "__STR__:$AIDER_VERSION" \
+    agent_backend minisweagent \
+    generator_version "__STR__:$GENERATOR_VERSION" \
     architect_model "$MODEL" \
     editor_model "$EDITOR_MODEL" \
     architect_mode true \
@@ -1358,7 +1360,7 @@ write_metadata "$OUTPUT_DIR/sweep.json" \
 printf 'Repository:  %s\n' "$REPO"
 printf 'Architect:   %s\n' "$MODEL"
 printf 'Editor:      %s\n' "$EDITOR_MODEL"
-printf 'Aider:       %s\n' "$AIDER_VERSION"
+printf 'generator:       %s\n' "$GENERATOR_VERSION"
 printf 'Prompt:      %s\n' "$PROMPT_ABS"
 printf 'Source:      %s (captured as %s)\n' "$SOURCE_PATH" "$SOURCE_FLAT"
 if [[ -n "$TEMP_LIST" ]]; then
@@ -1371,7 +1373,7 @@ else
 fi
 printf 'Attempts:    %s per temperature\n' "$RUNS"
 printf 'Max loops:   %s\n' "$MAX_LOOPS"
-printf 'Num ctx:     %s\n' "${NUM_CTX:-(Aider default)}"
+printf 'Num ctx:     %s\n' "${NUM_CTX:-(generator default)}"
 printf 'Output:      %s\n\n' "$OUTPUT_DIR"
 
 # ---------------------------------------------------------------------------
@@ -1389,7 +1391,7 @@ for temperature in "${TEMPERATURES_ARR[@]}"; do
     if [[ -f "$experiment_dir/experiment.json" ]]; then
         mismatches="$(
             "$PYTHON_BIN" - "$experiment_dir/experiment.json" \
-                "$MODEL" "$EDITOR_MODEL" "$AIDER_VERSION" "$temperature" "$PROMPT_ABS" \
+                "$MODEL" "$EDITOR_MODEL" "$GENERATOR_VERSION" "$temperature" "$PROMPT_ABS" \
                 "$SOURCE_FLAT" "$SOURCE_PATH" "$SOURCE_MODE" "$MAX_LOOPS" \
                 "$BUILD_CMD" "$BASE_TEST_CMD" "$FEATURE_TEST_CMD" \
                 "$EXTRA_TEST_CMD" \
@@ -1413,7 +1415,7 @@ data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 (
     model,
     editor_model,
-    aider_version,
+    generator_version,
     temperature,
     prompt,
     source_path,
@@ -1440,9 +1442,9 @@ data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     docker_execution_json,
 ) = sys.argv[2:]
 expected = {
-    "agent_backend": "aider",
+    "agent_backend": "minisweagent",
     "docker_execution": json.loads(docker_execution_json),
-    "aider_version": aider_version,
+    "generator_version": generator_version,
     "architect_model": model,
     "editor_model": editor_model,
     "architect_mode": True,
@@ -1512,8 +1514,8 @@ PY
         schema_version 2 \
         repository "$REPO" \
         repository_commit "$REPO_COMMIT" \
-        agent_backend aider \
-        aider_version "__STR__:$AIDER_VERSION" \
+        agent_backend minisweagent \
+        generator_version "__STR__:$GENERATOR_VERSION" \
         architect_model "$MODEL" \
         editor_model "$EDITOR_MODEL" \
         architect_mode true \
@@ -1607,43 +1609,44 @@ PY
         # agent creates the named editable file; the controller supplies no seed.
         mkdir -p "$(dirname "$workdir/$SOURCE_PATH")"
 
-        # Reject config-shaped files at the workspace root. Aider searches CWD
+        # Reject config-shaped files at the workspace root. generator searches CWD
         # during early startup, before all command-line options are applied.
         # Formal inputs must not be able to inject configuration through that
         # search path.
-        for reserved in .env .aider.conf.yml .aider.model.settings.yml \
-                        .aider.model.metadata.json; do
+        for reserved in .env .generator.conf.yml .generator.model.settings.yml \
+                        .generator.model.metadata.json; do
             [[ ! -e "$workdir/$reserved" ]] ||
-                die "attempt workspace contains reserved Aider config path: $reserved"
+                die "attempt workspace contains reserved generator config path: $reserved"
         done
 
-        AIDER_HOME="$attempt_dir/aider-home"
-        mkdir -p "$AIDER_HOME/tmp"
-        AIDER_CONFIG_FILE="$attempt_dir/aider.conf.yml"
-        AIDER_ENV_FILE="$attempt_dir/aider.env"
-        AIDER_MODEL_SETTINGS_FILE="$attempt_dir/aider-model-settings.yml"
-        printf '{}\n' >"$AIDER_CONFIG_FILE"
-        : >"$AIDER_ENV_FILE"
-        "$PYTHON_BIN" "$AIDER_SETTINGS_TOOL" \
+        GENERATOR_HOME="$attempt_dir/generator-home"
+        mkdir -p "$GENERATOR_HOME/tmp"
+        GENERATOR_CONFIG_FILE="$attempt_dir/generator.conf.yml"
+        GENERATOR_ENV_FILE="$attempt_dir/generator.env"
+        GENERATOR_MODEL_SETTINGS_FILE="$attempt_dir/generator-model-settings.yml"
+        printf '{}\n' >"$GENERATOR_CONFIG_FILE"
+        : >"$GENERATOR_ENV_FILE"
+        "$PYTHON_BIN" "$GENERATOR_SETTINGS_TOOL" \
             --architect-model "$MODEL" \
             --editor-model "$EDITOR_MODEL" \
             --temperature "$temperature" \
             --top-p "$TOP_P" \
+            --top-k "$TOP_K" \
             --sampling-seed "$SAMPLING_SEED" \
             --max-tokens "$MAX_TOKENS" \
             --num-ctx "$NUM_CTX" \
             --architect-think "$ARCHITECT_THINK" \
             --editor-edit-format "$EDITOR_EDIT_FORMAT" \
-            --output "$AIDER_MODEL_SETTINGS_FILE" \
-            --emit sha256 >"$attempt_dir/aider-model-settings.sha256" ||
-            die "failed to build per-attempt Aider model settings"
-        AIDER_MODEL_SETTINGS_SHA256="$(tr -d '\r\n' <"$attempt_dir/aider-model-settings.sha256")"
-        AIDER_MODEL_SETTINGS_JSON="$(cat "$AIDER_MODEL_SETTINGS_FILE")"
+            --output "$GENERATOR_MODEL_SETTINGS_FILE" \
+            --emit sha256 >"$attempt_dir/generator-model-settings.sha256" ||
+            die "failed to build per-attempt generator model settings"
+        GENERATOR_MODEL_SETTINGS_SHA256="$(tr -d '\r\n' <"$attempt_dir/generator-model-settings.sha256")"
+        GENERATOR_MODEL_SETTINGS_JSON="$(cat "$GENERATOR_MODEL_SETTINGS_FILE")"
 
         # Explicit read-only context, limited to text files already copied into
         # this attempt. Binary/compressed corpora remain present for controller
         # validation but are not injected wholesale into either model context.
-        AIDER_READ_ARGS=()
+        GENERATOR_READ_ARGS=()
         while IFS= read -r visible_file; do
             [[ "$visible_file" == "$SOURCE_PATH" ]] && continue
             # --message-file already supplies the rendered task. Keeping its
@@ -1652,11 +1655,11 @@ PY
             [[ "$visible_file" == "$WORKDIR_PROMPT_PATH" ]] && continue
             case "$visible_file" in
                 *.c|*.h|*.rs|*.py|*.sh|*.json|*.md|*.txt|*.toml|*.yaml|*.yml)
-                    AIDER_READ_ARGS+=(--read "$visible_file") ;;
+                    GENERATOR_READ_ARGS+=(--read "$visible_file") ;;
             esac
         done < <(cd "$workdir" && find . -type f -print | sed 's#^./##' | LC_ALL=C sort)
 
-        : >"$attempt_dir/aider.log"
+        : >"$attempt_dir/generator.log"
         : >"$attempt_dir/build.log"
         : >"$attempt_dir/base-tests.log"
         : >"$attempt_dir/feature-tests.log"
@@ -1716,7 +1719,7 @@ PY
                   "$SOURCE_PATH" == src/c_mv/* || "$SOURCE_PATH" == src/c_mkdir/* ||
                   "$SOURCE_PATH" == src/c_sort/* ]]; then
                 # Durable reports stay outside both the agent worktree and the
-                # immutable test bundle. The Aider environment is allowlisted.
+                # immutable test bundle. The generator environment is allowlisted.
                 export VALIDATION_JSON_REPORT="$attempt_dir/public-validation-$validation_loop.json"
                 export HELDOUT_JSON_REPORT="$attempt_dir/heldout-validation.json"
             fi
@@ -1740,8 +1743,8 @@ PY
                 invocation_log_parent_writable \
                 invocation_durable_log_available \
                 invocation_log_capture_condition invocation_applied_edit < <(
-                run_aider \
-                    "$attempt_dir/aider.log" \
+                run_generator \
+                    "$attempt_dir/generator.log" \
                     "$workdir" \
                     "$current_prompt" \
                     "$validation_loop" \
@@ -1794,7 +1797,7 @@ PY
             invocation_agent_execution_failed=false
             invocation_agent_failure_reason=""
             if [[ "$invocation_token_limit" == true ]]; then
-                # Aider may exit zero after reporting this explicit generation
+                # generator may exit zero after reporting this explicit generation
                 # failure. It is terminal regardless of source contents or
                 # controller validation: a truncated architect response is not
                 # a completed repair attempt and must never become no_progress.
@@ -1844,7 +1847,7 @@ PY
                     agent_execution_failure_stage_json='"timeout"'
                     invocation_agent_failure_reason="timeout_without_candidate"
                 else
-                    agent_execution_failure_stage_json='"aider"'
+                    agent_execution_failure_stage_json='"generator"'
                 fi
             fi
 
@@ -2002,7 +2005,7 @@ PY
         done
         # ---- end loop -----------------------------------------------------
 
-        # Aider is the only traced process. Stop before controller validation
+        # generator is the only traced process. Stop before controller validation
         # artifacts are captured so the proxy can never become agent-visible
         # input or repair feedback.
         stop_ollama_trace_proxy
@@ -2163,8 +2166,8 @@ PY
             schema_version 2 \
             run_id "$attempt_id" \
             attempt_number "$attempt_number" \
-            agent_backend aider \
-            aider_version "__STR__:$AIDER_VERSION" \
+            agent_backend minisweagent \
+            generator_version "__STR__:$GENERATOR_VERSION" \
             architect_model "$MODEL" \
             editor_model "$EDITOR_MODEL" \
             architect_mode true \
@@ -2177,11 +2180,11 @@ PY
             max_tokens "$(optional_number "$MAX_TOKENS")" \
             num_ctx "$(optional_number "$NUM_CTX")" \
             architect_think "$(optional_think "$ARCHITECT_THINK")" \
-            architect_sampling "__JSON__:$("$PYTHON_BIN" -c 'import json,sys; s=json.loads(sys.argv[1]); print(json.dumps(s[0]["extra_params"],separators=(",",":")))' "$AIDER_MODEL_SETTINGS_JSON")" \
-            editor_sampling "__JSON__:$("$PYTHON_BIN" -c 'import json,sys; s=json.loads(sys.argv[1]); print(json.dumps(s[1]["extra_params"],separators=(",",":")))' "$AIDER_MODEL_SETTINGS_JSON")" \
+            architect_sampling "__JSON__:$("$PYTHON_BIN" -c 'import json,sys; s=json.loads(sys.argv[1]); print(json.dumps(s[0]["extra_params"],separators=(",",":")))' "$GENERATOR_MODEL_SETTINGS_JSON")" \
+            editor_sampling "__JSON__:$("$PYTHON_BIN" -c 'import json,sys; s=json.loads(sys.argv[1]); print(json.dumps(s[1]["extra_params"],separators=(",",":")))' "$GENERATOR_MODEL_SETTINGS_JSON")" \
             editor_edit_format "$EDITOR_EDIT_FORMAT" \
-            aider_model_settings "__JSON__:$AIDER_MODEL_SETTINGS_JSON" \
-            aider_model_settings_sha256 "$AIDER_MODEL_SETTINGS_SHA256" \
+            generator_model_settings "__JSON__:$GENERATOR_MODEL_SETTINGS_JSON" \
+            generator_model_settings_sha256 "$GENERATOR_MODEL_SETTINGS_SHA256" \
             remote_base_url "$([[ -n "$REMOTE_BASE_URL" ]] && printf '__STR__:%s' "$REMOTE_BASE_URL" || printf '__JSON__:null')" \
             remote_api_key_env "$([[ -n "$REMOTE_API_KEY_ENV" ]] && printf '__STR__:%s' "$REMOTE_API_KEY_ENV" || printf '__JSON__:null')" \
             remote_transport "$REMOTE_TRANSPORT" \

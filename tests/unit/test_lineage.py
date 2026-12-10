@@ -1,4 +1,4 @@
-"""Unit tests for `python -m src lineage` config, script wiring and the Aider shim."""
+"""Unit tests for `python -m src lineage` config, script wiring and the generator shim."""
 
 from __future__ import annotations
 
@@ -35,14 +35,9 @@ def test_lineage_defaults_and_roles():
     assert "architect" not in c["models"] and "editor" not in c["models"]
 
 
-def test_aider_generator_is_rejected():
-    with pytest.raises(ConfigError, match="outside the sandbox"):
-        cfg(**{"lineage.generator": "aider"})
-
-
-def test_leftover_aider_table_is_rejected():
-    with pytest.raises(ConfigError, match=r"\[lineage.aider\] was removed"):
-        cfg(**{"lineage.aider.bin": "aider"})
+def test_unknown_generator_is_rejected():
+    with pytest.raises(ConfigError, match="must be one of"):
+        cfg(**{"lineage.generator": "nonexistent"})
 
 
 def test_ready_reports_missing_planner():
@@ -127,16 +122,16 @@ def test_write_shim_is_private(tmp_path):
 
 # ------------------------------------------------------------------ shim
 
-AIDER_ARGV = [
+GENERATOR_ARGV = [
     "--architect", "--auto-accept-architect", "--model", "ollama_chat/w", "--editor-model", "minisweagent/single",
     "--weak-model", "minisweagent/single", "--editor-edit-format", "editor-diff",
     "--model-settings-file", "SETTINGS", "--message-file", "prompt.md", "--file", "src/x.c", "--no-git",
-    "--config", "aider.conf.yml", "--read", "tests/a.md", "--read", "tests/b.py", "--chat-history-file", "/dev/null",
+    "--config", "generator.conf.yml", "--read", "tests/a.md", "--read", "tests/b.py", "--chat-history-file", "/dev/null",
 ]
 
 
-def test_parse_aider_args():
-    a = shim.parse_aider_args(["--agent-config", "C"] + AIDER_ARGV)
+def test_parse_generator_args():
+    a = shim.parse_generator_args(["--agent-config", "C"] + GENERATOR_ARGV)
     assert a.agent_config == "C" and a.model == "ollama_chat/w"
     assert a.message_file == "prompt.md" and a.file == ["src/x.c"]
     assert a.read == ["tests/a.md", "tests/b.py"] and not a.version
