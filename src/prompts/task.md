@@ -16,11 +16,15 @@ Everything you write in it replaces the original definition in `{{ target_file }
 Edits anywhere else are discarded.
 
 ## Rules
-- Keep the signature **exactly** the same: name, parameter names and types, return type,
-  qualifiers{% if language == "rust" %}, visibility, generics, lifetimes, where-clauses{% endif %} and attributes.
+{% if language == "python" %}- Keep the signature **exactly** the same: name, `async`, every parameter's name, kind
+  (positional-only, keyword-only, `*args`, `**kwargs`), default value and annotation, the return
+  annotation and the decorators.{% else %}- Keep the signature **exactly** the same: name, parameter names and types, return type,
+  qualifiers{% if language == "rust" %}, visibility, generics, lifetimes, where-clauses{% endif %} and attributes.{% endif %}
 {% if allow_new_helpers %}- You MAY add new helper functions in the same file.{% else %}- Do NOT add new helper functions.{% endif %}
-{% if allow_new_includes %}- You MAY add new {% if language == "rust" %}`use` declarations{% else %}`#include` directives{% endif %} in the same file (they are moved to the top of the source file).{% else %}- Do NOT add {% if language == "rust" %}`use` declarations{% else %}`#include` directives{% endif %}.{% endif %}
+{% if allow_new_includes %}- You MAY add new {% if language == "rust" %}`use` declarations{% elif language == "python" %}`import` statements (at the function's own indentation){% else %}`#include` directives{% endif %} in the same file (they are moved to the top of the source file).{% else %}- Do NOT add {% if language == "rust" %}`use` declarations{% elif language == "python" %}`import` statements{% else %}`#include` directives{% endif %}.{% endif %}
 {% if allow_new_globals_types %}- You MAY add new global variables, constants or types in the same file.{% else %}- Do NOT add global variables, constants or types.{% endif %}
+{% if language == "python" and parent_kind == "class" %}- This function is a method: the file's contents are placed inside its class body as they are.
+  Keep the method at its current indentation; helpers you add there become methods of the class.{% endif %}
 {% if language == "rust" and parent_kind != "module" %}- This function is a method: the file's contents are placed inside its `impl` block, so only associated items (methods, associated consts) are valid there.{% endif %}
 
 ## Checking your work

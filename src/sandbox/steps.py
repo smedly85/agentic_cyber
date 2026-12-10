@@ -34,7 +34,7 @@ def locate(image: str, project: Path, context: Mapping[str, Any], key: str, conf
 
 
 def _lang(command: str, image: str, project: Path, context: Mapping[str, Any], config: Mapping[str, Any], key: str | None):
-    with tempfile.TemporaryDirectory(prefix="agent-lang-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="agent-lang-", dir=docker.temp_base()) as tmp:
         io = Path(tmp)
         (io / "context.json").write_text(json.dumps(context))
         argv = ["python3", "-m", "src.incontainer.lang", command, "--project", "/work/project", "--context", "/src/io/context.json", "--out", "/src/io/out.json"]
@@ -62,7 +62,7 @@ def evaluate(
     emit_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run run_tests as the controller: splice (optional) -> checks -> build -> suite."""
-    with tempfile.TemporaryDirectory(prefix="agent-eval-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="agent-eval-", dir=docker.temp_base()) as tmp:
         io = Path(tmp)
         (io / "context.json").write_text(json.dumps(context))
         session = {"feedback": config["tests"].get("feedback", {})}

@@ -87,6 +87,45 @@ def test_discover_rust_ambiguous_or_empty(tmp_path):
         discover(tmp_path, "rust")
 
 
+def test_discover_python_fixture():
+    p = discover(FIXTURES / "py_toy", "python")
+    assert p.language == "python" and p.kind == "py_multi"
+    assert p.sources == ("toy.py", "util.py")  # the entry script (defines main) first
+    assert p.crate_name is None
+
+
+def test_discover_python_single_file_and_ignored_dirs(tmp_path):
+    _write(tmp_path, "prog.py", "def main(): pass\n")
+    _write(tmp_path, ".venv/lib/site.py")
+    _write(tmp_path, "__pycache__/prog.py")
+    p = discover(tmp_path, "python")
+    assert p.kind == "py_single" and p.sources == ("prog.py",)
+
+
+@pytest.mark.parametrize("files,entry", [
+    ({"__main__.py": "", "main.py": "", "a.py": "def main(): pass\n"}, "__main__.py"),
+    ({"main.py": "", "a.py": "def main(): pass\n"}, "main.py"),
+    ({"pkg/x.py": "def main(): pass\n", "b.py": "x = 1\n", "a.py": "def main(): pass\n"}, "a.py"),
+])
+def test_discover_python_entry_choice(tmp_path, files, entry):
+    for rel, text in files.items():
+        _write(tmp_path, rel, text)
+    p = discover(tmp_path, "python")
+    assert p.sources[0] == entry and sorted(p.sources) == sorted(files)
+
+
+def test_discover_python_ambiguous_or_empty(tmp_path):
+    _write(tmp_path, "a.py", "def main(): pass\n")
+    _write(tmp_path, "b.py", "def main(): pass\n")
+    _write(tmp_path, "broken.py", "def (:\n")
+    with pytest.raises(ValueError, match=r"cannot pick the Python entry script.*\['a.py', 'b.py'\]"):
+        discover(tmp_path, "python")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="no .py files"):
+        discover(empty, "python")
+
+
 def test_discover_unknown_language(tmp_path):
     with pytest.raises(ValueError, match="unknown language 'go'"):
         discover(tmp_path, "go")

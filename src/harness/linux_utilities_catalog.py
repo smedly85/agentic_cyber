@@ -26,6 +26,8 @@ UTILITIES = ('cp', 'mv', 'mkdir', 'sort', 'grep')
 LANGUAGES = ('c', 'rust', 'py')
 SELECTORS = tuple(f'{language}-{utility}' for language in LANGUAGES for utility in UTILITIES)
 PROTOCOL_VERSION = 1
+# TODO: make this a `[benchmark] root` setting (also src/lineage/runner.py::COREUTILS_DIR)
+# so that <root>/<utility>/testcases/{visible,hidden} works for a second benchmark family.
 COREUTILS = 'coreutils'
 
 

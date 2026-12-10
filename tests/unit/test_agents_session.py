@@ -265,7 +265,7 @@ def test_cmd_run_planner_worker_passes_plan(ag, renders, monkeypatch, tmp_path):
     assert (ag.OUT / "plan.md").read_text() == "1. do it"
     names = [n for n, _ in renders]
     assert names == ["task.md", "planner.md", "worker_with_plan.md"]
-    assert renders[2][1] == {"task": "<task.md>", "plan": "1. do it"}
+    assert renders[2][1] == {"task": "<task.md>", "plan": "1. do it", "target_name": "f"}  # + prompt vars
     assert renders[1][1]["task"] == "<task.md>" and renders[1][1]["target_name"] == "f"
 
 
@@ -346,7 +346,7 @@ def test_real_depth_prompts_render(ag, monkeypatch):
     for name, extra in (
         ("planner.md", {"task": task, **DEPTH_VARS}),  # the values cmd_run / cmd_worker pass
         ("orchestrator.md", {"task": task, **DEPTH_VARS}),
-        ("worker_with_plan.md", {"task": task, "plan": "PLAN"}),
+        ("worker_with_plan.md", {"task": task, "plan": "PLAN", **DEPTH_VARS}),
         ("worker_delegated.md", {"task": task, "instructions": "INSTR"}),
     ):
         try:
@@ -354,3 +354,31 @@ def test_real_depth_prompts_render(ag, monkeypatch):
         except Exception as exc:  # StrictUndefined: a variable the prompt needs is not supplied
             pytest.fail(f"{name}: {exc}")
         assert "{{" not in text and text.endswith("\n")
+        if name == "planner.md":
+            assert "numbered list" in text and "no code" in text and "agent-test" in text
+        if name == "worker_with_plan.md":
+            assert "Edit only `/src/edit/sum_all.c`" in text and "Run `agent-test`" in text
+
+
+LINEAGE_VARS = {
+    "message": "Write src/x.c.",
+    "source_path": "src/x.c",
+    "source_exists": True,
+    "read_files": ["tests/spec.md"],
+    "check_command": "agent-build",
+    "time_limit_minutes": 118,
+}
+
+
+def test_real_lineage_plan_prompts_render(ag, monkeypatch):
+    if not have_jinja2():
+        pytest.skip("jinja2 not installed (it is only in the agent image)")
+    monkeypatch.setattr(ag, "PROMPTS", REPO_PROMPTS)
+    monkeypatch.setattr(ag, "_KIND", ["lineage"])
+    task = ag.render("task.md", **LINEAGE_VARS)
+    planner = ag.render("planner.md", task=task, **LINEAGE_VARS)
+    assert "numbered list" in planner and "no code" in planner and "`agent-build`" in planner
+    worker = ag.render("worker_with_plan.md", task=task, plan="1. step", **LINEAGE_VARS)
+    assert "Edit only `src/x.c`" in worker and "Run `agent-build`" in worker and "1. step" in worker
+    for text in (planner, worker):
+        assert "{{" not in text and "{%" not in text

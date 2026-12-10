@@ -15,6 +15,7 @@ from src.config import load_config
 from src.sandbox import docker
 
 KEY = "sk-host-SECRET-456"
+GATEWAY = {"network": "agentic-llm-abcd1234", "url": "http://llm:11434"}
 
 
 def make_config(cli=None, environ=None):
@@ -53,6 +54,7 @@ def request(tmp_path, **over):
         "prompt_vars": {"target_name": "sum_all"},
         "repair": None,
         "session_dir": str(tmp_path / "sess"),
+        "llm_gateway": GATEWAY,
     }
     req.update(over)
     return req
@@ -72,7 +74,7 @@ def test_session_doc_contents(tmp_path, fake_docker):
     cfg["agent"]["sampling"]["worker"].update(temperature=0.3, seed=11)
     result, doc = run(tmp_path, cfg, repair={"loop": 1}, llm_cache={"mode": "record", "match": "exact", "scope": "abc"})
     assert doc["topology"] == "single" and doc["model_class"] == "litellm"
-    assert doc["models"] == {"worker": {"model": "openai/w", "api_base": "https://api.example.com/v1"}}
+    assert doc["models"] == {"worker": {"model": "openai/w", "api_base": "http://llm:11434"}}  # isolated: via the gateway
     assert doc["sampling"]["worker"]["temperature"] == 0.3 and doc["sampling"]["worker"]["seed"] == 11
     assert doc["step_limit"] == 40
     assert doc["token_budget"] == {"enabled": True, "limit": 5000}
@@ -146,16 +148,24 @@ def test_models_per_topology_with_endpoint_fallback(tmp_path, fake_docker, topol
     environ = {"AGENT_PLANNER_MODEL": "openai/p", "AGENT_ORCHESTRATOR_MODEL": "openai/o", "AGENT_ORCHESTRATOR_API_BASE": "https://orch.example.com"}
     _, doc = run(tmp_path, make_config({"agent.topology": topology}, environ))
     assert sorted(doc["models"]) == sorted(roles) and doc["topology"] == topology
-    assert doc["models"]["worker"]["api_base"] == "https://api.example.com/v1"
+    assert all(m["api_base"] == "http://llm:11434" for m in doc["models"].values())  # every role via the gateway
     if "orchestrator" in roles:
-        assert doc["models"]["orchestrator"] == {"model": "openai/o", "api_base": "https://orch.example.com"}
+        assert doc["models"]["orchestrator"]["model"] == "openai/o"
     if "planner" in roles:
-        assert doc["models"]["planner"] == {"model": "openai/p", "api_base": "https://api.example.com/v1"}
+        assert doc["models"]["planner"]["model"] == "openai/p"
+
+
+def test_bridge_keeps_per_role_endpoints(tmp_path, fake_docker, capsys):
+    environ = {"AGENT_ORCHESTRATOR_MODEL": "openai/o", "AGENT_ORCHESTRATOR_API_BASE": "https://orch.example.com"}
+    _, doc = run(tmp_path, make_config({"agent.topology": "orchestrator", "docker.agent_network": "bridge"}, environ))
+    assert doc["models"]["worker"]["api_base"] == "https://api.example.com/v1"
+    assert doc["models"]["orchestrator"] == {"model": "openai/o", "api_base": "https://orch.example.com"}
 
 
 def test_replay_without_model_uses_placeholder_and_no_network(tmp_path, fake_docker):
     cfg = make_config({"cache.llm": "replay"}, {"AGENT_WORKER_MODEL": ""})
-    _, doc = run(tmp_path, cfg, llm_cache={"mode": "replay", "match": "sequence", "scope": "s"}, cache_dir=str(tmp_path / "cache"))
+    _, doc = run(tmp_path, cfg, llm_cache={"mode": "replay", "match": "sequence", "scope": "s"}, cache_dir=str(tmp_path / "cache"),
+                 llm_gateway=None)  # offline: no gateway needed
     assert doc["models"]["worker"]["model"] == msa.REPLAY_MODEL
     spec = fake_docker["specs"][0]
     assert spec.network == "none"
@@ -165,9 +175,9 @@ def test_replay_without_model_uses_placeholder_and_no_network(tmp_path, fake_doc
 
 
 def test_mock_outputs_force_mock_model_offline(tmp_path, fake_docker):
-    _, doc = run(tmp_path, mock_outputs={"worker": [{"content": "x"}]}, model_class="litellm_textbased")
+    _, doc = run(tmp_path, mock_outputs={"worker": [{"content": "x"}]}, model_class="litellm_textbased", llm_gateway=None)
     assert doc["model_class"] == "mock" and doc["mock_outputs"] == {"worker": [{"content": "x"}]}
-    assert fake_docker["specs"][0].network == "none"
+    assert fake_docker["specs"][0].network == "none" and not fake_docker["specs"][0].extra_args
 
 
 def test_request_model_class_overrides_config(tmp_path, fake_docker):
@@ -208,34 +218,58 @@ def test_llm_cache_mounts_helper(tmp_path):
     assert mount.target == "/src/cache" and (tmp_path / "llm").is_dir()
 
 
-@pytest.mark.parametrize(
-    "base, network, rewritten, add_host",
-    [
-        ("https://api.example.com/v1", "bridge", "https://api.example.com/v1", False),
-        ("http://127.0.0.1:11434", "host", "http://127.0.0.1:11434", False),
-    ],
-)
-def test_network_auto(tmp_path, fake_docker, base, network, rewritten, add_host):
-    _, doc = run(tmp_path, make_config(environ={"AGENT_API_BASE": base}))
+def test_isolated_rewrites_every_role_to_the_gateway(tmp_path, fake_docker):
+    cfg = make_config({"agent.topology": "planner_worker"},
+                      {"AGENT_API_BASE": "http://localhost:11434", "AGENT_PLANNER_MODEL": "ollama_chat/p"})
+    _, doc = run(tmp_path, cfg)
     spec = fake_docker["specs"][0]
-    assert spec.network == network and doc["models"]["worker"]["api_base"] == rewritten
-    assert bool(spec.extra_args) == add_host
+    assert {r: m["api_base"] for r, m in doc["models"].items()} == {"planner": "http://llm:11434", "worker": "http://llm:11434"}
+    assert spec.network == "agentic-llm-abcd1234"
+    assert list(spec.extra_args) == []  # no --add-host on agent containers; only the gateway gets one
+    argv = docker.build_argv(spec)
+    assert argv[argv.index("--network") + 1] == "agentic-llm-abcd1234" and "--add-host" not in argv
 
 
-def test_network_bridge_rewrites_local_endpoint(tmp_path, fake_docker):
+def test_auto_means_isolated(tmp_path, fake_docker):
+    _, doc = run(tmp_path, make_config({"docker.agent_network": "auto"}, {"AGENT_API_BASE": "http://127.0.0.1:11434"}))
+    assert fake_docker["specs"][0].network == GATEWAY["network"] and doc["models"]["worker"]["api_base"] == GATEWAY["url"]
+
+
+@pytest.mark.parametrize("mode, base", [("isolated", "http://localhost:11434"), ("auto", "http://127.0.0.1:11434"),
+                                        ("bridge", "http://localhost:11434"), ("bridge", "https://api.example.com/v1")])
+def test_argv_never_uses_host_networking(tmp_path, fake_docker, mode, base):
+    run(tmp_path, make_config({"docker.agent_network": mode}, {"AGENT_API_BASE": base}))
+    argv = docker.build_argv(fake_docker["specs"][0])
+    assert argv[argv.index("--network") + 1] != "host"
+    assert "--network=host" not in argv and "--net=host" not in argv
+
+
+def test_isolated_without_gateway_fails(tmp_path, fake_docker):
+    with pytest.raises(ValueError, match="no LLM gateway"):
+        run(tmp_path, llm_gateway=None)
+
+
+def test_network_bridge_rewrites_local_endpoint_and_warns(tmp_path, fake_docker, capsys):
     cfg = make_config({"docker.agent_network": "bridge"}, {"AGENT_API_BASE": "http://localhost:11434/v1"})
     _, doc = run(tmp_path, cfg)
     spec = fake_docker["specs"][0]
     assert doc["models"]["worker"]["api_base"] == "http://host.docker.internal:11434/v1"
     assert spec.network == "bridge" and spec.extra_args == ["--add-host", "host.docker.internal:host-gateway"]
+    assert "internet access" in capsys.readouterr().err
 
 
 def test_network_helpers():
     assert msa.is_host_local("http://[::1]:8000") and msa.is_host_local("http://0.0.0.0")
     assert not msa.is_host_local(None) and not msa.is_host_local("https://localhost.example.com")
-    assert msa.agent_network("host", ["https://x"]) == ("host", {})
-    assert msa.agent_network("auto", [None, "https://x"]) == ("bridge", {})
-    assert msa.agent_network("bridge", ["http://localhost"]) == ("bridge", {"http://localhost": "http://host.docker.internal"})
+    assert msa.agent_network("isolated", ["https://x", None], GATEWAY) == (
+        GATEWAY["network"], {"https://x": GATEWAY["url"], None: GATEWAY["url"]}, [])
+    assert msa.agent_network("bridge", [None, "https://x"]) == ("bridge", {}, [])
+    assert msa.agent_network("bridge", ["http://localhost"]) == (
+        "bridge", {"http://localhost": "http://host.docker.internal"}, ["--add-host", "host.docker.internal:host-gateway"])
+    with pytest.raises(ValueError, match="unsupported"):
+        msa.agent_network("host", ["http://localhost:11434"], GATEWAY)
+    with pytest.raises(ValueError):
+        msa.agent_network("isolated", ["http://localhost:11434"], None)
 
 
 # ------------------------------------------------------------------ harvesting

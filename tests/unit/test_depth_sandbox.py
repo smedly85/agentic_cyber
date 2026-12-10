@@ -39,7 +39,7 @@ def test_mount_arg(tmp_path):
 
 
 @pytest.mark.parametrize("value,mode", [(False, "none"), (None, "none"), ("", "none"), ("none", "none"),
-                                        (True, "bridge"), ("bridge", "bridge"), ("host", "host")])
+                                        (True, "bridge"), ("bridge", "bridge"), ("agentic-llm-ab12", "agentic-llm-ab12")])
 def test_network_mode(value, mode):
     assert docker.network_mode(value) == mode
 
@@ -47,6 +47,11 @@ def test_network_mode(value, mode):
 def test_network_mode_rejects_unknown():
     with pytest.raises(docker.DockerError, match="unsupported network mode"):
         docker.network_mode("container:other")
+
+
+def test_network_mode_refuses_host():
+    with pytest.raises(docker.DockerError, match="host networking is not allowed"):
+        docker.network_mode("host")
 
 
 def test_limits_from_config_and_defaults():
@@ -314,6 +319,48 @@ def test_evaluate_without_result_is_infrastructure(tmp_path, monkeypatch):
     res = steps.evaluate("img", tmp_path, {}, tmp_path, cfg())
     assert res["ok"] is False and res["stage"] == "infrastructure"
     assert "exit 125" in res["summary"] and "daemon down" in res["summary"]
+
+
+# ---------------------------------------------------------------- temp base for mounted scratch dirs
+def test_temp_base_defaults_to_runs_tmp_and_creates_it(tmp_path, monkeypatch):
+    base = tmp_path / "runs" / "tmp"
+    monkeypatch.setattr(docker, "DEFAULT_TEMP_BASE", base)
+    assert docker.temp_base({}) == base.resolve() and base.is_dir()
+
+
+def test_temp_base_ignores_the_platform_default_tmpdir(tmp_path, monkeypatch):
+    system = tmp_path / "var-folders-T"
+    system.mkdir()
+    monkeypatch.setattr(docker, "DEFAULT_TEMP_BASE", tmp_path / "runs-tmp")
+    monkeypatch.setattr(docker, "_platform_default_tmpdir", lambda: str(system) + "/")
+    assert docker.temp_base({"TMPDIR": str(system) + "/"}) == (tmp_path / "runs-tmp").resolve()
+
+
+def test_temp_base_explicit_tmpdir_wins(tmp_path, monkeypatch):
+    monkeypatch.setattr(docker, "DEFAULT_TEMP_BASE", tmp_path / "runs-tmp")
+    monkeypatch.setattr(docker, "_platform_default_tmpdir", lambda: "/var/folders/xx/T/")
+    mine = tmp_path / "mine"
+    assert docker.temp_base({"TMPDIR": str(mine)}) == mine.resolve() and mine.is_dir()
+    assert not (tmp_path / "runs-tmp").exists()
+
+
+@pytest.mark.parametrize("call", ["evaluate", "locate"])
+def test_steps_scratch_dirs_live_under_temp_base(tmp_path, monkeypatch, call):
+    base = tmp_path / "scratch-base"
+    monkeypatch.setattr(docker, "temp_base", lambda environ=None: (base.mkdir(exist_ok=True), base)[1])
+    seen = []
+
+    def behave(spec, mounts):
+        seen.append(mounts["/src/io"])
+        (mounts["/src/io"] / ("result.json" if call == "evaluate" else "out.json")).write_text("{}")
+        return 0, "", ""
+
+    monkeypatch.setattr(docker, "run", FakeDocker(behave))
+    if call == "evaluate":
+        steps.evaluate("img", tmp_path, {}, tmp_path, cfg())
+    else:
+        steps.locate("img", tmp_path, {}, "f", cfg())
+    assert seen and seen[0].parent == base
 
 
 # ---------------------------------------------------------------- callgraph/common.py

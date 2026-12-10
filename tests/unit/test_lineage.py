@@ -31,14 +31,23 @@ def test_lineage_defaults_and_roles():
     assert c["lineage"]["sampling"]["temperature"] == 0.0
     assert lineage_roles(c) == ("worker",)
     assert lineage_roles(cfg(**{"agent.topology": "orchestrator"})) == ("orchestrator", "worker")
-    assert lineage_roles(cfg(**{"lineage.generator": "aider"})) == ("architect", "editor")
+    assert lineage_roles(cfg(**{"agent.topology": "planner_worker"})) == ("planner", "worker")
+    assert "architect" not in c["models"] and "editor" not in c["models"]
 
 
-def test_aider_roles_come_from_env():
-    c = cfg(environ={"AGENT_ARCHITECT_MODEL": "ollama_chat/a", "AGENT_API_BASE": "http://h:1"}, **{"lineage.generator": "aider"})
-    assert c["models"]["architect"] == {"model": "ollama_chat/a", "api_base": "http://h:1", "api_key": None}
-    assert check_ready_for_lineage(c) == []  # editor is optional (script default)
-    assert check_ready_for_lineage(cfg(environ={}, **{"lineage.generator": "aider"})) == ["AGENT_ARCHITECT_MODEL is not set in .env"]
+def test_aider_generator_is_rejected():
+    with pytest.raises(ConfigError, match="outside the sandbox"):
+        cfg(**{"lineage.generator": "aider"})
+
+
+def test_leftover_aider_table_is_rejected():
+    with pytest.raises(ConfigError, match=r"\[lineage.aider\] was removed"):
+        cfg(**{"lineage.aider.bin": "aider"})
+
+
+def test_ready_reports_missing_planner():
+    c = cfg(**{"agent.topology": "planner_worker"})
+    assert check_ready_for_lineage(c) == ["AGENT_PLANNER_MODEL is not set in .env"]
 
 
 @pytest.mark.parametrize("override", [
@@ -46,7 +55,8 @@ def test_aider_roles_come_from_env():
     {"lineage.lineages": 0},
     {"lineage.sampling.sampling_seed": 1, "lineage.sampling.lineage_seed_base": 1},
     {"lineage.sampling.architect_think": "extreme"},
-    {"lineage.aider.editor_edit_format": "diff"},
+    {"docker.agent_network": "host"},
+    {"output.keep": "some"},
 ])
 def test_lineage_validation(override):
     with pytest.raises(ConfigError):
@@ -80,24 +90,20 @@ def test_script_args_minisweagent(tmp_path):
     assert prov["image"] == {"tag": "agent-c:latest", "id": "sha256:abc"}
 
 
-def test_script_args_aider_endpoint_and_key(tmp_path):
-    env_in = {"AGENT_ARCHITECT_MODEL": "ollama_chat/a", "AGENT_EDITOR_MODEL": "ollama_chat/e",
-              "AGENT_API_BASE": "http://h:11434", "AGENT_API_KEY": "sekret"}
-    c = cfg(environ=env_in, **{"lineage.generator": "aider", "lineage.sampling.architect_think": "false"})
+def test_script_args_never_pass_an_endpoint_or_key(tmp_path):
+    c = cfg(environ={"AGENT_WORKER_MODEL": "ollama_chat/w", "AGENT_API_BASE": "http://h:11434", "AGENT_API_KEY": "sekret"})
     args, env = runner.script_args(c, tmp_path)
-    assert flag(args, "--model") == "ollama_chat/a" and flag(args, "--editor-model") == "ollama_chat/e"
-    assert flag(args, "--remote-base-url") == "http://h:11434"
-    assert flag(args, "--remote-api-key-env") == runner.KEY_ENV and env == {runner.KEY_ENV: "sekret"}
+    assert env == {} and "--remote-base-url" not in args and "--remote-api-key-env" not in args
     assert "sekret" not in " ".join(args)
-    assert flag(args, "--architect-think") == "false"
-    assert "--model-provenance-json" not in args
+    prov = json.loads(flag(args, "--model-provenance-json"))["pipeline"]
+    assert prov["agent_network"] == "isolated"
 
 
-def test_script_args_aider_rejects_two_endpoints(tmp_path):
-    c = cfg(environ={"AGENT_ARCHITECT_MODEL": "a", "AGENT_EDITOR_MODEL": "e", "AGENT_EDITOR_API_BASE": "http://x"},
-            **{"lineage.generator": "aider"})
-    with pytest.raises(ConfigError):
-        runner.script_args(c, tmp_path)
+def test_shim_config_carries_the_gateway(tmp_path):
+    c = cfg()
+    assert runner.shim_config(c)["llm_gateway"] is None
+    gw = {"network": "agentic-llm-x", "url": "http://llm:11434"}
+    assert runner.shim_config(c, gw)["llm_gateway"] == gw and runner.shim_config(c)["agent_network"] == "isolated"
 
 
 def test_default_output_dir_and_manifest():

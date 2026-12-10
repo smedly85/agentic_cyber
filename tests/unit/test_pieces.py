@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.agents.minisweagent import agent_network, function_file_name
 from src.incontainer import c_lang, rs_lang
 from src.sandbox import docker
@@ -55,13 +57,18 @@ def test_rust_use_split_and_attribute_extension():
 def test_function_file_names():
     assert function_file_name({"name": "<Square as Transform>::transform", "language": "rust"}) == "Square_as_Transform_transform.rs"
     assert function_file_name({"name": "parse_number", "language": "c"}) == "parse_number.c"
+    assert function_file_name({"name": "Accumulator.add_all", "language": "python"}) == "Accumulator_add_all.py"
 
 
 def test_agent_network_modes():
-    assert agent_network("auto", ["http://localhost:11434"]) == ("host", {})
-    assert agent_network("auto", ["https://api.example.com/v1"]) == ("bridge", {})
-    mode, rewrites = agent_network("bridge", ["http://127.0.0.1:11434"])
+    gw = {"network": "agentic-llm-x", "url": "http://llm:11434"}
+    assert agent_network("auto", ["http://localhost:11434"], gw) == ("agentic-llm-x", {"http://localhost:11434": "http://llm:11434"}, [])
+    assert agent_network("isolated", ["https://api.example.com/v1"], gw)[0] == "agentic-llm-x"
+    mode, rewrites, extra = agent_network("bridge", ["http://127.0.0.1:11434"])
     assert mode == "bridge" and rewrites["http://127.0.0.1:11434"] == "http://host.docker.internal:11434"
+    assert extra == ["--add-host", "host.docker.internal:host-gateway"]
+    with pytest.raises(ValueError):
+        agent_network("host", ["http://localhost:11434"], gw)
 
 
 def test_docker_argv_is_hardened_and_redacts_secrets():

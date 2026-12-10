@@ -19,7 +19,6 @@ from src.config import (
     ACCUMULATIONS,
     DEPTH_RULES,
     LANGUAGES,
-    LINEAGE_GENERATORS,
     LLM_MATCH,
     LLM_MODES,
     ORDERS,
@@ -106,13 +105,14 @@ def build_parser() -> argparse.ArgumentParser:
     depth.add_argument("-j", "--parallel", type=int, help="functions diversified concurrently")
     depth.add_argument("--dry-run", action="store_true", help="compute call graph + selection only")
     depth.add_argument("--print-config", action="store_true", help="print resolved config (secrets redacted) and exit")
+    depth.add_argument("--keep-artifacts", action="store_true", help="keep every run artifact (output.keep = full) for this run")
     add_cache_flags(depth)
 
     lineage = sub.add_parser("lineage", help="regenerate a utility checkpoint by checkpoint (run_lineage_experiment.sh)")
     lineage.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="TOML config (default: repo-root config.toml)")
     lineage.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH, help="model .env (default: repo-root .env)")
     lineage.add_argument("--utility", help="<language>-<utility> selector, e.g. c-sort (coreutils/<utility>/lineage/manifests/<language>.json)")
-    lineage.add_argument("--generator", choices=LINEAGE_GENERATORS)
+    lineage.add_argument("--generator", help="minisweagent (the only generator: the agent runs in Docker)")
     lineage.add_argument("--topology", choices=TOPOLOGIES, help="mini-swe-agent topology (generator minisweagent)")
     lineage.add_argument("--lineages", type=int)
     lineage.add_argument("--lineage-start", type=int)
@@ -127,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     lineage.add_argument("--print-plan", action="store_true", help="print the resolved stage plan and exit")
     lineage.add_argument("--print-config", action="store_true", help="print resolved config (secrets redacted) and exit")
     lineage.add_argument("-j", "--parallel", type=int, help="lineages run concurrently")
+    lineage.add_argument("--keep-artifacts", action="store_true", help="keep every run artifact (output.keep = full) for this run")
     add_cache_flags(lineage)
     return parser
 
@@ -152,6 +153,8 @@ def cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("cache.match", "sequence")
     if args.no_cache:
         overrides["cache.enabled"] = False
+    if getattr(args, "keep_artifacts", False):
+        overrides["output.keep"] = "full"
     return overrides
 
 
@@ -171,8 +174,6 @@ def main_lineage(args: argparse.Namespace) -> int:
         print(json.dumps(redacted(config), indent=2, sort_keys=True))
         return 0
     problems = check_ready_for_lineage(config)
-    if not (args.dry_run or args.print_plan):
-        problems += runner.check_ready(config)
     if problems:
         for problem in problems:
             print(f"pipeline: {problem}", file=sys.stderr)

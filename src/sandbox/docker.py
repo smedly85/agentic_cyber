@@ -2,14 +2,20 @@
 
 Defaults follow src/harness/docker_benchmark.py::invoke: no network, all
 capabilities dropped, no-new-privileges, cpu/memory/pids limits. Agent
-sessions opt into network access explicitly (for the model endpoint).
+sessions join a per-run internal network whose only other member is the LLM
+gateway (src/sandbox/llm_gateway.py); host networking is never allowed.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import re
 import subprocess
+import sys
+import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +25,40 @@ from src import REPO_ROOT
 
 # The pipeline sources (and the harness) are mounted read-only here in every container.
 CONTAINER_REPO = "/agent-src"
+
+# Scratch dirs that are bind-mounted into containers live here by default.
+# Docker Desktop on macOS may run as another user that cannot read the per-user
+# system temp dir (/var/folders/.../T, mode 0700), but can be granted access to runs/.
+DEFAULT_TEMP_BASE = REPO_ROOT / "runs" / "tmp"
+
+
+def _platform_default_tmpdir() -> str | None:
+    """The temp dir the OS sets TMPDIR to by default (macOS: per-user /var/folders/.../T)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None
+
+
+def temp_base(environ: Mapping[str, str] | None = None) -> Path:
+    """Parent dir for container-mounted scratch dirs; created if missing.
+
+    An explicit TMPDIR wins (pytest --basetemp sets one through tests/conftest.py).
+    TMPDIR unset, or equal to the platform's own default (macOS always sets it),
+    means runs/tmp under the repository.
+    """
+    env = os.environ if environ is None else environ
+    tmpdir = env.get("TMPDIR")
+    default = _platform_default_tmpdir() if tmpdir else None
+    if tmpdir and not (default and os.path.realpath(tmpdir) == os.path.realpath(default)):
+        base = Path(tmpdir)
+    else:
+        base = DEFAULT_TEMP_BASE
+    base.mkdir(parents=True, exist_ok=True)
+    return base.resolve()
 
 
 class DockerError(RuntimeError):
@@ -72,7 +112,7 @@ class ContainerSpec:
     mounts: Sequence[Mount] = ()
     env: Mapping[str, str] = field(default_factory=dict)
     workdir: str = "/work"
-    network: bool | str = False  # False/"none", True/"bridge", or "host"
+    network: bool | str = False  # False/"none", True/"bridge", or a user-defined network name (never "host")
     limits: Limits = field(default_factory=Limits)
     tmpfs: Sequence[str] = ("/tmp:rw,exec,size=1g",)
     name: str | None = None
@@ -80,14 +120,20 @@ class ContainerSpec:
     extra_args: Sequence[str] = ()
 
 
+NETWORK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
 def network_mode(value: bool | str) -> str:
+    """none | bridge | a user-defined network name. Host networking is refused."""
     if value is True:
         return "bridge"
     if value in (False, None, ""):
         return "none"
-    if value not in ("none", "bridge", "host"):
+    if value == "host":
+        raise DockerError("host networking is not allowed: it gives the container the host's network and the internet")
+    if not isinstance(value, str) or not NETWORK_NAME.match(value):
         raise DockerError(f"unsupported network mode {value!r}")
-    return str(value)
+    return value
 
 
 def build_argv(spec: ContainerSpec, include_repo: bool = True) -> list[str]:
@@ -201,6 +247,10 @@ def image_id(tag: str) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
+def build_command(tag: str, target: str | None = None) -> list[str]:
+    return ["docker", "build", "-f", "docker/Dockerfile", "--target", target or tag.split(":")[0], "-t", tag, "src"]
+
+
 def require_image(tag: str) -> str:
     """Return the image id (recorded in the run manifest); fail if the image is missing."""
     actual = image_id(tag)
@@ -209,3 +259,72 @@ def require_image(tag: str) -> str:
         raise DockerError(f"image {tag} not found; build it with "
                           f"docker build -f docker/Dockerfile --target {target} -t {tag} src")
     return actual
+
+
+_built: dict[str, str] = {}
+_build_lock = threading.Lock()
+
+
+def _lock_path(tag: str) -> Path:
+    return Path(tempfile.gettempdir()) / f"agentic-docker-build-{re.sub(r'[^A-Za-z0-9_.-]+', '_', tag)}.lock"
+
+
+def ensure_image(tag: str, target: str | None = None, *, log_path: Path | None = None) -> str:
+    """Return the image id, building the image first if it is missing.
+
+    Built at most once per process; a file lock per tag keeps concurrent runs
+    from building the same image at once (the id is re-checked after locking).
+    The build output streams to the terminal and to `log_path`.
+    """
+    with _build_lock:
+        if tag in _built:
+            return _built[tag]
+        actual = image_id(tag)
+        if actual is not None:
+            return actual
+        argv = build_command(tag, target)
+        manual = " ".join(argv)
+        with _lock_path(tag).open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            actual = image_id(tag)  # another run may have built it while we waited
+            if actual is not None:
+                return actual
+            log_path = Path(log_path) if log_path else Path(tempfile.gettempdir()) / f"docker-build-{argv[5]}.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            print(f"[pipeline] image {tag} not found; building it now (first build can take 30+ minutes)...", flush=True)
+            print(f"[pipeline] {manual}  (log: {log_path})", flush=True)
+            tail: list[str] = []
+            try:
+                proc = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            except FileNotFoundError as exc:
+                raise DockerError("docker CLI not found") from exc
+            with log_path.open("w") as log:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    log.write(line)
+                    tail = (tail + [line])[-40:]
+            code = proc.wait()
+            if code != 0:
+                raise DockerError(f"docker build of {tag} failed (exit {code}); full log: {log_path}\n"
+                                  + "".join(tail)
+                                  + f"\nto build it manually: {manual}")
+            actual = image_id(tag)
+            if actual is None:
+                raise DockerError(f"docker build reported success but {tag} is missing; to build it manually: {manual}")
+        _built[tag] = actual
+        return actual
+
+
+def resolve_image(tag: str, auto_build: bool, *, dry_run: bool = False, target: str | None = None,
+                  log_path: Path | None = None) -> str:
+    """The image id for a run: never builds in a dry run; builds when auto_build is on."""
+    if dry_run:
+        actual = image_id(tag)
+        if actual is None:
+            raise DockerError(f"image {tag} not found (a dry run never builds); build it with " + " ".join(build_command(tag, target)))
+        return actual
+    if auto_build:
+        return ensure_image(tag, target, log_path=log_path)
+    return require_image(tag)

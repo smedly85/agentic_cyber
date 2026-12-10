@@ -26,6 +26,8 @@ def test_defaults_without_files(tmp_path):
         "allow_new_globals_types": True,
     }
     assert cfg["callgraph"]["rust_backend"] == "rupta"
+    assert cfg["callgraph"]["python_backend"] == "ast"
+    assert cfg["docker"]["python_image"] == "agent-c:latest"
     assert cfg["retry"]["token_budget"]["enabled"] is False
 
 

@@ -4,17 +4,21 @@ A configurable, plugin-based orchestrator for LLM code generation and
 diversification experiments. It has two modes (full diagram with every component and
 config key: [`docs/pipeline.svg`](docs/pipeline.svg)):
 
-- **`python -m src depth`** takes a C or Rust program and selects functions by their call-graph
-  depth from `main`. SVF provides the C call graph; RUPTA or the MIR graph provides the
-  Rust one. For each selected function, a mini-swe-agent session rewrites it as an
+- **`python -m src depth`** takes a C, Rust or Python program and selects functions by their
+  call-graph depth from `main`. SVF provides the C call graph; RUPTA or the MIR graph provides
+  the Rust one; a static resolver built on Python's `ast` module provides the Python one. For each selected function, a mini-swe-agent session rewrites it as an
   equivalent but different implementation. The signature must stay exactly the same,
   and the visible tests must still pass. A failed attempt gets controller-driven
   repair attempts.
 - **`python -m src lineage`** regenerates a coreutils utility checkpoint by checkpoint
   (000 → 001 → … → final), each stage seeded with the previous stage's accepted source.
   It drives the lineage harness (`src/harness/run_lineage_experiment.sh` →
-  `src/harness/run_experiment.sh`), and the pipeline supplies the code generator: either the host's
-  Aider or mini-swe-agent in a Docker container with any topology.
+  `src/harness/run_experiment.sh`), and the pipeline supplies the code generator:
+  mini-swe-agent in a Docker container with any topology.
+
+Every LLM agent runs in a Docker container with **no internet access**. It reaches the model only
+through this run's LLM gateway (see [Agent sandbox](#agent-sandbox)). Hidden tests are never
+mounted into an agent container.
 
 Every decision and assumption is listed in [docs/DECISIONS.md](docs/DECISIONS.md).
 
@@ -87,10 +91,51 @@ The pipeline reads `config.toml` from the repo root (or `--config`). CLI flags o
 | `AGENT_WORKER_MODEL` | every topology |
 | `AGENT_PLANNER_MODEL` | `topology = "planner_worker"` |
 | `AGENT_ORCHESTRATOR_MODEL` | `topology = "orchestrator"` |
-| `AGENT_ARCHITECT_MODEL`, `AGENT_EDITOR_MODEL` | `python -m src lineage` with `generator = "aider"` |
 | `AGENT_<ROLE>_API_BASE`, `AGENT_<ROLE>_API_KEY` | per-role endpoint; falls back to `AGENT_API_BASE` / `AGENT_API_KEY` |
 
 Model names use LiteLLM syntax, for example `ollama_chat/qwen3.6:35b` or `openai/<model>`.
+The defaults (`.env.example`, `config.toml`) are `topology = "planner_worker"` with
+`ollama_chat/qwen3.8:27b` planning and `ollama_chat/qwen3-coder-next:latest` executing the plan,
+against Ollama running natively on the host (`AGENT_API_BASE=http://localhost:11434`). If the
+pipeline runs on another machine, use `http://vessel:11434` and set `OLLAMA_HOST=0.0.0.0` on vessel.
+
+## Agent sandbox
+
+```
+agent container (mini-swe-agent)      --network agentic-llm-<run>  (docker network create --internal: no internet)
+     |  http://llm:11434
+     v
+agentic-llm-gateway-<run>             on agentic-llm-<run> (alias "llm") and the default bridge
+     runs src/harness/ollama_trace_proxy.py; forwards only /api/chat, /api/generate,
+     /api/show, /api/tags, /api/version (anything else: 403, so no pull/push/create/delete/copy)
+     |
+     v
+Ollama, native on the host (Metal GPU), via host.docker.internal
+```
+
+- `[docker] agent_network = "isolated"` (default; `auto` means the same). Each run creates its
+  own internal network and gateway and removes both when it ends, including on failure, Ctrl-C
+  or SIGTERM. Networks left by a hard-killed run are pruned at the next run's start.
+- Every role's endpoint is rewritten to `http://llm:11434`, so all roles must share one
+  endpoint (`AGENT_API_BASE`). `localhost` is rewritten to `host.docker.internal` for the gateway.
+- `agent_network = "bridge"` is an explicit opt-in that gives the agent internet access (a warning
+  is printed). Host networking is not supported. Mock and replay sessions run with `--network none`.
+- Request metadata and raw requests are traced to `<run>/pipeline/llm-trace/`.
+- `[docker] auto_build = true` builds a missing image (`agent-c`, `agent-rust`, or `agent-base`
+  for the gateway) with `docker build -f docker/Dockerfile --target <stage> -t <tag> src`,
+  streaming the output. Dry runs never build.
+
+## Run output
+
+`[output] keep = "lean"` (the `config.toml` default) prunes a finished run to its results and
+the prompts behind them; `--keep-artifacts` (or `keep = "full"`) keeps everything (trajectories,
+logs, test bundles, traces). Lineage mode keeps `lineages.json`, `results.json` and per lineage
+`lineage.json`, `final/<source>` and `prompts/<checkpoint>/{task,plan,repair}.md` for passed
+checkpoints. Depth mode keeps `final/` (or `variants/` in independent mode), `summary.json`,
+`manifest.json` and, per accepted function, `record.json`, `candidate.txt` and its prompts.
+Only a run that exits 0 is pruned: interrupted runs, dry runs, any non-zero exit (for example an
+infrastructure failure) and still-running lineages are left as they are; `runs/cache/` is never
+touched. A pruned lineage output cannot be resumed: extend a run with `--keep-artifacts`.
 
 ## Parallelism
 
@@ -155,7 +200,7 @@ a cache across repeats with `auto`, set a different `cache.namespace` for each r
 python3 -m src lineage --list-utilities
 python3 -m src lineage --utility c-sort --dry-run          # every stage's run_experiment.sh command
 python3 -m src lineage --utility c-sort --lineages 10 --temperature 0.2
-python3 -m src lineage --utility rust-sort --generator aider
+python3 -m src lineage --utility c-mkdir --keep-artifacts  # keep trajectories, logs and traces
 ```
 
 Settings come from `[lineage]` in `config.toml`, plus `[retry]` (max_loops, session_timeout_s),
@@ -163,8 +208,10 @@ Settings come from `[lineage]` in `config.toml`, plus `[retry]` (max_loops, sess
 
 | `lineage.generator` | Models (`.env`) | What runs per stage session |
 |---|---|---|
-| `minisweagent` (default) | `AGENT_WORKER_MODEL`, plus `AGENT_PLANNER_MODEL`/`AGENT_ORCHESTRATOR_MODEL` per topology | `src.lineage.shim`: a mini-swe-agent session in `agent-c` (C, Python) or `agent-rust` |
-| `aider` | `AGENT_ARCHITECT_MODEL`, optional `AGENT_EDITOR_MODEL` | the host's Aider (`lineage.aider.bin`), as `run_lineage_experiment.sh` runs it natively |
+| `minisweagent` (the only generator) | `AGENT_WORKER_MODEL`, plus `AGENT_PLANNER_MODEL`/`AGENT_ORCHESTRATOR_MODEL` per topology | `src.lineage.shim`: a mini-swe-agent session in `agent-c` (C, Python) or `agent-rust` |
+
+The host-side Aider generator was removed: it ran the LLM agent outside the sandbox, and
+`generator = "aider"` is now a config error.
 
 How the shim works: `run_experiment.sh` launches its generator as `$AIDER_BIN` with Aider's
 flags. The pipeline points `AIDER_BIN` at a generated wrapper around `python -m src.lineage.shim`.
@@ -302,7 +349,7 @@ Each utility's `gnu/README.md`, `testcases/harness/README.md` and
 | Path in container | Contents |
 |---|---|
 | `/work/project` | the current program, read-only |
-| `/src/edit/<fn>.c` or `.rs` | the only file the agent edits |
+| `/src/edit/<fn>.c`, `.rs` or `.py` | the only file the agent edits |
 | `/src/suite` | the visible suite, read-only |
 | `agent-test` | splices the function file in, checks the signature and additions, builds, runs the visible suite, prints a summary |
 | `agent-worker "<instructions>"` | orchestrator topology only |
@@ -318,10 +365,10 @@ the hidden suite.
 
 | Kind | Configured by | Built-ins |
 |---|---|---|
-| Call-graph backend | `callgraph.c_backend`, `callgraph.rust_backend` | `svf`, `rupta`, `mir` |
+| Call-graph backend | `callgraph.c_backend`, `callgraph.rust_backend`, `callgraph.python_backend` | `svf`, `rupta`, `mir`, `ast` |
 | Selector | `depth.selector` | `depth` |
 | Generator | `agent.generator` | `minisweagent` |
-| Locate/splice/signature (runs in-container) | `plugins.language` (module path) | built-in C/Rust |
+| Locate/splice/signature (runs in-container) | `plugins.language` (module path) | built-in C/Rust/Python |
 | Test runner / feedback (runs in-container) | `plugins.test_runner`, `plugins.feedback` (`module:Class`) | `SuiteRunner`, `SummaryFormatter` |
 
 Host-side plugins can be referenced by built-in name or by `package.module:Class`. The

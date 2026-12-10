@@ -9,9 +9,11 @@ Sources, lowest to highest precedence:
 `.env` carries per-role model settings only:
   AGENT_<ROLE>_MODEL, AGENT_<ROLE>_API_BASE, AGENT_<ROLE>_API_KEY
 with AGENT_API_BASE / AGENT_API_KEY as fallbacks for every role. Roles are the
-mini-swe-agent roles (worker, planner, orchestrator) plus the Aider roles
-used by `python -m src lineage` with generator = "aider" (architect, editor).
-Everything else (including sampling) lives in config.toml.
+mini-swe-agent roles (worker, planner, orchestrator). Everything else
+(including sampling) lives in config.toml.
+
+Every LLM agent runs in a Docker container: the host-side Aider generator
+was removed because it ran the agent outside the sandbox.
 """
 
 from __future__ import annotations
@@ -25,16 +27,16 @@ from typing import Any, Mapping
 LLM_MODES = ("off", "record", "auto", "replay")
 LLM_MATCH = ("exact", "sequence")
 ROLES = ("worker", "planner", "orchestrator")  # mini-swe-agent roles (have per-role sampling)
-AIDER_ROLES = ("architect", "editor")  # lineage mode, generator = "aider"
-MODEL_ROLES = ROLES + AIDER_ROLES
-LINEAGE_GENERATORS = ("minisweagent", "aider")
+MODEL_ROLES = ROLES
+LINEAGE_GENERATORS = ("minisweagent",)
 ARCHITECT_THINK = ("false", "low", "medium", "high")
-EDITOR_EDIT_FORMATS = ("whole", "editor-diff")
+AGENT_NETWORKS = ("isolated", "auto", "bridge")  # auto = isolated
+OUTPUT_KEEP = ("lean", "full")
 DEPTH_RULES = ("eq", "le", "ge")
 ORDERS = ("shallow_first", "deep_first", "source", "random")
 ACCUMULATIONS = ("cumulative", "independent")
 TOPOLOGIES = ("single", "planner_worker", "orchestrator")
-LANGUAGES = ("c", "rust")
+LANGUAGES = ("c", "rust", "python")
 
 _SAMPLING_DEFAULTS: dict[str, Any] = {
     "temperature": None,
@@ -46,7 +48,7 @@ _SAMPLING_DEFAULTS: dict[str, Any] = {
 
 DEFAULTS: dict[str, Any] = {
     "depth": {
-        "language": None,  # "c" | "rust"; required
+        "language": None,  # "c" | "rust" | "python"; inferred from the input when unset
         "input": None,  # path to a .c/.rs file or a project directory; required
         "depth": None,  # None -> select every eligible reachable function
         "rule": "le",
@@ -61,6 +63,7 @@ DEFAULTS: dict[str, Any] = {
     "callgraph": {
         "c_backend": "svf",
         "rust_backend": "rupta",
+        "python_backend": "ast",
         "options": {},
     },
     "edit": {
@@ -95,7 +98,7 @@ DEFAULTS: dict[str, Any] = {
         # (stage plan, test bundles, controller repair loop, Docker build/judge,
         # held-out judge, security evaluation, fingerprints) unchanged.
         "utility": None,  # selector <language>-<utility> (coreutils/<utility>/lineage/manifests/<language>.json); required
-        "generator": "minisweagent",  # minisweagent (shim in Docker) | aider (host Aider)
+        "generator": "minisweagent",  # the shim runs mini-swe-agent in Docker
         "lineages": 1,
         "lineage_start": 1,
         "parallel": 1,  # lineages run concurrently (one script process each)
@@ -125,10 +128,6 @@ DEFAULTS: dict[str, Any] = {
             "timeout": 2,
             "max_inputs": 100,
         },
-        "aider": {
-            "bin": "aider",
-            "editor_edit_format": "editor-diff",
-        },
         "model_provenance": {},  # extra metadata-only JSON (fingerprinted, never sent)
     },
     "cache": {
@@ -142,10 +141,19 @@ DEFAULTS: dict[str, Any] = {
     "docker": {
         "c_image": "agent-c:latest",
         "rust_image": "agent-rust:latest",
+        "python_image": "agent-c:latest",  # agent-c has python3, as in lineage mode
         "cpus": 2,
         "memory": "4g",
         "pids": 512,
-        "agent_network": "auto",  # auto | host | bridge (agent sessions only; all other steps run without network)
+        # Agent sessions only; every other step runs with --network none.
+        # isolated: per-run internal network + LLM gateway (src/sandbox/llm_gateway.py); auto = isolated.
+        # bridge: explicit opt-in with internet access (warns). Host networking is not supported.
+        "agent_network": "isolated",
+        "auto_build": False,  # build a missing agent/gateway image instead of failing
+        "gateway_image": "agent-base:latest",  # docker/Dockerfile target agent-base
+    },
+    "output": {
+        "keep": "full",  # full | lean (src/output/lean.py; --keep-artifacts forces full)
     },
     "plugins": {
         # In-container plugins, referenced by import path and loaded inside the image:
@@ -269,8 +277,14 @@ def validate(config: Mapping[str, Any]) -> None:
         raise ConfigError(f"depth.accumulation must be one of {ACCUMULATIONS}")
     if depth["depth"] is not None and (not isinstance(depth["depth"], int) or depth["depth"] < 0):
         raise ConfigError("depth.depth must be a non-negative integer")
-    if config["docker"].get("agent_network", "auto") not in ("auto", "host", "bridge"):
-        raise ConfigError("docker.agent_network must be auto, host or bridge")
+    network = config["docker"].get("agent_network", "isolated")
+    if network == "host":
+        raise ConfigError('docker.agent_network = "host" is no longer supported: it gives the agent the '
+                          'internet and the host; use "isolated" (default) or, explicitly, "bridge"')
+    if network not in AGENT_NETWORKS:
+        raise ConfigError(f"docker.agent_network must be one of {AGENT_NETWORKS}")
+    if config["output"]["keep"] not in OUTPUT_KEEP:
+        raise ConfigError(f"output.keep must be one of {OUTPUT_KEEP}")
     if config["agent"]["topology"] not in TOPOLOGIES:
         raise ConfigError(f"agent.topology must be one of {TOPOLOGIES}")
     retry = config["retry"]
@@ -292,6 +306,11 @@ def validate(config: Mapping[str, Any]) -> None:
 
 
 def validate_lineage(lineage: Mapping[str, Any]) -> None:
+    if lineage["generator"] == "aider":
+        raise ConfigError('lineage.generator = "aider" runs the LLM agent outside the sandbox; '
+                          'use "minisweagent" (the agent runs in Docker)')
+    if "aider" in lineage:
+        raise ConfigError("[lineage.aider] was removed with the host Aider generator; delete it from config.toml")
     if lineage["generator"] not in LINEAGE_GENERATORS:
         raise ConfigError(f"lineage.generator must be one of {LINEAGE_GENERATORS}")
     for key in ("lineages", "lineage_start"):
@@ -303,8 +322,6 @@ def validate_lineage(lineage: Mapping[str, Any]) -> None:
     think = sampling["architect_think"]
     if think is not None and str(think).lower() not in ARCHITECT_THINK:
         raise ConfigError(f"lineage.sampling.architect_think must be one of {ARCHITECT_THINK}")
-    if lineage["aider"]["editor_edit_format"] not in EDITOR_EDIT_FORMATS:
-        raise ConfigError(f"lineage.aider.editor_edit_format must be one of {EDITOR_EDIT_FORMATS}")
     if not isinstance(lineage["model_provenance"], Mapping):
         raise ConfigError("lineage.model_provenance must be a table")
 
@@ -334,8 +351,6 @@ def check_ready_for_run(config: Mapping[str, Any]) -> list[str]:
 
 
 def lineage_roles(config: Mapping[str, Any]) -> tuple[str, ...]:
-    if config["lineage"]["generator"] == "aider":
-        return AIDER_ROLES
     return required_roles(config["agent"]["topology"])
 
 
@@ -343,10 +358,8 @@ def check_ready_for_lineage(config: Mapping[str, Any]) -> list[str]:
     problems = []
     if not config["lineage"]["utility"]:
         problems.append("lineage.utility is not set")
+    replay = config["cache"]["enabled"] and config["cache"]["llm"] == "replay"
     for role in lineage_roles(config):
-        if role == "editor":
-            continue  # optional: run_lineage_experiment.sh has its own default editor model
-        replay = config["cache"]["enabled"] and config["cache"]["llm"] == "replay" and config["lineage"]["generator"] == "minisweagent"
         if not config["models"][role]["model"] and not replay:
             problems.append(f"AGENT_{role.upper()}_MODEL is not set in .env")
     return problems

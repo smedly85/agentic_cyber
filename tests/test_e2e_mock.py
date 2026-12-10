@@ -113,6 +113,63 @@ def test_c_cumulative_mock(tmp_path):
     assert "hidden" not in json.dumps(session)
 
 
+PY_SUM_ALL = """def sum_all(items):
+    acc = Accumulator()
+    return acc.total if acc.add_all(items) else None"""
+
+PY_ADD_ALL_BAD = """    def add_all(self, values):
+        return all(self.add(v) or True for v in values)"""
+
+PY_ADD_ALL_GOOD = """    def add_all(self, items):
+        parsed = [parse_number(item) for item in items]
+        if None in parsed:
+            return False
+        for value in parsed:
+            self.add(value)
+        return True"""
+
+
+@pytest.mark.skipif(not have_image("agent-c:latest"), reason="agent-c image not built")
+def test_python_cumulative_mock(tmp_path):
+    cfg = make_config(tmp_path, **{"depth.input": str(FIXTURES / "py_toy"), "depth.depth": 2})
+    mock = {
+        "toy.py::sum_all": [{"worker": [write_and_test("/src/edit/sum_all.py", PY_SUM_ALL), SUBMIT]}],
+        "toy.py::Accumulator.add_all": [
+            {"worker": [write_and_test("/src/edit/Accumulator_add_all.py", PY_ADD_ALL_BAD), SUBMIT]},
+            {"worker": [write_and_test("/src/edit/Accumulator_add_all.py", PY_ADD_ALL_GOOD), SUBMIT]},
+        ],
+        "toy.py::Accumulator.__init__": [{"worker": [SUBMIT]}, {"worker": [SUBMIT]}],
+        "util.py::apply": [{"worker": [write_and_test("/src/edit/apply.py", "import functools\ndef apply(op, value):\n    return functools.partial(op, value)()"), SUBMIT]}],
+        "util.py::square": [{"worker": [write_and_test("/src/edit/square.py", "def square(value):\n    return value ** 2"), SUBMIT]}],
+        "util.py::negate": [{"worker": [write_and_test("/src/edit/negate.py", "def negate(value):\n    return 0 - value"), SUBMIT]}],
+    }
+    run = DepthRun(cfg, mock_outputs=mock)
+    assert run.run() == 0
+    manifest = json.loads((run.run_dir / "manifest.json").read_text())
+    assert manifest["language"] == "python" and manifest["project_kind"] == "py_multi"
+    graph = json.loads((run.run_dir / "callgraph.json").read_text())
+    assert graph["backend"] == "ast" and graph["entry"] == "toy.py::main"
+    summary = json.loads((run.run_dir / "summary.json").read_text())
+    by_id = {f["id"]: f for f in summary["functions"]}
+    assert set(by_id) == set(mock)  # depth <= 2: add and parse_number (3), is_digit_char (4) are deeper
+    assert by_id["toy.py::sum_all"]["accepted"] and by_id["toy.py::sum_all"]["attempts"] == 1
+    assert by_id["toy.py::Accumulator.add_all"]["accepted"] and by_id["toy.py::Accumulator.add_all"]["attempts"] == 2
+    assert by_id["toy.py::Accumulator.__init__"]["stop_reason"] == "no_progress"
+    assert summary["accepted"] == 5 and summary["final_visible_ok"] and summary["final_hidden_ok"]
+
+    add_all_dir = run.run_dir / by_id["toy.py::Accumulator.add_all"]["dir"]
+    first = json.loads((add_all_dir / "attempt-0" / "verification.json").read_text())
+    assert first["stage"] == "signature" and "args:" in first["summary"]
+    final_toy = (run.run_dir / "final" / "toy.py").read_text()
+    assert "parsed = [parse_number(item) for item in items]" in final_toy
+    assert "return acc.total if acc.add_all(items) else None" in final_toy
+    final_util = (run.run_dir / "final" / "util.py").read_text()
+    assert final_util.startswith('"""Number helpers for toy.py."""\nimport functools\n')  # hoisted under the docstring
+    assert "value ** 2" in final_util and "0 - value" in final_util
+    session = json.loads((add_all_dir / "attempt-0" / "session" / "session.json").read_text())
+    assert "hidden" not in json.dumps(session)
+
+
 PARSE_RS = """use std::str::FromStr;
 
 fn digits_ok(d: &str) -> bool {

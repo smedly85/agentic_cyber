@@ -6,11 +6,17 @@ module only:
   * reads the utility manifest (to pick the agent image by source language),
   * maps config.toml [lineage]/[retry]/[agent]/[docker] and .env roles to the
     script's flags,
-  * for generator = "minisweagent", writes a private (0600) shim config and an
-    AIDER_BIN wrapper, and records the generator in the script's
+  * writes a private (0600) shim config and an AIDER_BIN wrapper (the script
+    calls its generator "Aider"; here it is always the containerized
+    mini-swe-agent shim), and records the generator in the script's
     fingerprinted --model-provenance-json,
+  * starts this run's LLM gateway and internal network (src/sandbox/llm_gateway.py)
+    and removes them when the script exits,
   * writes <output-dir>/pipeline/invocation-<stamp>.json (redacted),
-  * runs the script, then optionally src/harness/analyze_lineages.py.
+  * runs the script, then optionally src/harness/analyze_lineages.py, then
+    (output.keep = "lean") prunes the finished output (src/output/lean.py).
+
+The host-side Aider generator was removed: it ran the LLM agent outside the sandbox.
 """
 
 from __future__ import annotations
@@ -33,12 +39,15 @@ from src.cache import cache_root
 from src.config import ConfigError, lineage_roles, redacted, required_roles
 from src.depth.runner import git_commit
 from src.lineage.shim import version_string
-from src.sandbox import docker
+from src.output import lean
+from src.sandbox import docker, llm_gateway
 
 LINEAGE_SCRIPT = REPO_ROOT / "src" / "harness" / "run_lineage_experiment.sh"
 ANALYZE_SCRIPT = REPO_ROOT / "src" / "harness" / "analyze_lineages.py"
+# TODO: make the benchmark root a [benchmark] root setting (see COREUTILS in
+# src/harness/linux_utilities_catalog.py) so <root>/<utility>/testcases/{visible,hidden}
+# works for a second benchmark family.
 COREUTILS_DIR = REPO_ROOT / "coreutils"  # coreutils/<utility>/lineage/manifests/<language>.json
-KEY_ENV = "AGENT_LINEAGE_API_KEY"  # the script reads the endpoint key from this variable (aider only)
 
 
 def slug(text: str) -> str:
@@ -80,11 +89,8 @@ def image_language(language: str) -> str:
 def default_output_dir(config: Mapping[str, Any]) -> Path:
     lin = config["lineage"]
     models = config["models"]
-    if lin["generator"] == "aider":
-        label = f"aider-{slug(models['architect']['model'] or 'unset')}"
-    else:
-        topology = config["agent"]["topology"]
-        label = f"msa-{topology}-{slug(models['worker']['model'] or 'unset')}"
+    topology = config["agent"]["topology"]
+    label = f"msa-{topology}-{slug(models['worker']['model'] or 'unset')}"
     root = Path(lin["output_root"])
     root = root if root.is_absolute() else REPO_ROOT / root
     return root / lin["utility"] / label / f"temp-{temperature_slug(lin['sampling']['temperature'])}"
@@ -93,20 +99,20 @@ def default_output_dir(config: Mapping[str, Any]) -> Path:
 def provenance(config: Mapping[str, Any], image: str | None, image_id: str | None) -> dict[str, Any]:
     lin = config["lineage"]
     data = dict(lin["model_provenance"])
-    if lin["generator"] == "minisweagent":
-        agent = config["agent"]
-        data["pipeline"] = {
-            "generator": "minisweagent",
-            "harness": version_string({"topology": agent["topology"]}),
-            "topology": agent["topology"],
-            "model_class": agent["model_class"],
-            "roles": {r: config["models"][r]["model"] for r in required_roles(agent["topology"])},
-            "step_limit": agent["step_limit"],
-            "command_timeout_s": agent["command_timeout_s"],
-            "token_budget": config["retry"]["token_budget"],
-            "check_cmd": lin["check_cmd"],
-            "image": {"tag": image, "id": image_id},
-        }
+    agent = config["agent"]
+    data["pipeline"] = {
+        "generator": "minisweagent",
+        "harness": version_string({"topology": agent["topology"]}),
+        "topology": agent["topology"],
+        "model_class": agent["model_class"],
+        "roles": {r: config["models"][r]["model"] for r in required_roles(agent["topology"])},
+        "step_limit": agent["step_limit"],
+        "command_timeout_s": agent["command_timeout_s"],
+        "token_budget": config["retry"]["token_budget"],
+        "check_cmd": lin["check_cmd"],
+        "agent_network": config["docker"].get("agent_network", "isolated"),
+        "image": {"tag": image, "id": image_id},
+    }
     return data
 
 
@@ -118,27 +124,11 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
     env: dict[str, str] = {}
     args = ["--utility", lin["utility"]]
 
-    if lin["generator"] == "aider":
-        architect, editor = models["architect"], models["editor"]
-        args += ["--model", architect["model"]]
-        if editor["model"]:
-            args += ["--editor-model", editor["model"]]
-        args += ["--editor-edit-format", lin["aider"]["editor_edit_format"]]
-        base = architect["api_base"]
-        if editor["model"] and editor["api_base"] != base:
-            raise ConfigError("the Aider generator supports one endpoint: AGENT_ARCHITECT_API_BASE and AGENT_EDITOR_API_BASE must match")
-        if base:
-            args += ["--remote-base-url", base]
-        key = architect["api_key"]
-        if key:
-            env[KEY_ENV] = key
-            args += ["--remote-api-key-env", KEY_ENV]
-    else:
-        worker = models["worker"]["model"]
-        # The script requires two distinct model names and fingerprints both.
-        # The architect slot carries the worker model; the editor slot names
-        # the generator. Every role's model is in --model-provenance-json.
-        args += ["--model", worker, "--editor-model", f"minisweagent/{config['agent']['topology']}"]
+    worker = models["worker"]["model"]
+    # The script requires two distinct model names and fingerprints both.
+    # The architect slot carries the worker model; the editor slot names
+    # the generator. Every role's model is in --model-provenance-json.
+    args += ["--model", worker, "--editor-model", f"minisweagent/{config['agent']['topology']}"]
 
     args += ["--temperature", str(sampling["temperature"])]
     flag_for = {
@@ -185,7 +175,7 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
     return args, env
 
 
-def shim_config(config: Mapping[str, Any]) -> dict[str, Any]:
+def shim_config(config: Mapping[str, Any], llm_gateway: Mapping[str, str] | None = None) -> dict[str, Any]:
     agent, dock = config["agent"], config["docker"]
     roles = required_roles(agent["topology"])
     return {
@@ -199,7 +189,8 @@ def shim_config(config: Mapping[str, Any]) -> dict[str, Any]:
         "check_cmd": config["lineage"]["check_cmd"],
         "c_image": dock["c_image"],
         "rust_image": dock["rust_image"],
-        "agent_network": dock.get("agent_network", "auto"),
+        "agent_network": dock.get("agent_network", "isolated"),
+        "llm_gateway": dict(llm_gateway) if llm_gateway else None,
         "limits": {k: dock[k] for k in ("cpus", "memory", "pids")},
         "utility": config["lineage"]["utility"],
         "llm_cache": llm_cache_config(config),
@@ -214,9 +205,10 @@ def llm_cache_config(config: Mapping[str, Any]) -> dict[str, Any] | None:
     return {"mode": c["llm"], "match": c["match"], "namespace": c["namespace"]}
 
 
-def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mapping[str, Any] | None = None) -> Path:
+def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mapping[str, Any] | None = None,
+               llm_gateway: Mapping[str, str] | None = None) -> Path:
     """Write the 0600 shim config (it holds API keys) and the AIDER_BIN wrapper."""
-    cfg = shim_config(config)
+    cfg = shim_config(config, llm_gateway)
     if mock_outputs is not None:
         cfg["mock_outputs"] = mock_outputs
     cfg_path = private_dir / "shim-config.json"
@@ -234,14 +226,6 @@ def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mappi
     return wrapper
 
 
-def check_ready(config: Mapping[str, Any]) -> list[str]:
-    problems = []
-    if config["lineage"]["generator"] == "aider":
-        if shutil.which(config["lineage"]["aider"]["bin"]) is None:
-            problems.append(f"Aider executable {config['lineage']['aider']['bin']!r} not found (lineage.aider.bin)")
-    return problems
-
-
 def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping[str, Any] | None = None) -> int:
     """mode: run | dry-run (print every stage command) | print-plan."""
     lin = config["lineage"]
@@ -250,14 +234,15 @@ def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping
     output_dir = Path(lin["output_dir"]) if lin["output_dir"] else default_output_dir(config)
     output_dir = output_dir if output_dir.is_absolute() else (Path.cwd() / output_dir)
 
-    image = image_id = None
-    if lin["generator"] == "minisweagent":
-        image_lang = image_language(language)
-        image = config["docker"][f"{image_lang}_image"]
-        if mode == "run":
-            image_id = docker.require_image(image)
-        else:
-            image_id = docker.image_id(image)
+    image = config["docker"][f"{image_language(language)}_image"]
+    if mode == "run":
+        image_id = docker.resolve_image(image, bool(config["docker"].get("auto_build", False)),
+                                        log_path=output_dir / "pipeline" / f"docker-build-{image.split(':')[0]}.log")
+    else:
+        image_id = docker.image_id(image)  # dry-run / print-plan never build
+        if image_id is None:
+            print(f"[pipeline] image {image} not found (not built in {mode} mode): "
+                  + " ".join(docker.build_command(image)), file=sys.stderr, flush=True)
 
     args, extra_env = script_args(config, output_dir, image, image_id)
     if mode == "dry-run":
@@ -267,40 +252,16 @@ def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping
 
     env = dict(os.environ)
     env.update(extra_env)
-    private = Path(tempfile.mkdtemp(prefix="agent-lineage-"))
+    # The script and the judges it starts make bind-mounted scratch dirs
+    # (mktemp -d, tempfile): point them at the same Docker-readable base.
+    tmp_base = docker.temp_base()
+    env["TMPDIR"] = str(tmp_base)
+    private = Path(tempfile.mkdtemp(prefix="agent-lineage-", dir=tmp_base))
+    trace_dir = output_dir / "pipeline" / "llm-trace"
     try:
-        if lin["generator"] == "minisweagent":
-            env["AIDER_BIN"] = str(write_shim(private, config, mock_outputs))
-        else:
-            env["AIDER_BIN"] = lin["aider"]["bin"]
-        argv = ["bash", str(LINEAGE_SCRIPT), *args]
-
-        if mode == "run":
-            stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-            record = {
-                "tool_version": __version__,
-                "mode": "lineage",
-                "started": dt.datetime.now().isoformat(timespec="seconds"),
-                "git_commit": git_commit(),
-                "argv": sys.argv,
-                "script_argv": argv,
-                "generator": lin["generator"],
-                "aider_bin": env["AIDER_BIN"] if lin["generator"] == "aider" else "src.lineage.shim",
-                "utility": lin["utility"],
-                "language": language,
-                "image": {"tag": image, "id": image_id},
-                "roles": list(lineage_roles(config)),
-                "config": redacted(config),
-            }
-            out = output_dir / "pipeline" / f"invocation-{stamp}.json"
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(record, indent=2, default=str) + "\n")
-            print(f"[pipeline] lineage {lin['utility']} ({language}) generator={lin['generator']} -> {output_dir}", flush=True)
-
-        if mode == "run" and lin["parallel"] > 1 and lin["lineages"] > 1:
-            status = run_parallel(argv, env, output_dir, lin["lineage_start"], lin["lineages"], lin["parallel"])
-        else:
-            status = subprocess.run(argv, cwd=REPO_ROOT, env=env).returncode
+        with llm_gateway.gateway_for_run(config, trace_dir, mock=mock_outputs is not None, dry_run=mode != "run") as gateway:
+            status = _run_script(config, mode, args, env, private, output_dir, language, image, image_id, mock_outputs,
+                                 gateway.for_agents() if gateway else None)
     finally:
         shutil.rmtree(private, ignore_errors=True)
 
@@ -308,7 +269,47 @@ def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping
         summarize(output_dir)
         if lin["analyze"] and status == 0:
             status = subprocess.run([sys.executable, str(ANALYZE_SCRIPT), "--lineage-root", str(output_dir)], cwd=REPO_ROOT).returncode
+        # Reached only when the script returned (an interrupted run raises past
+        # this point). Only a clean exit is pruned: 2 is a usage/config error,
+        # 4 an infrastructure failure, and any other non-zero status keeps its
+        # diagnostics. A lineage that stopped on a failed checkpoint still exits 0.
+        if config["output"]["keep"] == "lean" and status == 0:
+            lean.report(output_dir, lean.prune_lineage_output(output_dir))
     return status
+
+
+def _run_script(config: Mapping[str, Any], mode: str, args: list[str], env: dict[str, str], private: Path,
+                output_dir: Path, language: str, image: str, image_id: str | None,
+                mock_outputs: Mapping[str, Any] | None, gateway: Mapping[str, str] | None) -> int:
+    lin = config["lineage"]
+    env["AIDER_BIN"] = str(write_shim(private, config, mock_outputs, gateway))
+    argv = ["bash", str(LINEAGE_SCRIPT), *args]
+    if mode == "run":
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        record = {
+            "tool_version": __version__,
+            "mode": "lineage",
+            "started": dt.datetime.now().isoformat(timespec="seconds"),
+            "git_commit": git_commit(),
+            "argv": sys.argv,
+            "script_argv": argv,
+            "generator": lin["generator"],
+            "aider_bin": "src.lineage.shim",
+            "agent_network": config["docker"].get("agent_network", "isolated"),
+            "utility": lin["utility"],
+            "language": language,
+            "image": {"tag": image, "id": image_id},
+            "roles": list(lineage_roles(config)),
+            "config": redacted(config),
+        }
+        out = output_dir / "pipeline" / f"invocation-{stamp}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(record, indent=2, default=str) + "\n")
+        print(f"[pipeline] lineage {lin['utility']} ({language}) generator={lin['generator']} -> {output_dir}", flush=True)
+
+    if mode == "run" and lin["parallel"] > 1 and lin["lineages"] > 1:
+        return run_parallel(argv, env, output_dir, lin["lineage_start"], lin["lineages"], lin["parallel"])
+    return subprocess.run(argv, cwd=REPO_ROOT, env=env).returncode
 
 
 def with_lineages(argv: list[str], start: int, count: int) -> list[str]:

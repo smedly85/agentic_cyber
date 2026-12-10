@@ -15,6 +15,7 @@ BUILTINS: dict[str, dict[str, str]] = {
         "svf": "src.callgraph.svf:SVFBackend",
         "rupta": "src.callgraph.rupta:RuptaBackend",
         "mir": "src.callgraph.mir:MirBackend",
+        "ast": "src.callgraph.pyast:PyAstBackend",
     },
     "selector": {
         "depth": "src.select:DepthSelector",

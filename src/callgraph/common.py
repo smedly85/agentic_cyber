@@ -27,7 +27,7 @@ def run_extractor(
     keep_dir: Path | None = None,
     with_dir: bool = False,
 ) -> Any:
-    out_dir = Path(keep_dir) if keep_dir else Path(tempfile.mkdtemp(prefix=f"agent-cg-{backend}-"))
+    out_dir = Path(keep_dir) if keep_dir else Path(tempfile.mkdtemp(prefix=f"agent-cg-{backend}-", dir=docker.temp_base()))
     out_dir.mkdir(parents=True, exist_ok=True)
     command = ["python3", "-m", "src.incontainer.callgraph", backend, "--project", "/work/project", "--out", "/out"]
     for source in project.sources:

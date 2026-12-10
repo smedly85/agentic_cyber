@@ -24,7 +24,7 @@ from src.config import load_config
 from src.depth import runner
 from src.depth.runner import DepthRun
 from src.model import CallGraph, CGFunction
-from src.sandbox import docker, steps
+from src.sandbox import docker, llm_gateway, steps
 
 PROG = (
     "int f1(void) { return 1; }\n"
@@ -161,6 +161,18 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(steps, "locate", fake.locate)
     monkeypatch.setattr(steps, "evaluate", fake.evaluate)
     monkeypatch.setattr(docker, "require_image", lambda tag: "sha256:fakeimage")
+    monkeypatch.setattr(docker, "resolve_image", lambda tag, auto_build, **kw: docker.require_image(tag))
+    gateways = {"started": [], "stopped": []}
+
+    def ensure_gateway(upstream, trace_dir, *, image, run_id=None):
+        gw = llm_gateway.Gateway(name=f"gw-{run_id}", network=f"agentic-llm-{run_id}", url=llm_gateway.URL,
+                                 trace_dir=Path(trace_dir), upstream=upstream)
+        gateways["started"].append(gw)
+        return gw
+
+    monkeypatch.setattr(llm_gateway, "ensure_gateway", ensure_gateway)
+    monkeypatch.setattr(llm_gateway, "stop_gateway", lambda gw=None, **kw: gateways["stopped"].append(kw.get("network")))
+    monkeypatch.setattr(llm_gateway, "prune_stale_networks", lambda: [])
     monkeypatch.setattr(docker, "run", lambda *a, **k: pytest.fail("docker.run must not be called"))
     monkeypatch.setattr(runner, "git_commit", lambda: "deadbeef")
     FakeBackend.builds = 0
@@ -189,9 +201,9 @@ def env(tmp_path, monkeypatch):
             "cache.dir": str(tmp_path / "cache"),
         }
         cli.update(overrides)
-        return load_config(None, None, cli, environ={})
+        return load_config(None, None, cli, environ={"AGENT_API_BASE": "http://localhost:11434"})
 
-    ns = types.SimpleNamespace(tmp=tmp_path, input=src, suites=suites, steps=fake, make=make)
+    ns = types.SimpleNamespace(tmp=tmp_path, input=src, suites=suites, steps=fake, make=make, gateways=gateways)
     ns.gen = lambda: gen_holder["gen"]
     return ns
 
@@ -224,6 +236,23 @@ def test_infer_language(tmp_path):
     assert runner.infer_language(cdir) == "c"
     assert runner.infer_language(rdir) == "rust"
     assert runner.infer_language(empty) == ""
+    (tmp_path / "p.py").write_text("")
+    assert runner.infer_language(tmp_path / "p.py") == "python"
+    pdir = tmp_path / "pd"
+    pdir.mkdir()
+    (pdir / "m.py").write_text("")
+    assert runner.infer_language(pdir) == "python"
+    (pdir / "ext.c").write_text("")  # a C extension next to Python: C wins, set depth.language to override
+    assert runner.infer_language(pdir) == "c"
+
+
+def test_program_name_and_language_names(tmp_path):
+    from src.project import Project
+
+    assert runner.program_name(Project(tmp_path / "original", "python", "py_multi", ("toy.py", "util.py"))) == "toy"
+    assert runner.program_name(Project(tmp_path / "original", "python", "py_single", ("pkg/cli.py",))) == "cli"
+    assert runner.program_name(Project(tmp_path / "prog", "c", "c_single", ("a.c",))) == "prog"
+    assert runner.LANGUAGE_NAMES == {"c": "C", "rust": "Rust", "python": "Python"}
 
 
 def test_session_summary_and_normalized_code():
@@ -284,10 +313,10 @@ def test_prepare_relative_output_dir_is_under_repo(env, monkeypatch):
 
 
 def test_missing_image_is_reported_by_run_depth(env, monkeypatch, capsys):
-    def missing(tag):
+    def missing(tag, *a, **k):
         raise docker.DockerError(f"image {tag} not found")
 
-    monkeypatch.setattr(docker, "require_image", missing)
+    monkeypatch.setattr(docker, "resolve_image", missing)
     assert runner.run_depth(env.make()) == 2
     assert "image agent-c:latest not found" in capsys.readouterr().err
 
@@ -745,3 +774,32 @@ def test_two_runs_in_the_same_second_get_distinct_dirs(env, monkeypatch):
     a.prepare()
     b.prepare()
     assert a.run_dir != b.run_dir
+
+
+# ---------------------------------------------------------------- LLM gateway
+def test_sessions_get_the_run_gateway_and_it_is_stopped(env):
+    run = DepthRun(env.make())
+    assert run.run() == 0
+    (gw,) = env.gateways["started"]
+    assert gw.upstream == "http://host.docker.internal:11434"
+    assert gw.trace_dir == run.run_dir / "pipeline" / "llm-trace"
+    requests = env.gen().requests
+    assert requests and all(r["llm_gateway"] == {"network": gw.network, "url": "http://llm:11434"} for r in requests)
+    assert env.gateways["stopped"] == [gw.network]
+
+
+def test_gateway_is_stopped_when_a_session_raises(env, monkeypatch):
+    run = DepthRun(env.make())
+
+    def boom(selection):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run, "_run_sessions", boom)
+    with pytest.raises(KeyboardInterrupt):
+        run.run()
+    assert len(env.gateways["stopped"]) == 1 and run.gateway is None
+
+
+def test_dry_run_starts_no_gateway(env):
+    assert DepthRun(env.make()).run(dry_run=True) == 0
+    assert env.gateways["started"] == []

@@ -197,7 +197,7 @@ def cmd_run() -> int:
         plan_path = Path("/src/session/plan.md")
         plan = plan_path.read_text() if plan_path.is_file() else "(the planner produced no plan)"
         (OUT / "plan.md").write_text(plan)
-        append_record(run_role(session, "worker", "worker", render("worker_with_plan.md", task=task, plan=plan)))
+        append_record(run_role(session, "worker", "worker", render("worker_with_plan.md", task=task, plan=plan, **v)))
     elif topology == "orchestrator":
         v = session["prompt_vars"]
         append_record(run_role(session, "orchestrator", "orchestrator", render("orchestrator.md", task=task, **v)))

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse, urlunparse
@@ -32,7 +33,7 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
 def function_file_name(target: Mapping[str, Any]) -> str:
     stem = re.sub(r"[^A-Za-z0-9_]+", "_", target["name"]).strip("_") or "function"
-    return f"{stem}.{'rs' if target['language'] == 'rust' else 'c'}"
+    return f"{stem}.{ {'rust': 'rs', 'python': 'py'}.get(target['language'], 'c')}"
 
 
 def llm_cache_mounts(settings: Mapping[str, Any] | None, cache_dir: Path | str | None) -> list[docker.Mount]:
@@ -48,26 +49,31 @@ def is_host_local(api_base: str | None) -> bool:
     return bool(api_base) and urlparse(api_base).hostname in LOCAL_HOSTS
 
 
-def agent_network(mode: str, api_bases: list[str | None]) -> tuple[str, dict[str, str]]:
-    """Pick the agent container's network and any endpoint rewrites.
+def agent_network(mode: str, api_bases: list[str | None],
+                  gateway: Mapping[str, str] | None = None) -> tuple[str, dict[str | None, str], list[str]]:
+    """Pick the agent container's network, endpoint rewrites and extra docker args.
 
-    auto:   host networking iff some endpoint is host-local (e.g. Ollama on
-            127.0.0.1), otherwise bridge.
-    host:   always host networking.
-    bridge: bridge networking; host-local endpoints are rewritten to
-            host.docker.internal (the service must listen beyond 127.0.0.1).
+    isolated (auto is an alias): the run's internal network
+            (src/sandbox/llm_gateway.py); every role's endpoint becomes the
+            gateway URL (http://llm:11434). No internet, no host access.
+    bridge: explicit opt-in, warns: bridge networking (internet access);
+            host-local endpoints are rewritten to host.docker.internal.
+    Host networking is not supported.
     """
-    local = any(is_host_local(b) for b in api_bases)
-    if mode == "auto":
-        mode = "host" if local else "bridge"
-    rewrites: dict[str, str] = {}
+    if mode in ("auto", "isolated"):
+        if not gateway:
+            raise ValueError("isolated agent network: no LLM gateway is running for this run")
+        return gateway["network"], {base: gateway["url"] for base in api_bases}, []
     if mode == "bridge":
+        print("warning: docker.agent_network = \"bridge\": the agent container has internet access", file=sys.stderr)
+        rewrites: dict[str | None, str] = {}
         for base in api_bases:
             if is_host_local(base):
                 parsed = urlparse(base)
                 netloc = "host.docker.internal" + (f":{parsed.port}" if parsed.port else "")
                 rewrites[base] = urlunparse(parsed._replace(netloc=netloc))
-    return mode, rewrites
+        return "bridge", rewrites, (["--add-host", "host.docker.internal:host-gateway"] if rewrites else [])
+    raise ValueError(f"unsupported docker.agent_network {mode!r} (use isolated or bridge)")
 
 
 class MiniSweAgentGenerator:
@@ -95,7 +101,14 @@ class MiniSweAgentGenerator:
 
         topology = cfg["agent"]["topology"]
         roles = required_roles(topology)
-        network, rewrites = agent_network(cfg["docker"].get("agent_network", "auto"), [cfg["models"][r]["api_base"] for r in roles])
+        # A replay or mock session needs no model endpoint: it runs offline.
+        offline = request.get("mock_outputs") is not None or (request.get("llm_cache") or {}).get("mode") == "replay"
+        if offline:
+            network, rewrites, extra_args = "none", {}, []
+        else:
+            network, rewrites, extra_args = agent_network(cfg["docker"].get("agent_network", "isolated"),
+                                                          [cfg["models"][r]["api_base"] for r in roles],
+                                                          request.get("llm_gateway"))
         models, env = {}, {}
         for role in roles:
             spec = cfg["models"][role]
@@ -149,10 +162,9 @@ class MiniSweAgentGenerator:
             ],
             env=env,
             workdir="/src/edit",
-            # A replay needs no model endpoint: run it offline.
-            network="none" if request.get("mock_outputs") is not None or (request.get("llm_cache") or {}).get("mode") == "replay" else network,
+            network=network,
             limits=docker.Limits.from_config(cfg["docker"]),
-            extra_args=["--add-host", "host.docker.internal:host-gateway"] if rewrites else [],
+            extra_args=extra_args,
         )
         result = docker.run(spec, timeout=timeout + 300)
         (out / "container.log").write_text(result.stdout + "\n--- stderr ---\n" + result.stderr)

@@ -3,6 +3,7 @@
     python3 -m src.incontainer.callgraph svf   --project P --out O [--source a.c ...] [--flag -I...]
     python3 -m src.incontainer.callgraph mir   --project P --out O [--source src/main.rs]
     python3 -m src.incontainer.callgraph rupta --project P --out O [--source src/main.rs]
+    python3 -m src.incontainer.callgraph pyast --project P --out O --source entry.py [--source mod.py ...]
 
 Writes <O>/graph.json (the backend's finalized semantic graph) and
 <O>/status.json. Only the repository's existing analyzers are used.
@@ -22,6 +23,18 @@ from pathlib import Path
 
 def write(out: Path, name: str, data) -> None:
     (out / name).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def run_pyast(args) -> dict:
+    from src.analyzers.py_callgraph import build
+    from src.incontainer.py_lang import PyLangError
+
+    if not args.source:
+        raise SystemExit("pyast needs --source (the entry script first)")
+    try:
+        return build(Path(args.project), args.source)
+    except PyLangError as exc:
+        raise SystemExit(f"cannot parse the program: {exc}") from exc
 
 
 def run_svf(args) -> dict:
@@ -132,7 +145,7 @@ def _rupta_entry(raw: dict) -> str:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("backend", choices=("svf", "mir", "rupta"))
+    parser.add_argument("backend", choices=("svf", "mir", "rupta", "pyast"))
     parser.add_argument("--project", required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--source", action="append", default=[])
@@ -142,7 +155,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     try:
-        graph = {"svf": run_svf, "mir": run_mir, "rupta": run_rupta}[args.backend](args)
+        graph = {"svf": run_svf, "mir": run_mir, "rupta": run_rupta, "pyast": run_pyast}[args.backend](args)
     except SystemExit as exc:
         write(args.out, "status.json", {"ok": False, "error": str(exc)})
         print(exc, file=sys.stderr)

@@ -36,7 +36,8 @@ from src.cache import code_hash, digest, llm_settings, step_cache, tree_hash
 from src.config import redacted
 from src.model import CallGraph, CGFunction, StopReason
 from src.project import Project, copy_tree, discover, make_working_copy
-from src.sandbox import docker, steps
+from src.output import lean
+from src.sandbox import docker, llm_gateway, steps
 
 
 _print_lock = threading.Lock()
@@ -54,12 +55,24 @@ def write_json(path: Path, data: Any) -> None:
 
 def infer_language(input_path: Path) -> str:
     if input_path.is_file():
-        return {".c": "c", ".rs": "rust"}.get(input_path.suffix, "")
+        return {".c": "c", ".rs": "rust", ".py": "python"}.get(input_path.suffix, "")
     if (input_path / "Cargo.toml").is_file() or list(input_path.rglob("*.rs")):
         return "rust"
     if list(input_path.rglob("*.c")):
         return "c"
+    if list(input_path.rglob("*.py")):
+        return "python"
     return ""
+
+
+LANGUAGE_NAMES = {"c": "C", "rust": "Rust", "python": "Python"}
+
+
+def program_name(project: Project) -> str:
+    """Name of the built program: a Python entry script's stem (its launcher), else the directory."""
+    if project.language == "python":
+        return Path(project.sources[0]).stem
+    return project.root.name
 
 
 def git_commit() -> str | None:
@@ -75,7 +88,7 @@ def build_context(project: Project, config: Mapping[str, Any]) -> dict[str, Any]
         "sources": list(project.sources),
         "crate_root": project.sources[0] if project.language == "rust" else None,
         "crate_name": project.crate_name,
-        "program_name": project.root.name,
+        "program_name": program_name(project),
         "flags": list(config["build"].get("flags", [])),
         "build_cmd": config["build"].get("cmd"),
         "allow": dict(config["edit"]),
@@ -104,9 +117,10 @@ class DepthRun:
         self.config = config
         self.mock_outputs = mock_outputs  # tests only: {function_key: [ {role: [outputs]} per loop ]}
         self.cache = step_cache(config)
+        self.gateway: dict[str, str] | None = None  # {"network", "url"} of this run's LLM gateway
 
     # ------------------------------------------------------------------ setup
-    def prepare(self) -> None:
+    def prepare(self, dry_run: bool = False) -> None:
         cfg = self.config
         dcfg = cfg["depth"]
         if not dcfg["input"]:
@@ -117,7 +131,7 @@ class DepthRun:
         if not self.input.exists():
             raise SystemExit(f"pipeline: input not found: {self.input}")
         language = dcfg["language"] or infer_language(self.input)
-        if language not in ("c", "rust"):
+        if language not in LANGUAGE_NAMES:
             raise SystemExit("pipeline: cannot infer language; set depth.language")
         dcfg["language"] = language
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -139,7 +153,8 @@ class DepthRun:
         self.project = discover(self.original, language)
         self.context = build_context(self.project, cfg)
         self.image = cfg["docker"][f"{language}_image"]
-        self.image_id = docker.require_image(self.image)
+        self.image_id = docker.resolve_image(self.image, bool(cfg["docker"].get("auto_build", False)), dry_run=dry_run,
+                                             log_path=self.run_dir / "pipeline" / f"docker-build-{self.image.split(':')[0]}.log")
         self.visible = self._suite_path("visible_suite")
         self.hidden = self._suite_path("hidden_suite")
         self.original_hash = tree_hash(self.original)
@@ -284,7 +299,7 @@ class DepthRun:
         stop = StopReason.LOOP_LIMIT
         prompt_vars = {
             "language": self.project.language,
-            "language_name": "C" if self.project.language == "c" else "Rust",
+            "language_name": LANGUAGE_NAMES[self.project.language],
             "target_name": target["name"],
             "target_file": target["file"],
             "target_line": target["line"],
@@ -308,6 +323,7 @@ class DepthRun:
                 "mock_outputs": mock[loop] if mock and loop < len(mock) else ({} if mock is not None else None),
                 "llm_cache": llm_settings(cfg, ["depth", self.original_hash, self.key_for(fn), loop, cfg["agent"]["topology"], tag]),
                 "cache_dir": self.cache.root,
+                "llm_gateway": self.gateway,
             }
             log(f"    [{index}] attempt {loop}: agent session ({cfg['agent']['topology']})")
             session = generator.run_session(request)
@@ -404,7 +420,7 @@ class DepthRun:
 
     # ------------------------------------------------------------------ main
     def run(self, dry_run: bool = False) -> int:
-        self.prepare()
+        self.prepare(dry_run=dry_run)
         if not dry_run:
             self.baseline()
         graph = self.callgraph()
@@ -413,6 +429,15 @@ class DepthRun:
         if dry_run:
             log("dry run: stopping after selection")
             return 0
+        trace_dir = self.run_dir / "pipeline" / "llm-trace"
+        with llm_gateway.gateway_for_run(self.config, trace_dir, mock=self.mock_outputs is not None) as gateway:
+            self.gateway = gateway.for_agents() if gateway else None
+            try:
+                return self._run_sessions(selection)
+            finally:
+                self.gateway = None
+
+    def _run_sessions(self, selection: list[CGFunction]) -> int:
         accumulation = self.config["depth"]["accumulation"]
         parallel = max(1, int(self.config["depth"].get("parallel", 1)))
         total = len(selection)
@@ -509,8 +534,13 @@ def print_selection(graph, selection: list[CGFunction]) -> None:
 
 
 def run_depth(config: dict[str, Any], dry_run: bool = False) -> int:
+    run = DepthRun(config)
     try:
-        return DepthRun(config).run(dry_run=dry_run)
+        status = run.run(dry_run=dry_run)
     except docker.DockerError as exc:
         print(f"pipeline: {exc}", file=sys.stderr)
         return 2
+    # Only a finished, non-dry run is pruned (the gateway is already stopped here).
+    if status == 0 and not dry_run and config.get("output", {}).get("keep") == "lean":
+        lean.report(run.run_dir, lean.prune_depth_output(run.run_dir))
+    return status

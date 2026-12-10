@@ -1,7 +1,7 @@
 """Uniform language adapter + CLI used inside the images.
 
 A *context* (JSON) describes the program:
-  {"language": "c"|"rust", "sources": [...], "crate_root": str|null,
+  {"language": "c"|"rust"|"python", "sources": [...], "crate_root": str|null,
    "crate_name": str|null, "flags": [...], "build_cmd": str|null,
    "allow": {...}}
 
@@ -28,6 +28,12 @@ def _rs():
     from src.incontainer import rs_lang
 
     return rs_lang
+
+
+def _py():
+    from src.incontainer import py_lang
+
+    return py_lang
 
 
 def describe_c(project: Path, fn) -> dict[str, Any]:
@@ -62,6 +68,8 @@ def list_functions(project: Path, ctx: dict[str, Any]) -> list[dict[str, Any]]:
     if ctx["language"] == "c":
         c = _c()
         return [describe_c(project, fn) for fn in c.list_definitions(project, ctx["sources"], ctx.get("flags", []))]
+    if ctx["language"] == "python":
+        return _py().list_functions(project, ctx["sources"])
     return _rs().list_functions(project, ctx["crate_root"], ctx["crate_name"])
 
 
@@ -73,6 +81,8 @@ def locate(project: Path, ctx: dict[str, Any], key: str) -> dict[str, Any]:
         file, _, name = key.rpartition("::")
         fn = _c().locate(project, ctx["sources"], ctx.get("flags", []), name, file or None)
         return describe_c(project, fn)
+    if ctx["language"] == "python":
+        return _py().locate(project, ctx["sources"], key)
     return _rs().locate(project, ctx["crate_root"], ctx["crate_name"], key)
 
 
@@ -83,6 +93,8 @@ def splice(project: Path, ctx: dict[str, Any], target: dict[str, Any], edited: s
     allow = ctx.get("allow", {})
     if ctx["language"] == "c":
         return _c().splice(project, ctx["sources"], ctx.get("flags", []), target, edited, allow)
+    if ctx["language"] == "python":
+        return _py().splice(project, ctx["sources"], target, edited, allow)
     return _rs().splice(project, ctx["crate_root"], ctx["crate_name"], target, edited, allow)
 
 

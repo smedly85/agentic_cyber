@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -50,9 +51,28 @@ def build_command(project: Path, ctx: dict[str, Any]) -> list[str] | str:
             return ["make"]
         stem = Path(ctx["sources"][0]).stem if len(ctx["sources"]) == 1 else ctx.get("program_name") or project.name
         return ["clang", "-std=gnu11", "-O0", "-g", *ctx.get("flags", []), *ctx["sources"], "-o", stem]
+    if ctx["language"] == "python":
+        return python_build_command(ctx)
     if (project / "Cargo.toml").is_file():
         return ["cargo", "build", "--offline", "--quiet"]
     return ["rustc", "-g", "--edition=2021", ctx["crate_root"], "-o", ctx["crate_name"]]
+
+
+def python_build_command(ctx: dict[str, Any]) -> str:
+    """Byte-compile every source, then write the launcher <program_name> that runs the entry script.
+
+    Suites run an executable in the project directory (as for C), so the launcher is
+    what they find; it is a POSIX sh script calling the image's python3.
+    """
+    entry = ctx["sources"][0]
+    program = ctx.get("program_name") or Path(entry).stem
+    launcher = f'#!/bin/sh\nexec python3 "$(dirname "$0")/{entry}" "$@"\n'
+    q = shlex.quote
+    return (
+        f"python3 -m py_compile {' '.join(q(s) for s in ctx['sources'])}"
+        f" && if [ -d {q(program)} ]; then echo 'cannot write launcher {program}: a directory has that name (set build.cmd)' >&2; exit 1; fi"
+        f" && printf %s {q(launcher)} > {q(program)} && chmod +x {q(program)}"
+    )
 
 
 def run_build(project: Path, ctx: dict[str, Any], timeout: float) -> dict[str, Any]:

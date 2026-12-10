@@ -274,6 +274,44 @@ def test_main_session_defaults_and_log(setup, tmp_path, monkeypatch, capsys):
 # ---------------------------------------------------------------- real toolchain (optional)
 
 
+def test_build_command_python_compiles_and_writes_launcher():
+    cmd = run_tests.build_command(Path("."), {"language": "python", "sources": ["toy.py", "util.py"], "program_name": "toy"})
+    assert cmd.startswith("python3 -m py_compile toy.py util.py && ")
+    assert '> toy && chmod +x toy' in cmd and 'exec python3 "$(dirname "$0")/toy.py" "$@"' in cmd
+    assert run_tests.build_command(Path("."), {"language": "python", "sources": ["a.py"], "build_cmd": "make"}) == "make"
+
+
+def test_python_launcher_refuses_a_directory_with_its_name(tmp_path):
+    (tmp_path / "toy.py").write_text("print(1)\n")
+    (tmp_path / "toy").mkdir()
+    build = run_tests.run_build(tmp_path, {"language": "python", "sources": ["toy.py"], "program_name": "toy"}, 60)
+    assert not build["ok"] and "a directory has that name" in build["output_tail"]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="the toy suites need python3 >= 3.10 on PATH")
+def test_real_py_toy_pass_and_fail(tmp_path, monkeypatch):
+    import tempfile
+
+    real_mkdtemp = tempfile.mkdtemp
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": real_mkdtemp(prefix=prefix, dir=tmp_path))
+    proj = tmp_path / "py_toy"
+    shutil.copytree(FIXTURES / "py_toy", proj)
+    ctx = {"language": "python", "sources": ["toy.py", "util.py"], "program_name": "toy"}
+    suite = FIXTURES / "suites" / "toy-visible"
+    from src.incontainer import py_lang
+
+    target = py_lang.locate(proj, ctx["sources"], "util.py::negate")
+    good = run_tests.evaluate(proj, ctx, suite, target, "def negate(value):\n    return 0 - value\n", build_timeout=60, suite_timeout=60)
+    assert good["ok"], good["summary"]
+    bad = run_tests.evaluate(proj, ctx, suite, target, "def negate(value):\n    return value\n", build_timeout=60, suite_timeout=60)
+    assert bad["stage"] == "tests" and "FAIL negate" in bad["summary"]
+    broken = run_tests.evaluate(proj, ctx, suite, target, "def negate(value):\n    return value +\n", build_timeout=60, suite_timeout=60)
+    assert broken["stage"] == "build" and "syntax error" in broken["summary"]
+    method = py_lang.locate(proj, ctx["sources"], "toy.py::Accumulator.add")
+    ok = run_tests.evaluate(proj, ctx, suite, method, "    def add(self, value):\n        self.total = self.total + value\n", build_timeout=60, suite_timeout=60)
+    assert ok["ok"], ok["summary"]
+
+
 @pytest.mark.skipif(shutil.which("clang") is None or shutil.which("make") is None, reason="clang/make not installed")
 def test_real_c_toy_pass_and_fail(tmp_path, monkeypatch):
     import tempfile

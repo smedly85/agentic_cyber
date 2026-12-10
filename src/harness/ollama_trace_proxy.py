@@ -5,6 +5,14 @@ The proxy deliberately has no model-specific behavior: it forwards request
 bytes once, streams response bytes as they arrive, and records only request
 metadata plus the terminal Ollama response fields.  Raw prompts are retained
 only in the explicitly supplied trace directory.
+
+Used two ways:
+  * by src/harness/run_experiment.sh on loopback (every path forwarded), and
+  * as the pipeline's LLM gateway container (src/sandbox/llm_gateway.py):
+    --listen-host 0.0.0.0, a non-loopback --upstream named by
+    --allow-upstream-host, and --allow-path for each permitted API path. Any
+    other path is answered 403 and never forwarded, so an agent cannot pull,
+    push, create, copy or delete models.
 """
 
 from __future__ import annotations
@@ -211,14 +219,17 @@ class OllamaTraceServer(ThreadingHTTPServer):
     def server_bind(self) -> None:
         # HTTPServer.server_bind() calls socket.getfqdn(host), which can block
         # indefinitely when loopback reverse/FQDN resolution is broken. This
-        # proxy binds only to an explicit loopback address and needs no FQDN.
+        # proxy binds to an explicit address and needs no FQDN.
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = host
         self.server_port = port
 
-    def __init__(self, address: tuple[str, int], upstream: str, store: TraceStore):
+    def __init__(self, address: tuple[str, int], upstream: str, store: TraceStore,
+                 allowed_paths: frozenset[str] | set[str] | None = None):
         super().__init__(address, OllamaTraceHandler)
+        # Empty/None: forward every path (run_experiment.sh's loopback use).
+        self.allowed_paths = frozenset(allowed_paths or ())
         parsed = urlsplit(upstream)
         self.upstream_host = parsed.hostname or ""
         self.upstream_port = parsed.port or 80
@@ -297,6 +308,11 @@ class OllamaTraceHandler(BaseHTTPRequestHandler):
             body = self._read_request_body()
         except (ValueError, OSError) as error:
             self._send_proxy_error(request_id, 400, str(error))
+            return
+
+        request_path = urlsplit(self.path).path
+        if self.server.allowed_paths and request_path not in self.server.allowed_paths:
+            self._send_proxy_error(request_id, 403, f"path not allowed: {request_path}")
             return
 
         raw_path = self.server.store.write_raw_request(request_id, body)
@@ -423,6 +439,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--trace-dir", type=Path, required=True)
     parser.add_argument("--allowed-root", type=Path, required=True)
     parser.add_argument("--ready-file", type=Path, required=True)
+    parser.add_argument("--allow-path", action="append", default=[],
+                        help="forward only these request paths (repeatable); others get 403")
+    parser.add_argument("--listen-host", default="127.0.0.1")
+    parser.add_argument("--listen-port", type=int, default=0)
+    parser.add_argument("--allow-upstream-host", action="append", default=[],
+                        help="permit this non-loopback upstream host (repeatable)")
     return parser.parse_args(argv)
 
 
@@ -431,18 +453,20 @@ def main(argv: list[str] | None = None) -> int:
     upstream = urlsplit(args.upstream)
     if (
         upstream.scheme != "http"
-        or upstream.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or upstream.hostname not in {"127.0.0.1", "localhost", "::1", *args.allow_upstream_host}
         or upstream.path not in {"", "/"}
         or upstream.query
         or upstream.fragment
     ):
         raise SystemExit(
-            "--upstream must be an HTTP loopback root such as http://127.0.0.1:11434"
+            "--upstream must be an HTTP loopback root such as http://127.0.0.1:11434 "
+            "(or a host named by --allow-upstream-host)"
         )
 
     trace_dir = contained_trace_dir(args.trace_dir, args.allowed_root)
     store = TraceStore(trace_dir)
-    server = OllamaTraceServer(("127.0.0.1", 0), args.upstream.rstrip("/"), store)
+    server = OllamaTraceServer((args.listen_host, args.listen_port), args.upstream.rstrip("/"), store,
+                               allowed_paths=set(args.allow_path))
     ready_file = args.ready_file.resolve(strict=False)
     try:
         ready_file.relative_to(args.allowed_root.resolve(strict=True))

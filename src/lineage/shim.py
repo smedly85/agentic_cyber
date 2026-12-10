@@ -200,7 +200,16 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
 
     roles = required_roles(config["topology"])
     mock = config.get("mock_outputs") is not None
-    network, rewrites = agent_network(config.get("agent_network", "auto"), [config["models"][r].get("api_base") for r in roles])
+    if mock or replay:
+        network, rewrites, extra_args = "none", {}, []
+    else:
+        try:
+            network, rewrites, extra_args = agent_network(config.get("agent_network", "isolated"),
+                                                          [config["models"][r].get("api_base") for r in roles],
+                                                          config.get("llm_gateway"))
+        except ValueError as exc:
+            print(f"shim: {exc}", file=sys.stderr)
+            return 1
     for role in roles:
         base = session["models"][role]["api_base"]
         session["models"][role]["api_base"] = rewrites.get(base, base)
@@ -226,10 +235,10 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
         ],
         env=env,
         workdir="/work",
-        network="none" if mock or replay else network,
+        network=network,
         limits=docker.Limits.from_config(config.get("limits", {})),
         name=name,
-        extra_args=["--add-host", "host.docker.internal:host-gateway"] if rewrites else [],
+        extra_args=extra_args,
     )
 
     terminated: list[int] = []
