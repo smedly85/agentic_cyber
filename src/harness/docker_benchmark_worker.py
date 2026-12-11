@@ -253,7 +253,15 @@ def sandboxed_executor(engine, utility, binary, language='c', case_env=()):
             env = kwargs.get('env') or {}
             # Only deterministic case environment; no controller/Docker secrets.
             kwargs['env'] = {k: v for k, v in env.items() if k in child_env}
-            kwargs['env'].update(HOME=str(cwd), PATH='/nonexistent', TZ='UTC')
+            # HOME is an empty child-owned directory outside the case tree, not
+            # the case directory: under Rosetta emulation the runtime writes
+            # $HOME/.cache/rosetta, which would otherwise show up in every
+            # observed tree. No utility in scope reads HOME, so natively this
+            # changes nothing a case can observe.
+            self.home = Path(tempfile.mkdtemp(prefix='candidate-home-'))
+            os.chown(self.home, CHILD_UID, CHILD_GID)
+            self.home.chmod(0o700)
+            kwargs['env'].update(HOME=str(self.home), PATH='/nonexistent', TZ='UTC')
             if language == 'py':
                 kwargs['env']['LD_LIBRARY_PATH'] = '/usr/local/lib'
             kwargs['cwd'] = str(cwd)
@@ -302,6 +310,7 @@ def sandboxed_executor(engine, utility, binary, language='c', case_env=()):
                 os.killpg(self.proc.pid, 9)
             except ProcessLookupError:
                 pass
+            shutil.rmtree(self.home, ignore_errors=True)
             output = list(result)
             for index, stream in enumerate(('stdout', 'stderr')):
                 if stream in self.captures:
