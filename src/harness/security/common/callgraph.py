@@ -145,7 +145,7 @@ def _regex_callback_uses(body: str) -> list[dict[str, str]]:
 
 
 def _tree_sitter_definitions(data: bytes, source_file: str) -> list[dict[str, Any]]:
-    from scripts.analysis.diversity_validation import _call_name, iter_nodes, parse_source
+    from analysis.diversity_validation import _call_name, iter_nodes, parse_source
 
     parsed = parse_source(data)
     definitions: list[dict[str, Any]] = []

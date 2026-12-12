@@ -290,16 +290,25 @@ def resolve_stage_paths(
 
     So every location is rebuilt here from `--lineage-root` (which `load_run`
     resolved into `_dir`), the stage's own `checkpoint_id`, and the layout
-    `run_lineage_experiment.sh` writes:
+    `run_lineage_experiment.sh` writes. Since lineage schema 4 a stage's files
+    sit directly in its checkpoint directory:
 
-        <lineage_dir>/<checkpoint_id>/temp-<slug>/attempt-NNN/candidate/<basename>
+        <lineage_dir>/<checkpoint_id>/candidate/<basename>
+        <lineage_dir>/<checkpoint_id>/experiment.json
         <lineage_dir>/<checkpoint_id>/test-bundle
 
-    The temperature slug and attempt number are found by globbing rather than by
-    editing the recorded string, because the recorded string is exactly what
-    cannot be trusted. A stage that does not resolve to exactly one attempt
-    directory is an error: picking one of several would silently attribute a
-    measurement to whichever the filesystem happened to list first.
+    Runs written before that nest the stage's files one level per removed
+    sweep dimension, and are still read:
+
+        <lineage_dir>/<checkpoint_id>/temp-<slug>/attempt-NNN/candidate/<basename>
+        <lineage_dir>/<checkpoint_id>/temp-<slug>/experiment.json
+
+    In that legacy layout the temperature slug and attempt number are found by
+    globbing rather than by editing the recorded string, because the recorded
+    string is exactly what cannot be trusted. A legacy stage that does not
+    resolve to exactly one attempt directory is an error: picking one of
+    several would silently attribute a measurement to whichever the filesystem
+    happened to list first.
     """
     checkpoint_id = stage.get("checkpoint_id")
     if checkpoint_id is None:
@@ -311,19 +320,31 @@ def resolve_stage_paths(
     attempts = sorted(
         path for path in stage_dir.glob("temp-*/attempt-*") if path.is_dir()
     )
-    if not attempts:
-        raise LineageError(
-            f"no temp-*/attempt-* directory under {stage_dir}; the stage's "
-            "files are not present under --lineage-root"
-        )
-    if len(attempts) > 1:
-        raise LineageError(
-            f"{len(attempts)} temp-*/attempt-* directories under {stage_dir} "
-            f"({', '.join(path.name for path in attempts)}); a stage must have "
-            "exactly one, and guessing which one produced the recorded "
-            "candidate would be a fabricated measurement"
-        )
-    attempt_dir = attempts[0]
+    if (stage_dir / "metadata.json").is_file():
+        if attempts:
+            raise LineageError(
+                f"{stage_dir} holds both a flat stage (metadata.json) and "
+                f"{len(attempts)} temp-*/attempt-* directories; which one "
+                "produced the recorded candidate cannot be told"
+            )
+        attempt_dir = stage_dir
+        experiment_json = stage_dir / "experiment.json"
+    else:
+        if not attempts:
+            raise LineageError(
+                f"neither metadata.json nor a temp-*/attempt-* directory under "
+                f"{stage_dir}; the stage's files are not present under "
+                "--lineage-root"
+            )
+        if len(attempts) > 1:
+            raise LineageError(
+                f"{len(attempts)} temp-*/attempt-* directories under {stage_dir} "
+                f"({', '.join(path.name for path in attempts)}); a stage must "
+                "have exactly one, and guessing which one produced the "
+                "recorded candidate would be a fabricated measurement"
+            )
+        attempt_dir = attempts[0]
+        experiment_json = attempt_dir.parent / "experiment.json"
 
     basename = stage.get("candidate_source_basename")
     if not basename:
@@ -334,6 +355,7 @@ def resolve_stage_paths(
     return {
         "stage_dir": stage_dir,
         "attempt_dir": attempt_dir,
+        "experiment_json": experiment_json,
         "test_bundle_dir": stage_dir / "test-bundle",
         "candidate": attempt_dir / "candidate" / str(basename),
     }
@@ -1557,16 +1579,15 @@ def materialize_view(
         attempt_source = located["attempt_dir"]
 
         # The judge call is on the stage record; the build command is not, and
-        # lives in the per-checkpoint experiment.json the stage run wrote
-        # alongside its attempt. Located from the same resolved attempt
-        # directory as everything else, so there is one way to find a stage's
-        # files rather than two that can disagree. A checkpoint that recorded
+        # lives in the per-checkpoint experiment.json the stage run wrote.
+        # Located by resolve_stage_paths like everything else, so there is one
+        # way to find a stage's files rather than two that can disagree. A checkpoint that recorded
         # no experiment.json contributes nothing rather than failing: this
         # function is on the diversity path, which does not need either value.
         recorded_judge = stage.get("feature_test_command")
         if recorded_judge is not None:
             feature_test_commands.add(str(recorded_judge))
-        stage_experiment = attempt_source.parent / "experiment.json"
+        stage_experiment = located["experiment_json"]
         if stage_experiment.is_file():
             recorded_build = read_json(stage_experiment).get("build_command")
             if recorded_build is not None:

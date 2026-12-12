@@ -209,17 +209,23 @@ def test_candidate_runs_in_place_on_its_whole_case_directory(temp, sandboxed):
     # No chroot and no move: the child runs on the case directory itself, and
     # exactly that directory (and nothing else) was given to it.
     assert kwargs["cwd"] == str(root / "sub")
-    assert sorted(seen["owned"]) == sorted(map(str, (root, root / "sub", root / "copse")))
+    # The case tree, plus the candidate's private HOME: an empty directory
+    # outside the case tree, so nothing a runtime writes under $HOME (Rosetta's
+    # .cache/rosetta) can appear in an observed tree.
+    home = Path(kwargs["env"]["HOME"])
+    assert home.name.startswith("candidate-home-") and root not in home.parents
+    assert sorted(seen["owned"]) == sorted(map(str, (root, root / "sub", root / "copse", home)))
     assert kwargs["close_fds"] is True and kwargs["start_new_session"] is True
     assert kwargs["executable"] == str(executable)
     assert kwargs["stdin"] == worker.subprocess.DEVNULL  # never the request channel
     assert seen["argv"] == ["mkdir", "-p", "../copse/oak"]
     assert kwargs["env"]["TERM"] == "dumb" and kwargs["env"]["LC_ALL"] == "C"
     assert "SECRET_TOKEN" not in kwargs["env"] and "LD_PRELOAD" not in kwargs["env"]
-    assert kwargs["env"]["PATH"] == "/nonexistent" and kwargs["env"]["HOME"] == str(root / "sub")
+    assert kwargs["env"]["PATH"] == "/nonexistent" and home.is_dir()
     assert callable(kwargs["preexec_fn"])
     proc.communicate()
     assert root.is_dir() and sorted(p.name for p in root.iterdir()) == ["copse", "sub"]
+    assert not home.exists()  # removed once the candidate has finished
 
 
 def test_candidate_refuses_a_working_directory_outside_any_case(temp, sandboxed):

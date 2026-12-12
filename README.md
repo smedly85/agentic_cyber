@@ -230,8 +230,13 @@ outputs therefore keep the familiar layout, and `src/harness/analyze_lineages.py
 
 Lineage mode adds:
 - `<output-dir>/pipeline/invocation-*.json` and `<output-dir>/pipeline/summary.json`;
-- `attempt-*/agent/session-NN/` per agent session (task, trajectories, `agents.jsonl`,
-  container log).
+- `lineage-NNN/<checkpoint>/agent/session-NN/` per agent session (task, trajectories,
+  `agents.jsonl`, container log): the first session plus one per repair loop.
+
+Each checkpoint's files sit directly in `lineage-NNN/<checkpoint>/` (`metadata.json`,
+the build/test logs, `public-validation-N.json`, `repair-prompt-N.md`, `candidate/`,
+`test-bundle/`, `experiment.json`, `prompt.md`). Runs written before 2026-12-11 nest them
+in `<checkpoint>/temp-<T>/attempt-001/`; the analysis still reads those.
 
 The build and judge steps need the linux-utilities benchmark images pinned in
 `coreutils/images.lock.json`. `LINUX_BENCHMARK_LOCK` selects another lock.

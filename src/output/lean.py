@@ -92,9 +92,17 @@ def report(root: Path, kept: tuple[int, int]) -> None:
 # ------------------------------------------------------------------ lineage mode
 
 def _stage_attempt(stage: dict[str, Any], lineage_dir: Path, output_dir: Path) -> Path | None:
+    """The directory holding a stage's metadata, logs and agent sessions.
+
+    Since lineage schema 4 that is the checkpoint directory itself; older runs
+    nest it in <checkpoint>/temp-<slug>/attempt-NNN/.
+    """
     attempt = _resolve(stage.get("attempt_dir"), output_dir, lineage_dir)
     if attempt is None:
-        candidates = sorted((lineage_dir / str(stage.get("checkpoint_id"))).glob("temp-*/attempt-*"))
+        stage_dir = lineage_dir / str(stage.get("checkpoint_id"))
+        if (stage_dir / "metadata.json").is_file():
+            return stage_dir
+        candidates = sorted(stage_dir.glob("temp-*/attempt-*"))
         attempt = candidates[-1] if candidates else None
     return attempt
 
@@ -130,7 +138,11 @@ def _lineage_keep(lineage_dir: Path, output_dir: Path, record: dict[str, Any]) -
             continue
         entry["visible"] = _counts(attempt / f"public-validation-{loop}.json")
         entry["hidden"] = _counts(attempt / "heldout-validation.json")
-        task = attempt.parent / "prompt.md"
+        # prompt.md sits beside the attempt's files (flat layout) or one level
+        # up, in temp-<slug>/ (legacy layout).
+        task = attempt / "prompt.md"
+        if not task.is_file():
+            task = attempt.parent / "prompt.md"
         if not task.is_file():
             task = _resolve(stage.get("prompt"), output_dir, lineage_dir)
         if task is not None and task.is_file():

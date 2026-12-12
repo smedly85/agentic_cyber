@@ -2,10 +2,10 @@
 
 src/harness/run_experiment.sh runs its generator as
 
-    cd <attempt>/workdir && env -i HOME=.. PATH=.. TMPDIR=.. GIT_CEILING_DIRECTORIES=.. \\
+    cd <checkpoint>/workdir && env -i HOME=.. PATH=.. TMPDIR=.. GIT_CEILING_DIRECTORIES=.. \\
         timeout --signal=TERM --kill-after=30 SECONDS \\
         "$GENERATOR_BIN" --architect ... --model M --editor-model E \\
-        --model-settings-file <attempt>/generator-model-settings.yml \\
+        --model-settings-file <checkpoint>/generator-model-settings.yml \\
         --message-file <prompt> --file <SOURCE_PATH> [--read <file>]... </dev/null
 
 `python -m src lineage` points GENERATOR_BIN at a generated wrapper that runs
@@ -25,9 +25,9 @@ capture, fingerprints) is unchanged. One invocation of this shim:
    produced no session record (an infrastructure failure).
 
 Sampling comes from the architect entry (`name == --model`) of the
-per-attempt model settings file, so the values the script fingerprints are the
+checkpoint's model settings file, so the values the script fingerprints are the
 values every agent role uses. Session artifacts (task, trajectories,
-agents.jsonl, container log) are kept under <attempt>/agent/session-NN/.
+agents.jsonl, container log) are kept under <checkpoint>/agent/session-NN/.
 """
 
 from __future__ import annotations
@@ -117,17 +117,24 @@ def changed_files(before: Path, after: Path) -> list[str]:
     return changed
 
 
-def session_scope(config: dict[str, Any], workdir: Path, session_name: str) -> dict[str, Any] | None:
+def session_scope(config: dict[str, Any], workdir: Path, session_name: str,
+                  sampling: dict[str, Any]) -> dict[str, Any] | None:
     """LLM cache settings for this session; the scope does not depend on the output dir.
 
-    workdir = <lineage root>/lineage-NNN/<checkpoint>/temp-<T>/attempt-NNN/workdir
+    workdir = <lineage root>/lineage-NNN/<checkpoint>/workdir
+
+    The sampling settings are part of the scope because sequence-matched cache
+    entries are keyed by the scope alone (src/incontainer/llm_cache.py): a
+    replay at another temperature must not find this one's responses. Before
+    the stage layout was flattened, the temperature reached the scope through a
+    temp-<T> directory name instead.
     """
     llm = config.get("llm_cache")
     if not llm:
         return None
-    attempt = workdir.parent
-    parts = ["lineage", config.get("utility"), attempt.parent.parent.parent.name, attempt.parent.parent.name,
-             attempt.parent.name, attempt.name, session_name, config["topology"]]
+    checkpoint = workdir.parent
+    parts = ["lineage", config.get("utility"), checkpoint.parent.name, checkpoint.name,
+             sampling, session_name, config["topology"]]
     return {"mode": llm["mode"], "match": llm["match"], "scope": digest("llm-scope", llm["namespace"], parts)}
 
 
@@ -191,7 +198,7 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
     shutil.copytree(workdir, snapshot, symlinks=True, ignore=IGNORED_COPY)
 
     session = build_session(config, args, workdir, message)
-    session["llm_cache"] = session_scope(config, workdir, sdir.name)
+    session["llm_cache"] = session_scope(config, workdir, sdir.name, session["sampling"])
     replay = (session["llm_cache"] or {}).get("mode") == "replay"
     (session_dir / "session.json").write_text(json.dumps(session, indent=2))
     for name, body in (("agent-build", AGENT_BUILD), ("agent-worker", AGENT_WORKER)):

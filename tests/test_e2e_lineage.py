@@ -38,13 +38,13 @@ def benchmark_images_present() -> bool:
 
 
 def shim_workdir(tmp_path: Path) -> Path:
-    attempt = tmp_path / "lineage-001" / "000" / "temp-0p0" / "attempt-001"
-    work = attempt / "workdir"
+    checkpoint = tmp_path / "lineage-001" / "000"
+    work = checkpoint / "workdir"
     (work / "src").mkdir(parents=True)
     (work / "tests").mkdir()
     (work / "prompt.md").write_text("Write src/hello.c: a C program that prints hello.\n")
     (work / "tests" / "spec.md").write_text("expected: hello\n")
-    (attempt / "settings.yml").write_text(json.dumps([{"name": "mock/w", "extra_params": {"temperature": 0.3}}]))
+    (checkpoint / "settings.yml").write_text(json.dumps([{"name": "mock/w", "extra_params": {"temperature": 0.3}}]))
     return work
 
 
@@ -129,7 +129,13 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
         assert record["state"] == "stopped" and record["failure_stage"] == "000"
         assert record["generator_version"].startswith("minisweagent-shim")
         assert record["model_provenance"]["pipeline"]["roles"] == {"worker": "mock/w"}
-        attempt = out / lineage / "000" / "temp-0p0" / "attempt-001"
+        # Lineage schema 4: the checkpoint directory holds the stage's files.
+        attempt = out / lineage / "000"
+        assert not list(attempt.glob("temp-*")) and not list(attempt.glob("attempt-*"))
+        assert record["schema_version"] == 4
+        stage = record["stages"][0]
+        assert stage["attempt_dir"] == stage["stage_dir"] and Path(stage["stage_dir"]).resolve() == attempt.resolve()
+        assert (attempt / "experiment.json").is_file() and (attempt / "test-bundle").is_dir()
         meta = json.loads((attempt / "metadata.json").read_text())
         assert meta["stop_reason"] in ("loop_limit", "no_progress")
         # The judges really ran (1 = case failures for this wrong program), not
@@ -148,7 +154,7 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
     # Replay into a new directory with no model: same candidates, every call from the cache.
     replay = tmp_path / "replay"
     assert runner.run_lineage(config(replay, **{"cache.llm": "replay", "cache.match": "sequence"}), mock_outputs={}) in (0, 1)
-    attempt = replay / "lineage-001" / "000" / "temp-0p0" / "attempt-001"
+    attempt = replay / "lineage-001" / "000"
     assert (attempt / "candidate" / "c_sort.c").read_text().strip() == wrong
     assert "cache_hits=2" in (attempt / "generator.log").read_text()
 
@@ -168,7 +174,7 @@ def test_shim_record_then_replay_offline(tmp_path, monkeypatch, capsys):
     first = shim_workdir(tmp_path / "record")
     status, out = run_shim(first, config("record", outputs), monkeypatch, capsys)
     assert status == 0 and "Applied edit" in out
-    second = shim_workdir(tmp_path / "replay")  # same lineage/checkpoint/attempt names -> same scope
+    second = shim_workdir(tmp_path / "replay")  # same lineage/checkpoint names and sampling -> same scope
     status, out = run_shim(second, config("replay", {}), monkeypatch, capsys)
     assert status == 0, out
     assert "cache_hits=2" in out and "network=none" in out

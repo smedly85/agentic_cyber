@@ -43,7 +43,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+# 4: a stage's files sit directly in lineage-NNN/<checkpoint>/ (attempt_dir ==
+# stage_dir); 3 and earlier nested them in <checkpoint>/temp-<slug>/attempt-NNN/.
+SCHEMA_VERSION = 4
 
 STATE_RUNNING = "running"
 STATE_STOPPED = "stopped"

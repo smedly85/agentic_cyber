@@ -141,11 +141,10 @@ Directory layout:
     lineages.json                  run-level configuration + fingerprint
     lineage-001/
       lineage.json                 per-stage outcome, seed provenance, stop point
-      000/                         a complete single-stage run_experiment.sh tree
+      000/                         one run_experiment.sh checkpoint, written flat:
         test-bundle/               exactly what the agent could read here
-        sweep.json
-        temp-<slug>/
-          experiment.json  baseline/  attempt-001/{metadata.json,candidate/,...}
+        experiment.json  prompt.md  baseline/
+        metadata.json  candidate/  agent/session-NN/  *.log  COMPLETE ...
       001/
       ...
       final/<source-basename>      only when every checkpoint succeeded
@@ -323,7 +322,7 @@ while [[ $# -gt 0 ]]; do
         --list-utilities) LIST_UTILITIES=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --runs)
-            die "--runs is a single-stage option; a lineage runs one attempt per stage (use --lineages)" ;;
+            die "--runs was removed: a lineage runs one attempt per checkpoint; independent samples are separate lineages (use --lineages)" ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -712,6 +711,14 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
     mkdir -p "$OUTPUT_DIR"
     OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
 fi
+# Stages written before the layout was flattened (2026-12-11) keep their files
+# in <checkpoint>/temp-<slug>/attempt-NNN/. Resuming such a run would mix the two
+# layouts in one lineage, so refuse before anything under it is rewritten. The
+# analysis still reads those runs as they are.
+if compgen -G "$OUTPUT_DIR/lineage-*/*/temp-*" >/dev/null; then
+    die "$OUTPUT_DIR holds stages in the old temp-*/attempt-* layout; start a new --output-dir rather than resuming it with the current pipeline"
+fi
+
 RUN_METADATA_PATH="$OUTPUT_DIR/lineages.json"
 
 REPO_COMMIT="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'unknown')"
@@ -791,7 +798,7 @@ target.write_text(
                if "sampling_seed_schedule" in plan else {}),
             "ollama_trace_enabled": ollama_trace == "1",
             "ollama_trace_path": (
-                "lineage-*/*/temp-*/attempt-*/ollama-trace"
+                "lineage-*/*/ollama-trace"
                 if ollama_trace == "1" else None
             ),
             "run_status": "platform_incompatible",
@@ -1024,7 +1031,7 @@ record.update(
         # scientific fingerprint material.
         "ollama_trace_enabled": ollama_trace == "1",
         "ollama_trace_path": (
-            "lineage-*/*/temp-*/attempt-*/ollama-trace"
+            "lineage-*/*/ollama-trace"
             if ollama_trace == "1" else None
         ),
         "checkpoints": plan["checkpoints"],
@@ -1104,10 +1111,11 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
         stage_cmd="${STAGE_FEATURE_CMDS[index]}"
         stage_flags="${STAGE_FLAGS[index]}"
         stage_bundle_fingerprint="${STAGE_BUNDLE_FINGERPRINTS[index]}"
+        # run_experiment.sh writes the checkpoint straight into its
+        # --output-dir, so the stage directory is also the attempt directory.
         stage_dir="$lineage_dir/$stage_id"
-        stage_experiment="$stage_dir/temp-$TEMP_SLUG"
-        stage_attempt="$stage_experiment/attempt-001"
-        stage_candidate="$stage_attempt/candidate/$SOURCE_BASENAME"
+        stage_attempt="$stage_dir"
+        stage_candidate="$stage_dir/candidate/$SOURCE_BASENAME"
         stage_bundle="$stage_dir/test-bundle"
 
         # The agent must not be able to read a later checkpoint's tests, so it
@@ -1137,7 +1145,6 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             --editor-model "$EDITOR_MODEL"
             --editor-edit-format "$EDITOR_EDIT_FORMAT"
             --temperature "$TEMPERATURE"
-            --runs 1
             --max-loops "$MAX_LOOPS"
             --timeout "$TIMEOUT_SECONDS"
             --prompt "$stage_prompt"
@@ -1147,7 +1154,6 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             --build-cmd "$BUILD_CMD"
             --feature-test-cmd "$stage_cmd"
             --output-dir "$stage_dir"
-            --no-analysis
         )
         [[ -n "$MODEL_PROVENANCE_JSON" ]] &&
             runner_args+=(--model-provenance-json "$MODEL_PROVENANCE_JSON")
@@ -1214,7 +1220,7 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             # a later one was left alone.
             if [[ "$stage_mode" == "existing" ]]; then
                 seed_drift="$(
-                    "$PYTHON_BIN" - "$stage_experiment/baseline/$SOURCE_BASENAME" \
+                    "$PYTHON_BIN" - "$stage_dir/baseline/$SOURCE_BASENAME" \
                         "$seed_absolute" <<'PY'
 import hashlib
 import sys
@@ -1356,7 +1362,9 @@ record = {
     "source_mode": source_mode,
     "implemented_flags": [f for f in implemented_csv.split(",") if f],
     "feature_test_command": feature_test_command,
-    "stage_dir": str(attempt.parent.parent.as_posix()),
+    # Since lineage schema 4 the two are the same directory; attempt_dir is
+    # kept so readers of either key keep working.
+    "stage_dir": str(attempt.as_posix()),
     "attempt_dir": str(attempt.as_posix()),
     "candidate": str(candidate.as_posix()) if candidate_sha else None,
     "candidate_source_basename": source_basename,

@@ -30,11 +30,15 @@ def files(root: Path) -> set[str]:
 
 # ------------------------------------------------------------------ lineage fixture
 
-def make_attempt(lineage: Path, checkpoint: str, sessions: int, *, passed_loop: int | None) -> Path:
+def make_attempt(lineage: Path, checkpoint: str, sessions: int, *, passed_loop: int | None,
+                 legacy: bool = False) -> Path:
+    """One stage's files: flat in the checkpoint dir, or (legacy=True) nested in
+    temp-0p0/attempt-001/ as runs written before lineage schema 4 are."""
     stage = lineage / checkpoint
     write(stage / "test-bundle" / "tests" / "case.sh")
-    write(stage / "temp-0p0" / "prompt.md", f"TASK {checkpoint}")
-    attempt = stage / "temp-0p0" / "attempt-001"
+    record_dir = stage / "temp-0p0" if legacy else stage
+    write(record_dir / "prompt.md", f"TASK {checkpoint}")
+    attempt = record_dir / "attempt-001" if legacy else stage
     for name in ("metadata.json", "generator.log", "build.log", "feature-tests.log", "COMPLETE"):
         write(attempt / name)
     write(attempt / "candidate" / "x.c", "int main(){}")
@@ -68,7 +72,6 @@ def lineage_tree(tmp_path):
     write(out / "lineages.json", '{"run": 1}')
     write(out / "pipeline" / "llm-trace" / "trace.jsonl")
     write(out / "pipeline" / "invocation-1.json")
-    write(out / "sweep.json")
     # lineage-001: stopped. 000 passed at loop 0; 001 passed at loop 1 (repair); 002 failed.
     l1 = out / "lineage-001"
     stages = []
@@ -114,6 +117,26 @@ def test_lineage_results_json(lineage_tree):
     assert cps["000"]["visible"] == {"pass": 10, "fail": 0} and cps["000"]["hidden"] == {"pass": 40, "fail": 2}
     assert cps["001"]["success_loop"] == 1 and cps["001"]["visible"] == {"pass": 10, "fail": 0}
     assert cps["002"]["success"] is False and cps["002"]["visible"] is None
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["flat", "legacy-temp-attempt"])
+def test_lineage_lean_locates_stages_without_a_usable_attempt_dir(tmp_path, legacy):
+    # A run copied to another host records attempt_dir paths that no longer
+    # exist; the stage is then found under the lineage itself, in either layout.
+    out = tmp_path / "out"
+    write(out / "lineages.json", "{}")
+    lineage = out / "lineage-001"
+    make_attempt(lineage, "000", 2, passed_loop=1, legacy=legacy)
+    record = stage_record("000", Path("/nonexistent/elsewhere"), 2, 1)
+    write(lineage / "lineage.json", json.dumps({"state": "completed", "failure_stage": None,
+                                                "final_source": None, "stages": [record]}))
+    lean.prune_lineage_output(out)
+    prompts = lineage / "prompts" / "000"
+    assert (prompts / "task.md").read_text() == "TASK 000"
+    assert (prompts / "plan.md").read_text() == "PLAN 000 session 2"
+    assert (prompts / "repair.md").read_text() == "REPAIR 000 loop 1"
+    row = json.loads((out / "results.json").read_text())[0]["checkpoints"][0]
+    assert row["visible"] == {"pass": 10, "fail": 0} and row["hidden"] == {"pass": 40, "fail": 2}
 
 
 def test_running_lineage_is_untouched(lineage_tree):
@@ -230,7 +253,7 @@ def test_runner_infrastructure_exit_keeps_finished_lineage_diagnostics(lineage_r
     before = files(lineage_tree)
     assert run() == status
     assert files(lineage_tree) == before
-    assert (lineage_tree / "lineage-002" / "000" / "temp-0p0" / "attempt-001" / "build.log").is_file()
+    assert (lineage_tree / "lineage-002" / "000" / "build.log").is_file()
     assert (lineage_tree / "pipeline" / "llm-trace" / "trace.jsonl").is_file()
     assert not (lineage_tree / "results.json").exists()
 

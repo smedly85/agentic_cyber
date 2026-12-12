@@ -159,3 +159,88 @@ def test_version_and_changed_files(tmp_path, capsys):
     (before / "gone").write_text("x")
     (after / "new").write_text("x")
     assert shim.changed_files(before, after) == ["new", "src/x.c", "gone (deleted)"]
+
+
+# ------------------------------------------------------------------ stage layout (lineage schema 4)
+
+from src.harness import analyze_lineages  # noqa: E402
+
+
+def _stage_files(directory: Path, *, metadata: bool = True) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    if metadata:
+        (directory / "metadata.json").write_text("{}")
+    (directory / "candidate").mkdir(exist_ok=True)
+
+
+def test_resolve_stage_paths_flat_layout(tmp_path):
+    lineage = tmp_path / "lineage-001"
+    _stage_files(lineage / "000")
+    located = analyze_lineages.resolve_stage_paths(
+        lineage, {"checkpoint_id": "000", "candidate_source_basename": "c_cp.c"})
+    stage = lineage / "000"
+    assert located["stage_dir"] == stage and located["attempt_dir"] == stage
+    assert located["experiment_json"] == stage / "experiment.json"
+    assert located["candidate"] == stage / "candidate" / "c_cp.c"
+    assert located["test_bundle_dir"] == stage / "test-bundle"
+
+
+def test_resolve_stage_paths_legacy_layout(tmp_path):
+    lineage = tmp_path / "lineage-001"
+    attempt = lineage / "000" / "temp-0p7" / "attempt-001"
+    _stage_files(attempt)
+    located = analyze_lineages.resolve_stage_paths(
+        lineage, {"checkpoint_id": "000", "candidate_source_basename": "c_cp.c"})
+    assert located["attempt_dir"] == attempt
+    assert located["experiment_json"] == lineage / "000" / "temp-0p7" / "experiment.json"
+    assert located["candidate"] == attempt / "candidate" / "c_cp.c"
+
+
+@pytest.mark.parametrize("layout", ["two-legacy-attempts", "flat-and-legacy", "nothing"])
+def test_resolve_stage_paths_refuses_ambiguous_or_missing_stages(tmp_path, layout):
+    lineage = tmp_path / "lineage-001"
+    stage = lineage / "000"
+    stage.mkdir(parents=True)
+    if layout == "two-legacy-attempts":
+        _stage_files(stage / "temp-0p7" / "attempt-001")
+        _stage_files(stage / "temp-0p7" / "attempt-002")
+    elif layout == "flat-and-legacy":
+        _stage_files(stage)
+        _stage_files(stage / "temp-0p7" / "attempt-001")
+    with pytest.raises(analyze_lineages.LineageError):
+        analyze_lineages.resolve_stage_paths(
+            lineage, {"checkpoint_id": "000", "candidate_source_basename": "c_cp.c"})
+
+
+def test_session_scope_names_the_checkpoint_and_separates_sampling(tmp_path):
+    config = {"llm_cache": {"mode": "auto", "match": "sequence", "namespace": "ns"},
+              "utility": "c-cp", "topology": "single"}
+    workdir = tmp_path / "lineage-001" / "000" / "workdir"
+    cold = shim.session_scope(config, workdir, "session-01", {"worker": {"temperature": 0.2}})
+    warm = shim.session_scope(config, workdir, "session-01", {"worker": {"temperature": 0.7}})
+    again = shim.session_scope(config, workdir, "session-01", {"worker": {"temperature": 0.2}})
+    other_checkpoint = shim.session_scope(config, tmp_path / "lineage-001" / "001" / "workdir",
+                                          "session-01", {"worker": {"temperature": 0.2}})
+    other_lineage = shim.session_scope(config, tmp_path / "lineage-002" / "000" / "workdir",
+                                       "session-01", {"worker": {"temperature": 0.2}})
+    # Sequence-matched entries are keyed by the scope alone, so it must differ
+    # wherever a replay must not reuse responses -- and be stable otherwise.
+    assert cold["scope"] == again["scope"]
+    assert len({cold["scope"], warm["scope"], other_checkpoint["scope"], other_lineage["scope"]}) == 4
+    # Independent of where the run root sits on disk.
+    moved = shim.session_scope(config, tmp_path / "copy" / "lineage-001" / "000" / "workdir",
+                               "session-01", {"worker": {"temperature": 0.2}})
+    assert moved["scope"] == cold["scope"]
+    assert shim.session_scope({"llm_cache": None}, workdir, "session-01", {}) is None
+
+
+def test_run_lineage_refuses_an_old_layout_run_before_touching_it(tmp_path):
+    out = tmp_path / "old-run"
+    (out / "lineage-001" / "000" / "temp-0p7" / "attempt-001").mkdir(parents=True)
+    (out / "lineage-001" / "lineage.json").write_text("{}")
+    before = sorted(p.relative_to(out).as_posix() for p in out.rglob("*"))
+    with pytest.raises(ConfigError, match="old temp-\\*/attempt-\\* layout"):
+        runner.run_lineage(cfg(**{"lineage.output_dir": str(out)}))
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*")) == before
+    runner.refuse_old_stage_layout(tmp_path / "fresh")  # nothing there: fine
+

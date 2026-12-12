@@ -41,27 +41,6 @@ def slug(raw: str | float) -> str:
     return canonicalize(raw).replace(".", "p").replace("+", "plus")
 
 
-def canonical_list(raw: str) -> str:
-    values = [part.strip() for part in raw.split(",") if part.strip()]
-    if not values:
-        raise TemperatureError("--temp-list must name at least one temperature")
-    canonical = [canonicalize(value) for value in values]
-    if len(set(canonical)) != len(canonical):
-        raise TemperatureError("--temp-list repeats a numeric temperature")
-    return ",".join(canonical)
-
-
-def range_values(points: int, minimum: str, maximum: str) -> list[str]:
-    lo = float(canonicalize(minimum))
-    hi = float(canonicalize(maximum))
-    if points < 1:
-        raise TemperatureError("temperature point count must be positive")
-    if points == 1:
-        return [canonicalize(lo)]
-    step = (hi - lo) / (points - 1)
-    return [canonicalize(lo + step * index) for index in range(points)]
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -69,23 +48,13 @@ def main(argv: list[str] | None = None) -> int:
     for command in ("canonical", "slug"):
         subparser = subparsers.add_parser(command)
         subparser.add_argument("value")
-    list_parser = subparsers.add_parser("list")
-    list_parser.add_argument("values")
-    range_parser = subparsers.add_parser("range")
-    range_parser.add_argument("points", type=int)
-    range_parser.add_argument("minimum")
-    range_parser.add_argument("maximum")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "canonical":
             print(canonicalize(args.value))
-        elif args.command == "slug":
-            print(slug(args.value))
-        elif args.command == "list":
-            print(canonical_list(args.values))
         else:
-            print("\n".join(range_values(args.points, args.minimum, args.maximum)))
+            print(slug(args.value))
     except TemperatureError as error:
         print(error, file=sys.stderr)
         return 2

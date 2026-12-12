@@ -227,6 +227,23 @@ def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mappi
     return wrapper
 
 
+def refuse_old_stage_layout(output_dir: Path) -> None:
+    """Refuse to resume a run whose stages use the pre-2026-12-11 layout.
+
+    Those stages keep their files in <checkpoint>/temp-<slug>/attempt-NNN/;
+    resuming would mix layouts within a lineage. Checked here, before the
+    gateway, invocation record or summary touch the directory, as well as in
+    run_lineage_experiment.sh for direct script use. Analysis reads such runs
+    unchanged.
+    """
+    old = sorted(output_dir.glob("lineage-*/*/temp-*"))
+    if old:
+        raise ConfigError(
+            f"{output_dir} holds stages in the old temp-*/attempt-* layout (e.g. "
+            f"{old[0].relative_to(output_dir)}); start a new --output-dir rather than "
+            "resuming it with the current pipeline")
+
+
 def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping[str, Any] | None = None) -> int:
     """mode: run | dry-run (print every stage command) | print-plan."""
     lin = config["lineage"]
@@ -234,6 +251,7 @@ def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping
     language = source_language(manifest)
     output_dir = Path(lin["output_dir"]) if lin["output_dir"] else default_output_dir(config)
     output_dir = output_dir if output_dir.is_absolute() else (Path.cwd() / output_dir)
+    refuse_old_stage_layout(output_dir)
 
     image = config["docker"][f"{image_language(language)}_image"]
     if mode == "run":
