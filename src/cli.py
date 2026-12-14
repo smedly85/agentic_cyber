@@ -119,7 +119,6 @@ def build_parser() -> argparse.ArgumentParser:
     lineage.add_argument("--max-loops", type=int)
     lineage.add_argument("--session-timeout", type=float)
     lineage.add_argument("--output-dir")
-    lineage.add_argument("--force", action="store_true", default=None, help="rerun stages that are already complete")
     lineage.add_argument("--analyze", action="store_true", default=None, help="run src/harness/analyze_lineages.py afterwards")
     lineage.add_argument("--list-utilities", action="store_true", help="list utility manifests and exit")
     lineage.add_argument("--dry-run", action="store_true", help="print every stage command without running anything")
@@ -138,9 +137,8 @@ def cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         if key is not None and value is not None:
             overrides[key] = value
     if args.mode == "lineage":
-        for flag in ("force", "analyze"):
-            if getattr(args, flag):
-                overrides[f"lineage.{flag}"] = True
+        if args.analyze:
+            overrides["lineage.analyze"] = True
     elif args.include_unreachable:
         overrides["depth.include_unreachable"] = True
     for dest, key in CACHE_FLAG_KEYS.items():

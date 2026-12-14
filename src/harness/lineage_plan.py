@@ -8,14 +8,12 @@ per stage comes back either as JSON (`--emit plan`, stored for provenance) or as
 a tab-separated table the shell reads line by line (`--emit stages`).
 
 The plan also carries a configuration fingerprint, recorded in `lineages.json`
-and each `lineage.json` as provenance (nothing refuses a run because of it). It covers
-the resolved manifest, the *contents* of every checkpoint prompt, the contents
-of the judge script, each checkpoint's cumulative implemented flags, each
-checkpoint's visible test bundle, the generator/model-pair/repair settings the stages run
-under, the editor edit format, the whole sampling configuration (temperature,
-architect_think, top_p, sampling_seed, max_tokens, num_ctx), explicit model-definition
-provenance, and the shared automation notice that is expanded into every
-prompt. The number of lineages is excluded.
+as provenance (nothing refuses a run because of it). It covers the resolved
+manifest, the *contents* of every checkpoint prompt, the contents of the judge
+script, each checkpoint's cumulative implemented flags, each checkpoint's
+visible test bundle, the generator, model and repair settings, the sampling
+configuration, explicit model-definition provenance, and the shared automation
+notice that is expanded into every prompt. The number of lineages is excluded.
 
 Each checkpoint additionally resolves the fingerprint of the test bundle the
 agent will be able to read there (`src/harness/stage_test_bundle.py`). That is the
@@ -36,7 +34,6 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prompt_render  # noqa: E402
-import generator_settings  # noqa: E402
 import stage_test_bundle  # noqa: E402
 import temperature_value  # noqa: E402
 
@@ -146,7 +143,7 @@ def seed_schedule(base: Any, sampling_seed: Any = None) -> dict[str, Any] | None
     if not str(base).isascii() or not str(base).isdigit():
         raise ManifestError("--lineage-seed-base must be a non-negative integer")
     return {"version": 1, "base_seed": int(base),
-            "formula": "base_seed + lineage_number - 1", "scope": "architect"}
+            "formula": "base_seed + lineage_number - 1"}
 
 
 def resolve_plan(
@@ -162,42 +159,15 @@ def resolve_plan(
     max_tokens: Any = None,
     num_ctx: Any = None,
     model_provenance_json: Any = None,
-    editor_model: str = "ollama_chat/qwen3-coder-next:latest",
     generator_version: str = "unknown",
-    remote_base_url: str = "",
-    remote_api_key_env: str = "",
-    architect_think: Any = None,
-    editor_edit_format: str = generator_settings.EDITOR_EDIT_FORMAT,
     lineage_seed_base: Any = None,
+    top_k: Any = None,
 ) -> dict[str, Any]:
-    # `agent` remains only as a Python-call compatibility slot for older test
-    # and analysis helpers. It is not emitted, fingerprinted or exposed by the
-    # shell CLIs; generator always uses architect mode.
+    # `agent` is a positional slot kept for the bundle-only callers
+    # (stage_test_bundle, linux_benchmark, check_heldout_isolation).
     del agent
     schedule = seed_schedule(lineage_seed_base, sampling_seed)
-    architect_model = model
     temperature = temperature_value.canonicalize(temperature)
-    try:
-        architect_think = generator_settings.normalize_architect_think(architect_think)
-    except ValueError as error:
-        raise ManifestError(str(error)) from error
-    if editor_edit_format not in generator_settings.EDITOR_EDIT_FORMATS:
-        raise ManifestError(
-            "editor_edit_format must be one of "
-            + ", ".join(generator_settings.EDITOR_EDIT_FORMATS)
-        )
-    if not remote_base_url:
-        remote_transport = "default"
-    elif architect_model.startswith("ollama_chat/") and editor_model.startswith(
-        "ollama_chat/"
-    ):
-        remote_transport = "ollama_native"
-    elif architect_model.startswith("openai/") and editor_model.startswith("openai/"):
-        remote_transport = "openai_compatible"
-    else:
-        raise ManifestError(
-            "remote model pair must use matching ollama_chat/* or openai/* prefixes"
-        )
     manifest_path, manifest = load_manifest(repo, utility)
 
     schema_version = manifest.get("schema_version")
@@ -393,9 +363,21 @@ def resolve_plan(
                 "separator or a newline"
             )
 
-    parsed_num_ctx = optional_int(num_ctx, "num_ctx")
-    if parsed_num_ctx is not None and parsed_num_ctx < 1:
-        raise ManifestError("num_ctx must be a positive integer")
+    sampling = {
+        "temperature": float(temperature),
+        "top_p": optional_float(top_p, "top_p"),
+        "top_k": optional_int(top_k, "top_k"),
+        "seed": optional_int(sampling_seed, "sampling_seed"),
+        "max_tokens": optional_int(max_tokens, "max_tokens"),
+        "num_ctx": optional_int(num_ctx, "num_ctx"),
+    }
+    if sampling["top_p"] is not None and not 0.0 <= sampling["top_p"] <= 1.0:
+        raise ManifestError("top_p must be between 0 and 1")
+    for key in ("top_k", "max_tokens", "num_ctx"):
+        if sampling[key] is not None and sampling[key] < 1:
+            raise ManifestError(f"{key} must be a positive integer")
+    if sampling["seed"] is not None and sampling["seed"] < 0:
+        raise ManifestError("sampling_seed must be a non-negative integer")
 
     reference_provenance = {}
     for field in ("functional_oracle", "historical_vulnerability_source"):
@@ -427,57 +409,15 @@ def resolve_plan(
         "base_test_command": base_test_command,
         "extra_test_command": extra_test_command,
         "checkpoints": resolved,
-        "agent_backend": "minisweagent",
         "generator_version": generator_version,
-        "architect_model": architect_model,
-        "editor_model": editor_model,
-        "architect_mode": True,
-        # Kept as an architect alias for generic/legacy analysis readers.
-        "model": architect_model,
-        # Explicit metadata only. In particular, top_k is never inferred from
-        # a derived Ollama model alias and is not sent as a request parameter.
+        "model": model,
+        # Explicit metadata only (e.g. the pipeline's agent settings); never
+        # sent as a request parameter.
         "model_provenance": optional_json_object(
             model_provenance_json, "model_provenance_json"
         ),
-        "temperature": float(temperature),
-        # The rest of the sampling configuration, carried the same way
-        # temperature is. Null means the flag was not passed, so the server's
-        # own default applied; a number means this run pinned it. Both are
-        # conditions a resume must not cross, which is why they are in the
-        # fingerprint rather than only in the console output.
-        "top_p": optional_float(top_p, "top_p"),
-        "sampling_seed": optional_int(sampling_seed, "sampling_seed"),
-        "max_tokens": optional_int(max_tokens, "max_tokens"),
-        # Ollama's total context capacity, independent from max_tokens (the
-        # generated-token cap). Null preserves generator's dynamic sizing.
-        "num_ctx": parsed_num_ctx,
-        # Native Ollama/Qwen architect thinking control. This is deliberately a
-        # string, not reasoning_effort and not a boolean.
-        "architect_think": architect_think,
-        "editor_temperature": generator_settings.EDITOR_TEMPERATURE,
-        "editor_sampling_seed": generator_settings.EDITOR_SEED,
-        "editor_edit_format": editor_edit_format,
-        # Bundle-only callers resolve checkpoints with an empty model because
-        # they need no inference configuration. Formal shell entry points
-        # require --model before resolving a runnable plan.
-        "generator_model_settings": (
-            generator_settings.build_model_settings(
-                architect_model,
-                editor_model,
-                temperature,
-                top_p=top_p,
-                sampling_seed=sampling_seed,
-                max_tokens=max_tokens,
-                num_ctx=parsed_num_ctx,
-                architect_think=architect_think,
-                editor_edit_format=editor_edit_format,
-            )
-            if architect_model
-            else []
-        ),
-        "remote_base_url": remote_base_url or None,
-        "remote_api_key_env": remote_api_key_env or None,
-        "remote_transport": remote_transport,
+        # Null means unset, so the server's own default applies.
+        "sampling": sampling,
         "max_loops": max_loops,
         "timeout_seconds": timeout_seconds,
         # The shared automation notice is expanded into every prompt the model
@@ -489,11 +429,7 @@ def resolve_plan(
     }
     if schedule is not None:
         plan["sampling_seed_schedule"] = schedule
-        # A protocol template, never an executable settings file. Explicit
-        # markers distinguish variable seeds from server-default sampling.
-        plan["sampling_seed"] = "per_lineage"
-        if plan["generator_model_settings"]:
-            plan["generator_model_settings"][0]["extra_params"]["seed"] = schedule["formula"]
+        plan["sampling"]["seed"] = "per_lineage"
     plan["config_fingerprint"] = fingerprint(plan)
     if utility in LINUX_SELECTORS:
         # New identities only: do not change historical fingerprints. Changes to
@@ -531,33 +467,15 @@ def fingerprint(plan: dict[str, Any]) -> str:
     every checkpoint prompt and of the judge script, via their SHA-256; each
     checkpoint's cumulative implemented flags and its resolved judge command;
     each checkpoint's visible test bundle, via its bundle fingerprint; the
-    generator version, architect/editor model pair, architect mode, fixed editor
-    sampling, repair budget and per-invocation timeout the stages run under;
-    the selected editor edit format; the full sampling configuration (temperature, architect_think, top_p,
-    sampling_seed, max_tokens, num_ctx -- a null among them is itself a condition, meaning the server
-    default applied); explicit model-definition provenance such as an Ollama
-    Modelfile top_k value; and the shared automation notice, via
-    automation_notice_sha256, since it is expanded into every prompt the model
-    sees without appearing in any prompt file.
+    generator version, model, repair budget and per-session timeout; the
+    sampling configuration (a null among them is itself a condition, meaning
+    the server default applied); explicit model provenance; and the shared
+    automation notice, via automation_notice_sha256, since it is expanded into
+    every prompt the model sees without appearing in any prompt file.
 
-    Deliberately excluded: the number of lineages (extending a run is a valid
-    resume), the output directory (relocating results is not a condition
-    change), and opt-in Ollama transport tracing. The trace proxy forwards the
-    same request bytes once and streams the same response bytes without changing
-    model-visible inputs or generation parameters, so tracing is instrumentation
-    rather than a scientific condition.
+    Excluded: the number of lineages and the output directory.
     """
     material = {key: value for key, value in plan.items() if key != "config_fingerprint"}
-    # Historical plans predate this optional key. Omitting the new control is
-    # the same request condition as those plans, so preserve their fingerprint;
-    # explicit false/low/medium/high values remain covered both here and in the
-    # generated generator settings.
-    if material.get("architect_think") is None:
-        material.pop("architect_think", None)
-    # Preserve fingerprints from before the optional control existed when it
-    # is omitted. Every explicit value remains scientific fingerprint material.
-    if material.get("num_ctx") is None:
-        material.pop("num_ctx", None)
     canonical = json.dumps(material, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -565,17 +483,8 @@ def fingerprint(plan: dict[str, Any]) -> str:
 def emit_stages(plan: dict[str, Any]) -> str:
     """One record per checkpoint, fields separated by ASCII US (0x1f).
 
-    NOT tab. Tab is IFS *whitespace* in Bash, so `IFS=$'\\t' read` collapses runs
-    of tabs and drops empty fields entirely. Checkpoint 000 has an empty
-    cumulative flag list, so its record ended `...\\t\\t<fingerprint>`: the two
-    adjacent tabs collapsed into one, the fingerprint slid into `stage_flags`,
-    and `stage_bundle_fingerprint` came back empty. The controller then compared
-    an empty planned fingerprint against the freshly built one and aborted every
-    run at stage 000 with "test bundle ... changed since the run was planned".
-
-    0x1f is not IFS whitespace, so adjacent separators delimit an empty field
-    exactly as they should, and no field is whitespace-trimmed -- which also
-    keeps paths and commands containing spaces intact.
+    Not tab: tab is IFS whitespace in Bash, so adjacent tabs would collapse and
+    drop checkpoint 000's empty flag list. 0x1f keeps empty fields.
     """
     lines = []
     for checkpoint in plan["checkpoints"]:
@@ -586,7 +495,6 @@ def emit_stages(plan: dict[str, Any]) -> str:
             checkpoint["source_mode"],
             checkpoint["feature_test_command"],
             ",".join(checkpoint["implemented_flags"]),
-            checkpoint["test_bundle_fingerprint"],
         ]
         for field in fields:
             if RECORD_SEPARATOR in field or "\n" in field:
@@ -604,7 +512,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repo", type=Path, default=Path("."))
     parser.add_argument("--utility")
     parser.add_argument("--model", default="")
-    parser.add_argument("--editor-model", default="")
     parser.add_argument("--generator-version", default="unknown")
     parser.add_argument("--temperature", default="0")
     parser.add_argument("--max-loops", type=int, default=3)
@@ -612,17 +519,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Passed through as strings so "unset" survives the shell as an empty
     # argument and becomes a JSON null rather than 0.
     parser.add_argument("--top-p", default="")
+    parser.add_argument("--top-k", default="")
     parser.add_argument("--sampling-seed", default="")
     parser.add_argument("--lineage-seed-base", default="")
     parser.add_argument("--max-tokens", default="")
     parser.add_argument("--num-ctx", default="")
-    parser.add_argument("--architect-think", default="")
-    parser.add_argument(
-        "--editor-edit-format", default=generator_settings.EDITOR_EDIT_FORMAT
-    )
     parser.add_argument("--model-provenance-json", default="")
-    parser.add_argument("--remote-base-url", default="")
-    parser.add_argument("--remote-api-key-env", default="")
     parser.add_argument(
         "--emit",
         choices=("plan", "stages", "utilities", "fingerprint"),
@@ -651,17 +553,13 @@ def main(argv: list[str] | None = None) -> int:
         args.max_loops,
         args.timeout_seconds,
         top_p=args.top_p,
+        top_k=args.top_k,
         sampling_seed=args.sampling_seed,
         lineage_seed_base=args.lineage_seed_base,
         max_tokens=args.max_tokens,
         num_ctx=args.num_ctx,
-        architect_think=args.architect_think,
-        editor_edit_format=args.editor_edit_format,
         model_provenance_json=args.model_provenance_json,
-        editor_model=args.editor_model,
         generator_version=args.generator_version,
-        remote_base_url=args.remote_base_url,
-        remote_api_key_env=args.remote_api_key_env,
     )
 
     if args.emit == "stages":

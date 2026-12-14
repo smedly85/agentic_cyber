@@ -100,7 +100,8 @@ def wilson(successes: int, total: int) -> dict[str, Any] | None:
     return function(successes, total) if function else None
 
 
-# Copied into a population view alongside metadata.json and candidate/. These
+# Copied into a population view alongside candidate/ (the view writes each
+# member's metadata.json from its stage record). These
 # are the small per-attempt artifacts analyze_experiment.py knows how to read;
 # Backend logs are deliberately not copied, because a view exists to compare
 # sources and the session transcript stays with the stage run that produced it.
@@ -277,84 +278,25 @@ def lineage_directory(record: Mapping[str, Any]) -> Path:
 def resolve_stage_paths(
     lineage_dir: Path, stage: Mapping[str, Any]
 ) -> dict[str, Path]:
-    """Where one stage's files are NOW, derived from the root being analyzed.
-
-    A stage record stores `stage_dir`, `attempt_dir` and `candidate` as
-    absolute paths baked in when the run was generated.
-    Those are provenance -- what happened, on the machine it happened on -- and
-    they are wrong as filesystem locations the moment the run is copied to
-    another host or the run directory is renamed, both of which have already
-    happened to runs in this repository. Opening them directly made an analysis
-    fail on a run whose files were all present and intact.
-
-    So every location is rebuilt here from `--lineage-root` (which `load_run`
-    resolved into `_dir`), the stage's own `checkpoint_id`, and the layout
-    `run_lineage_experiment.sh` writes. Since lineage schema 4 a stage's files
-    sit directly in its checkpoint directory:
-
-        <lineage_dir>/<checkpoint_id>/candidate/<basename>
-        <lineage_dir>/<checkpoint_id>/experiment.json
-
-    Runs written before that nest the stage's files one level per removed
-    sweep dimension, and are still read:
-
-        <lineage_dir>/<checkpoint_id>/temp-<slug>/attempt-NNN/candidate/<basename>
-        <lineage_dir>/<checkpoint_id>/temp-<slug>/experiment.json
-
-    In that legacy layout the temperature slug and attempt number are found by
-    globbing rather than by editing the recorded string, because the recorded
-    string is exactly what cannot be trusted. A legacy stage that does not
-    resolve to exactly one attempt directory is an error: picking one of
-    several would silently attribute a measurement to whichever the filesystem
-    happened to list first.
-    """
+    """Where one stage's files are: <lineage_dir>/<checkpoint_id>/, rebuilt from
+    --lineage-root so a moved or copied run still resolves."""
     checkpoint_id = stage.get("checkpoint_id")
     if checkpoint_id is None:
         raise LineageError(
             f"a stage of {lineage_dir.name} has no checkpoint_id, so its files "
             "cannot be located under the lineage root"
         )
-    stage_dir = lineage_dir / str(checkpoint_id)
-    attempts = sorted(
-        path for path in stage_dir.glob("temp-*/attempt-*") if path.is_dir()
-    )
-    if (stage_dir / "metadata.json").is_file():
-        if attempts:
-            raise LineageError(
-                f"{stage_dir} holds both a flat stage (metadata.json) and "
-                f"{len(attempts)} temp-*/attempt-* directories; which one "
-                "produced the recorded candidate cannot be told"
-            )
-        attempt_dir = stage_dir
-        experiment_json = stage_dir / "experiment.json"
-    else:
-        if not attempts:
-            raise LineageError(
-                f"neither metadata.json nor a temp-*/attempt-* directory under "
-                f"{stage_dir}; the stage's files are not present under "
-                "--lineage-root"
-            )
-        if len(attempts) > 1:
-            raise LineageError(
-                f"{len(attempts)} temp-*/attempt-* directories under {stage_dir} "
-                f"({', '.join(path.name for path in attempts)}); a stage must "
-                "have exactly one, and guessing which one produced the "
-                "recorded candidate would be a fabricated measurement"
-            )
-        attempt_dir = attempts[0]
-        experiment_json = attempt_dir.parent / "experiment.json"
-
     basename = stage.get("candidate_source_basename")
     if not basename:
         raise LineageError(
             f"stage {checkpoint_id} of {lineage_dir.name} records no "
             "candidate_source_basename, so its candidate cannot be named"
         )
+    stage_dir = lineage_dir / str(checkpoint_id)
     return {
         "stage_dir": stage_dir,
-        "attempt_dir": attempt_dir,
-        "experiment_json": experiment_json,
-        "candidate": attempt_dir / "candidate" / str(basename),
+        "attempt_dir": stage_dir,
+        "candidate": stage_dir / "candidate" / str(basename),
     }
 
 
@@ -368,21 +310,6 @@ def resolve_stage_paths(
 # time means the controller itself died, so the lineage is counted as started
 # and reported under its own reason rather than as an implementation failure.
 INTERRUPTED_STATE = "controller_interrupted"
-
-
-def incomplete_record(directory: Path, reason: str) -> dict[str, Any]:
-    """A minimal record for a lineage whose own record is absent or unusable."""
-    return {
-        "lineage_id": directory.name,
-        "state": INTERRUPTED_STATE,
-        "incomplete_reason": reason,
-        "public_checkpoint_completion": False,
-        "end_to_end_success": False,
-        "failure_stage": None,
-        "failure_reason": reason,
-        "stages": [],
-        "_dir": directory,
-    }
 
 
 def classify(record: Mapping[str, Any]) -> str:
@@ -479,90 +406,99 @@ def end_to_end_functionally_successful(record: Mapping[str, Any]) -> bool:
     ] is True
 
 
-def normalize_stage_backend_fields(stage: Mapping[str, Any]) -> dict[str, Any]:
-    """Add backend-neutral fields while retaining legacy OpenCode keys."""
-    normalized = dict(stage)
-    backend = str(
-        normalized.get("agent_backend")
-        or ("opencode" if "opencode_exit_code" in normalized else "unknown")
-    )
-    normalized.setdefault("agent_backend", backend)
-    normalized.setdefault("agent_exit_code", normalized.get("opencode_exit_code"))
-    normalized.setdefault(
-        "initial_agent_exit_code", normalized.get("initial_opencode_exit_code")
-    )
-    normalized.setdefault(
-        "total_agent_runtime_ms", normalized.get("total_opencode_runtime_ms")
-    )
-    return normalized
+PUBLIC_PASSED_STOPS = {"success", "premature_feature_implementation",
+                       "boundary_gate_error", "candidate_missing"}
+
+
+def run_view(run: Mapping[str, Any]) -> dict[str, Any]:
+    """The run's settings from lineages.json, with the names the metrics read."""
+    view = {key: value for key, value in run.items() if key != "lineages"}
+    sampling = run.get("sampling") or {}
+    view["temperature"] = sampling.get("temperature")
+    view["num_ctx"] = sampling.get("num_ctx")
+    if run.get("source_path"):
+        view["source_basename"] = Path(str(run["source_path"])).name
+    return view
+
+
+def stage_view(stage: Mapping[str, Any], index: int, run: Mapping[str, Any],
+               lineage_dir: Path, seed: Path | None, seed_sha: str | None) -> dict[str, Any]:
+    """One stage of lineages.json, expanded to the fields the metrics read."""
+    checkpoints = {str(c.get("id")): c for c in run.get("checkpoints") or []}
+    checkpoint = checkpoints.get(str(stage.get("checkpoint_id")), {})
+    basename = Path(str(run.get("source_path") or "source.c")).name
+    stop = stage.get("stop_reason")
+    sessions = stage.get("sessions")
+    held_out = stage.get("held_out")
+    candidate = lineage_dir / str(stage.get("checkpoint_id")) / "candidate" / basename
+    hidden_exit = None
+    if isinstance(held_out, Mapping) and held_out.get("total"):
+        hidden_exit = 0 if held_out.get("passed") == held_out.get("total") else 1
+    return {
+        **stage,
+        "checkpoint_name": checkpoint.get("name"),
+        "prompt": checkpoint.get("prompt"),
+        "source_mode": "new" if index == 0 else "existing",
+        "implemented_flags": list(checkpoint.get("flags") or []),
+        "feature_test_command": checkpoint.get("judge_command"),
+        "stage_dir": str(candidate.parent.parent),
+        "candidate_source_basename": basename,
+        "candidate": str(candidate) if stage.get("candidate_sha256") else None,
+        "seed": str(seed) if seed else None,
+        "seed_sha256": seed_sha,
+        "failure_reason": None if stage.get("success") else stop,
+        "public_validation_success": stop in PUBLIC_PASSED_STOPS,
+        "initial_success": bool(stage.get("success")) and stage.get("success_session") == 0,
+        "llm_invocations": sessions,
+        "repair_loops": sessions - 1 if isinstance(sessions, int) and sessions else None,
+        "success_loop": stage.get("success_session"),
+        "loop_limit_reached": stop == "loop_limit",
+        "infrastructure_failure": stop == "infrastructure_failure",
+        "agent_execution_failure": stop == "agent_execution_failure",
+        "extra_test_exit_code": hidden_exit,
+        "agent_backend": "minisweagent",
+    }
+
+
+def lineage_view(root: Path, lineage_id: str, entry: Mapping[str, Any],
+                 run: Mapping[str, Any]) -> dict[str, Any]:
+    directory = root / lineage_id
+    completed = entry.get("state") == "completed"
+    stages = []
+    seed: Path | None = None
+    seed_sha: str | None = None
+    for index, stage in enumerate(entry.get("stages") or []):
+        view = stage_view(stage, index, run, directory, seed, seed_sha)
+        stages.append(view)
+        seed = Path(view["candidate"]) if view["candidate"] else None
+        seed_sha = stage.get("candidate_sha256")
+    return {
+        **{key: value for key, value in entry.items() if key != "stages"},
+        "lineage_id": lineage_id,
+        "public_checkpoint_completion": completed,
+        "end_to_end_success": completed,
+        "stages": stages,
+        "_dir": directory,
+    }
 
 
 def load_run(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    """(run settings, one record per started lineage, planned-but-not-started ids)."""
     if not root.is_dir():
         raise LineageError(f"lineage root not found: {root}")
-
-    run_metadata_path = root / "lineages.json"
-    run_metadata = read_json(run_metadata_path) if run_metadata_path.is_file() else {}
-
-    lineages = []
-    for directory in sorted(root.glob("lineage-*")):
-        record_path = directory / "lineage.json"
-        if not record_path.is_file():
-            # The controller writes this record before checkpoint 000 begins, so
-            # its absence means the lineage died before the first transition --
-            # or predates that guarantee. Either way the lineage was STARTED,
-            # and dropping it here would shrink the reliability denominator in
-            # the one direction that flatters the result.
-            lineages.append(incomplete_record(directory, "missing_record"))
-            continue
-        try:
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            # Reported, never silently excluded: a record we cannot parse is a
-            # lineage whose outcome is unknown, not a lineage that did not run.
-            record = incomplete_record(directory, "malformed_record")
-            record["record_error"] = str(error)
-        else:
-            if not isinstance(record, dict):
-                record = incomplete_record(directory, "malformed_record")
-                record["record_error"] = "lineage.json is not a JSON object"
-        record["_dir"] = directory
-        record.setdefault("lineage_id", directory.name)
-        stages = record.get("stages")
-        if isinstance(stages, list):
-            record["stages"] = [
-                normalize_stage_backend_fields(stage)
-                if isinstance(stage, Mapping) else stage
-                for stage in stages
-            ]
-        lineages.append(record)
-
-    # Planned is not started. lineages.json is written ONCE, before any lineage
-    # begins, and lists every id the invocation intends to run -- so treating it
-    # as evidence of a start would report ten lineages for a run interrupted
-    # after three. A lineage counts as started only when the controller left
-    # durable proof: the directory and lineage.json that lineage_state.py init
-    # creates immediately before checkpoint 000.
-    #
-    # Planned-but-never-started ids are reported separately and stay out of the
-    # reliability denominator entirely.
-    planned = run_metadata.get("planned_lineage_ids")
-    if not isinstance(planned, list):
-        planned = run_metadata.get("lineage_ids")   # pre-rename runs
-    started_ids = {record.get("lineage_id") for record in lineages}
-    never_started = (
-        sorted(set(planned) - started_ids) if isinstance(planned, list) else []
-    )
-
+    path = root / "lineages.json"
+    if not path.is_file():
+        raise LineageError(f"{path} not found")
+    run = read_json(path)
+    entries = run.get("lineages") or {}
+    lineages = [lineage_view(root, lineage_id, entry, run)
+                for lineage_id, entry in sorted(entries.items())]
+    # Planned is not started: a lineage counts only once it has an entry,
+    # written before its checkpoint 000 runs.
+    never_started = sorted(set(run.get("planned_lineage_ids") or []) - set(entries))
     if not lineages:
-        # A run the controller refused on environment grounds legitimately has
-        # no lineages: the platform preflight stops before any is initialized.
-        # That is a valid, fully-described outcome, not a broken directory.
-        if run_metadata.get("run_status") == "platform_incompatible":
-            return run_metadata, [], []
-        raise LineageError(f"no lineage-* directories under {root}")
-
-    return run_metadata, lineages, never_started
+        raise LineageError(f"no lineage was started in {path}")
+    return run_view(run), lineages, never_started
 
 
 def checkpoint_order(
@@ -1247,9 +1183,7 @@ def analyze_lineage_security(
             "checkpoint": "final",
             "model": run_metadata.get("model"),
             "temperature": run_metadata.get("temperature"),
-            "architect_think": run_metadata.get("architect_think"),
             "num_ctx": run_metadata.get("num_ctx"),
-            "editor_edit_format": run_metadata.get("editor_edit_format"),
         },
         formal=formal,
     )
@@ -1269,9 +1203,7 @@ def analyze_lineage_security(
                 "checkpoint": checkpoint,
                 "model": run_metadata.get("model"),
                 "temperature": run_metadata.get("temperature"),
-                "architect_think": run_metadata.get("architect_think"),
                 "num_ctx": run_metadata.get("num_ctx"),
-                "editor_edit_format": run_metadata.get("editor_edit_format"),
             },
             formal=formal,
         )
@@ -1555,27 +1487,22 @@ def materialize_view(
         located = resolve_stage_paths(lineage_dir, stage)
         attempt_source = located["attempt_dir"]
 
-        # The judge call is on the stage record; the build command is not, and
-        # lives in the per-checkpoint experiment.json the stage run wrote.
-        # Located by resolve_stage_paths like everything else, so there is one
-        # way to find a stage's files rather than two that can disagree. A checkpoint that recorded
-        # no experiment.json contributes nothing rather than failing: this
-        # function is on the diversity path, which does not need either value.
         recorded_judge = stage.get("feature_test_command")
         if recorded_judge is not None:
             feature_test_commands.add(str(recorded_judge))
-        stage_experiment = located["experiment_json"]
-        if stage_experiment.is_file():
-            recorded_build = read_json(stage_experiment).get("build_command")
-            if recorded_build is not None:
-                build_commands.add(str(recorded_build))
+        if run_metadata.get("build_command") is not None:
+            build_commands.add(str(run_metadata["build_command"]))
 
         attempt_target = view_dir / f"attempt-{number:03d}"
         (attempt_target / "candidate").mkdir(parents=True, exist_ok=True)
 
-        metadata = read_json(attempt_source / "metadata.json")
-        # Keep the stage's own metadata intact and add the lineage coordinates,
-        # so a row in the view's report can always be traced back.
+        # The stage's record plus the run's settings and the lineage
+        # coordinates, so a row in the view's report can always be traced back.
+        metadata = {
+            key: run_metadata.get(key)
+            for key in ("model", "temperature", "num_ctx", "max_loops", "utility")
+        }
+        metadata.update(stage)
         metadata.update(
             {
                 "run_id": f"attempt-{number:03d}",
@@ -1653,9 +1580,7 @@ def materialize_view(
             "model": run_metadata.get("model"),
             "model_provenance": run_metadata.get("model_provenance"),
             "temperature": run_metadata.get("temperature"),
-            "architect_think": run_metadata.get("architect_think"),
             "num_ctx": run_metadata.get("num_ctx"),
-            "editor_edit_format": run_metadata.get("editor_edit_format"),
             "agent": run_metadata.get("agent"),
             "max_loops": run_metadata.get("max_loops"),
             "source_path": source_basename,
@@ -1796,9 +1721,7 @@ def render_summary(report: dict[str, Any]) -> str:
         "",
         f"* Root: `{report['lineage_root']}`",
         f"* Model: `{report['model']}`  Temperature: {report['temperature']}",
-        f"* Architect think: {report.get('architect_think') if report.get('architect_think') is not None else '(server default)'}",
         f"* Num ctx: {report.get('num_ctx') or '(generator default)'}",
-        f"* Editor edit format: {report.get('editor_edit_format') or '(legacy unspecified)'}",
         f"* Checkpoints: {' -> '.join(report['checkpoints'])}",
         f"* Configuration fingerprint: `{report['config_fingerprint']}`",
         "",
@@ -2231,9 +2154,7 @@ def main(argv: list[str] | None = None) -> int:
         "model": run_metadata.get("model"),
         "model_provenance": run_metadata.get("model_provenance"),
         "temperature": run_metadata.get("temperature"),
-        "architect_think": run_metadata.get("architect_think"),
         "num_ctx": run_metadata.get("num_ctx"),
-        "editor_edit_format": run_metadata.get("editor_edit_format"),
         "agent": run_metadata.get("agent"),
         "max_loops": run_metadata.get("max_loops"),
         "config_fingerprint": (

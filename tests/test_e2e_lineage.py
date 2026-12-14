@@ -2,7 +2,7 @@
 
 1. The generator shim on its own, in the real agent-c image (single and
    orchestrator topologies): only the editable source survives a session.
-2. `python -m src lineage` through the unchanged src/harness/run_lineage_experiment.sh ->
+2. `python -m src lineage` through src/harness/run_lineage_experiment.sh ->
    run_experiment.sh with Docker build/judge. This needs the linux-utilities
    benchmark images named by the effective lock (LINUX_BENCHMARK_LOCK or
    coreutils/images.lock.json) and is skipped without them.
@@ -45,7 +45,6 @@ def shim_workdir(tmp_path: Path) -> Path:
     (work / "tests").mkdir()
     (work / "prompt.md").write_text("Write src/hello.c: a C program that prints hello.\n")
     (work / "tests" / "spec.md").write_text("expected: hello\n")
-    (checkpoint / "settings.yml").write_text(json.dumps([{"name": "mock/w", "extra_params": {"temperature": 0.3}}]))
     return work
 
 
@@ -54,16 +53,14 @@ def run_shim(work: Path, config: dict, monkeypatch, capsys) -> tuple[int, str]:
     cfg_path.write_text(json.dumps(config))
     monkeypatch.chdir(work)
     monkeypatch.setattr("sys.argv", ["shim"])
-    status = shim.main(["--agent-config", str(cfg_path), "--architect", "--model", "mock/w",
-                        "--model-settings-file", str(work.parent / "settings.yml"),
+    status = shim.main(["--agent-config", str(cfg_path), "--model", "mock/w",
+                        "--sampling-json", json.dumps({"temperature": 0.3}),
                         "--message-file", "prompt.md", "--file", "src/hello.c",
-                        "--read", "tests/spec.md", "--no-git"])
+                        "--read", "tests/spec.md"])
     return status, capsys.readouterr().out
 
 
-KEPT_IN_CHECKPOINT = {"experiment.json", "prompt.md", "metadata.json", "COMPLETE", "boundary-gate.json",
-                      "heldout-validation.json", "security_results.json", "security_artifacts", "candidate",
-                      "session-sources", "agent", "tampered-tests"}
+KEPT_IN_CHECKPOINT = {"prompt.md", "heldout-validation.json", "candidate", "session-sources", "agent", "tampered-tests"}
 KEPT_FILE_PATTERN = re.compile(r"public-validation-\d+(-base)?\.json|repair-prompt-\d+\.md")
 
 HELLO = '#include <stdio.h>\nint main(void) { puts("hello"); return 0; }'
@@ -129,41 +126,33 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
     out = tmp_path / "lineage"
     outputs = {"worker": [say(f"mkdir -p src/c_sort && cat > src/c_sort/c_sort.c <<'SRC_EOF'\n{wrong}\nSRC_EOF"), SUBMIT]}
     assert runner.run_lineage(config(out), mock_outputs=outputs) in (0, 1)
+    # The run's only record; nothing else in the output is JSON bookkeeping.
+    assert sorted(p.name for p in out.iterdir()) == ["lineage-001", "lineage-002", "lineages.json"]
     run_record = json.loads((out / "lineages.json").read_text())
     assert run_record["planned_lineage_ids"] == ["lineage-001", "lineage-002"]
+    assert run_record["agent"]["roles"] == {"worker": "mock/w"}
+    assert run_record["agent"]["harness"].startswith("minisweagent-shim")
+    assert run_record["judging"]["platform"].startswith("linux/") and "grep_version" not in run_record["judging"]
     for lineage in ("lineage-001", "lineage-002"):
-        record = json.loads((out / lineage / "lineage.json").read_text())
+        record = run_record["lineages"][lineage]
         assert record["state"] == "stopped" and record["failure_stage"] == "000"
-        assert record["generator_version"].startswith("minisweagent-shim")
-        assert record["model_provenance"]["pipeline"]["roles"] == {"worker": "mock/w"}
-        # Lineage schema 4: the checkpoint directory holds the stage's files.
-        attempt = out / lineage / "000"
-        assert not list(attempt.glob("temp-*")) and not list(attempt.glob("attempt-*"))
-        assert record["schema_version"] == 4
         stage = record["stages"][0]
-        assert stage["attempt_dir"] == stage["stage_dir"] and Path(stage["stage_dir"]).resolve() == attempt.resolve()
-        assert (attempt / "experiment.json").is_file()
-        # Only kept files reach the output: no bundle, workdir, baseline, logs or settings.
+        assert stage["stop_reason"] in ("loop_limit", "no_progress") and not stage["success"]
+        attempt = out / lineage / "000"
+        # Only kept files reach the output: no bundle, workdir, logs or records.
         for path in attempt.rglob("*"):
             rel = path.relative_to(attempt)
             assert rel.parts[0] in KEPT_IN_CHECKPOINT or KEPT_FILE_PATTERN.fullmatch(rel.parts[0]), rel
+        assert sorted(p.name for p in (out / lineage).iterdir()) == ["000"]
         # Each session's program is kept, so any session can be judged later.
         assert (attempt / "session-sources" / "loop-0" / "c_sort.c").read_text().strip() == wrong.strip()
-        meta =json.loads((attempt / "metadata.json").read_text())
-        assert meta["stop_reason"] in ("loop_limit", "no_progress")
-        # The judges really ran (1 = case failures for this wrong program), not
-        # 126/127/2 from a missing judge, harness module or suite.
-        assert meta["build_exit_code"] == 0
-        assert meta["feature_test_exit_code"] == 1 and meta["extra_test_exit_code"] == 1, meta
-        # sort 000: 35 visible executions (checkpoint_scope selection); only the
-        # closed-pipe case passes (SIGPIPE is an allowed outcome there).
-        counts = json.loads((attempt / "public-validation-0.json").read_text())["counts"]
-        assert counts.get("PASS") == 1 and sum(counts.values()) == 35, counts
-        assert "counts" in json.loads((attempt / "heldout-validation.json").read_text())
+        # The judges really ran: sort 000 has 35 visible executions (checkpoint_scope
+        # selection); only the closed-pipe case passes (SIGPIPE is allowed there).
+        assert stage["visible"][0] == {"passed": 1, "total": 35}, stage
+        assert stage["held_out"]["passed"] < stage["held_out"]["total"], stage
+        assert stage["sessions"] == len(stage["visible"])
         assert (attempt / "agent" / "session-01" / "trajectory-worker.json").is_file()
         assert (attempt / "candidate" / "c_sort.c").read_text().strip() == wrong
-    assert not (out / "pipeline" / "logs").exists() and not (out / "pipeline" / "llm-trace").exists()
-    assert [r["state"] for r in json.loads((out / "pipeline" / "summary.json").read_text())] == ["stopped", "stopped"]
 
     # Replay into a new directory with no model: same candidates, every call from the cache.
     replay = tmp_path / "replay"

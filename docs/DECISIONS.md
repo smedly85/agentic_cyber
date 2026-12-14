@@ -21,11 +21,13 @@ How the pipeline works now, and why. **(user)** marks your decisions; the rest a
 ## Lineage mode
 
 - `python -m src lineage` runs `src/harness/run_lineage_experiment.sh`, which runs `src/harness/run_experiment.sh` once per checkpoint. The agent runs through `src/lineage/shim.py` in a fresh container; only the source file comes back.
+- **(user, 2026-12-14)** A run keeps one record, `lineages.json` (`src/harness/lineage_state.py`), with every field once: the run's settings at the top, each lineage's outcome under `lineages`, and per checkpoint only whether it passed, why it stopped, the per-session visible scores and the held-out score. No `lineage.json`, `experiment.json`, `metadata.json`, invocation or summary files, and no copy of the resolved config (the commit plus `config.toml` describe it). Parallel lineages update it under a lock.
+- **(user, 2026-12-14)** The Aider architect/editor interface is gone. The generator is called as `--model M --sampling-json J --message-file P --file S [--read R]…`; no architect, editor, think, edit-format, remote-endpoint or trace fields remain. The lineage security evaluation was removed with it: it was switched off for every benchmark utility.
 - A checkpoint's files live directly in `lineage-NNN/<checkpoint>/`. `session-sources/loop-N/` keeps the program after every session, so any session can be re-judged.
 - **(user)** Repairs continue from the latest program, not the best one. A lineage can get worse within a checkpoint; the program judged at `loop_limit` is the last one. Use `public-validation-N.json` for the best score reached.
 - One case selection (`src/harness/checkpoint_scope.py`) feeds the agent's test bundle, the visible judge and the held-out judge. Cases leave the controller as `case-0001`, … with no names or tags. A case that mentions an option the checkpoint does not have is dropped.
 - Visible-test failures are the repair feedback. Held-out results are recorded and never shown to the agent.
-- **(user)** Nothing refuses a run or an analysis because its configuration changed. A configuration hash is still recorded in `lineages.json` and each `lineage.json`. **(user)** A run always starts from an empty folder: pointing `--output-dir` at an existing lineage output overwrites it. A non-empty folder that is not a lineage output is refused.
+- **(user)** Nothing refuses a run or an analysis because its configuration changed. A configuration hash is still recorded in `lineages.json`. **(user)** A run always starts from an empty folder: pointing `--output-dir` at an existing lineage output overwrites it. A non-empty folder that is not a lineage output is refused.
 
 ### Prompts (user, 2026-12-13)
 

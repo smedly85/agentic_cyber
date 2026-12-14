@@ -145,6 +145,13 @@ class FakeBackend:
         return CallGraph("fake", "prog.c::main", fns, [("prog.c::main", f"prog.c::{n}") for n in NAMES])
 
 
+@pytest.fixture(autouse=True)
+def scratch_in_tmp_path(tmp_path, monkeypatch):
+    """DepthRun.prepare() makes its own scratch folder when run_depth did not;
+    keep it in this test's temp folder so nothing is left in runs/tmp."""
+    monkeypatch.setattr(docker, "temp_base", lambda environ=None: tmp_path)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     src = tmp_path / "input"

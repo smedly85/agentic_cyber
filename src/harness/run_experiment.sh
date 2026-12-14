@@ -1,1913 +1,365 @@
 #!/usr/bin/env bash
-# Run one checkpoint of a code-generation experiment in an isolated plain
-# directory, with a controller-driven generate/validate/continue loop.
+# Run one checkpoint: generate, validate, repair.
 #
-# The checkpoint gets a fresh working directory containing only the prompt, any
-# --test-dir directories, and any --seed-file files. generator runs from inside the
-# directory with Git and its repository map disabled. Only the source is
-# editable; the other text files in this directory are explicit read-only
-# context. No Git worktrees or scratch repositories are involved.
+# The checkpoint gets a fresh working directory (in --scratch-dir) holding the
+# prompt, the visible test bundle (--test-dir) and the inherited source
+# (--seed-file). The generator ($GENERATOR_BIN, the mini-swe-agent shim) edits
+# only --source. After each session the controller runs --build-cmd and
+# --feature-test-cmd itself; on failure it renders a continuation prompt
+# (coreutils/lineage/shared/repair_continuation_template.md) and starts a new
+# session against the same directory, up to --max-loops times. The held-out
+# judge (--extra-test-cmd) runs once at the end and is never fed back.
 #
-# After each generator process the controller independently runs --build-cmd,
-# --base-test-cmd, and --feature-test-cmd. If any of them fails, it renders a
-# continuation prompt (coreutils/lineage/shared/repair_continuation_template.md) containing the
-# original task and the specific failures, and starts a NEW generator process
-# against the SAME working directory, so the model picks up where it left off.
-# This repeats up to --max-loops times.
-#
-# One invocation is one checkpoint at one temperature, written straight into
-# --output-dir. Independent samples are separate lineages, and analysis is
-# src/harness/analyze_lineages.py; the temperature grids, --runs and the
-# per-temperature analysis this script once had were removed on 2026-12-11
-# (docs/DECISIONS.md).
-#
-# Normally invoked once per checkpoint by src/harness/run_lineage_experiment.sh
-# (itself driven by `python -m src lineage`), which derives every flag from
-# coreutils/<utility>/lineage/manifests/<language>.json.
+# Invoked once per checkpoint by src/harness/run_lineage_experiment.sh, which
+# reads the outcome from <scratch-dir>/result.json.
 
 set -uo pipefail
-if [[ "${VESSEL_DIAGNOSTIC_ROSETTA:-0}" != 0 &&
-      "${VESSEL_DIAGNOSTIC_GENERATION_APPROVED:-0}" != 1 ]]; then
-    echo 'error: Rosetta diagnostics require vessel_smoke_stage.sh and its fresh jailed preflight' >&2
+if [[ "${VESSEL_DIAGNOSTIC_ROSETTA:-0}" != 0 ]]; then
+    echo 'error: Rosetta diagnostics cannot run as formal checkpoints' >&2
     exit 2
 fi
 
 usage() {
     cat <<'EOF'
 Usage:
-  run_experiment.sh --model MODEL --prompt FILE --source PATH [options]
+  run_experiment.sh --model MODEL --prompt FILE --source PATH --output-dir DIR --scratch-dir DIR [options]
 
-Required:
-  --model MODEL              generator architect/reasoning model, e.g.
-                             ollama_chat/qwen3.8:27b
-  --editor-model MODEL       generator editor model (default:
-                             ollama_chat/qwen3-coder-next:latest)
-  --prompt FILE              Prompt file, repo-relative or absolute
-  --source PATH              Path, relative to the working directory, that the
-                             agent is expected to write, e.g.
-                             src/new_mkdir/new_mkdir.c
-  --temperature T            Architect sampling temperature
-
-Other sampling parameters (each optional; unset means the flag is absent from
-the request and the server's own default applies, which is the behavior before
-these flags existed):
-  --architect-think LEVEL   Native architect thinking: false, low, medium, or
-                             high. false is sent as a JSON boolean; levels as
-                             strings in `think`, never reasoning_effort.
-  --editor-edit-format FMT  Editor output protocol: whole or editor-diff
-                             (default: editor-diff).
-  --top-p P                  Nucleus sampling mass, 0 <= P <= 1. Sent as
-                             top_p.
-  --top-k N                  Top-k sampling cutoff, N >= 1. Sent as top_k to
-                             the architect role.
-  --sampling-seed N          Pseudorandom seed for token selection, N >= 0.
-                             Sent as seed. Deliberately NOT called --seed:
-                             --seed-file is the checkpoint source-inheritance
-                             file and the two senses must not be confused.
-  --max-tokens N             Cap on generated tokens per session, N >= 1. Sent
-                             as max_tokens, replacing the model's own output
-                             limit.
-  --num-ctx N                Ollama total context capacity, N >= 1. Sent as
-                             num_ctx to both architect and editor. Independent
-                             from --max-tokens; unset preserves generator sizing.
-  --model-provenance-json J  Metadata-only JSON object for model-definition
-                             controls such as base_model/top_k_control. It is
-                             never added to an generator request. (Note: runtime
-                             top-k sampling is set with --top-k above; this
-                             field is for model-definition provenance only.)
-
-Generation and repair:
-  --max-loops N              Continuation sessions after the initial
-                             generation (default: 3). 0 disables repair.
-  --repair-prompt FILE       Continuation template (default:
-                             coreutils/lineage/shared/repair_continuation_template.md)
-  --allow-no-progress        Keep looping even when a session leaves the
-                             source byte-identical. Default is to stop early.
-  --timeout SECONDS          generator timeout per invocation; 0 disables
-                             (default: 1800). Requires timeout or gtimeout;
-                             without either, sessions run unwrapped and
-                             metadata records timeout_enforced false.
-
-Workspace:
-  --source-mode MODE         existing requires a --seed-file for --source;
-                             new starts from an empty baseline
-                             (default: existing)
-  --test-dir SRC[:DEST]      Directory copied into the working directory at
-                             DEST (default DEST = SRC). Repeatable. SRC is
-                             repo-relative or absolute; DEST is always
-                             workdir-relative. A separate DEST lets a caller
-                             supply a generated per-checkpoint test bundle while
-                             the agent still sees it at the path its prompt and
-                             validation command name.
-  --seed-file SRC[:DEST]     File copied into the working directory at DEST
-                             (default DEST = SRC). Repeatable. The spec whose
-                             destination matches --source also becomes the
-                             analysis baseline.
-
-Validation (all run by the controller inside the working directory):
+  --model MODEL              Model name, recorded and passed to the generator
+  --sampling-json JSON       Sampling values for every session, e.g.
+                             {"temperature": 0.7}; unset keys use the server default
+  --prompt FILE              Task prompt, repo-relative or absolute
+  --source PATH              Workdir-relative source the agent writes
+  --source-mode MODE         new (empty start) or existing (needs --seed-file)
+  --seed-file SRC:DEST       Inherited source (repeatable)
+  --test-dir SRC:DEST        Visible test bundle copied to DEST (repeatable)
   --build-cmd CMD            Build command
-  --base-test-cmd CMD        Regression test command
-  --feature-test-cmd CMD     Checkpoint test command (alias: --test-cmd)
-  --extra-test-cmd CMD       Hidden functional command, run once after repair
-                             and never used as repair feedback
-  --security-cmd CMD         Independent post-validation security evaluator.
-                             Runs only after functional overall_success is
-                             finalized; its findings never affect repair or
-                             functional success.
-  --security-fuzz-seconds N  Security runtime budget (default: 10)
-  --security-seed N          Recorded deterministic security seed (default: 1)
-  --security-timeout N       Per-input security timeout seconds (default: 2)
-  --security-max-inputs N    Security input-count budget (default: 100)
+  --feature-test-cmd CMD     Visible judge command (repair feedback)
+  --extra-test-cmd CMD       Held-out judge command (never feedback)
+  --max-loops N              Repair sessions after the first (default: 3)
+  --repair-prompt FILE       Continuation template
+  --allow-no-progress        Keep repairing when a session changes nothing
+  --timeout SECONDS          Per-session limit; 0 disables (default: 1800)
+  --output-dir DIR           The checkpoint folder (receives only kept files)
+  --scratch-dir DIR          Working files; the caller removes it
 
-Output and cleanup:
-  --output-dir DIR           The checkpoint directory. Default:
-                             runs/experiments/<model-slug>/<prompt-slug>
-  --keep-glob GLOB           File pattern preserved from the working directory
-                             (repeatable, default: *.c and *.h)
-  --scratch-dir DIR          Working files (workdir, test bundle copy, baseline,
-                             generator files, raw logs); required. The caller
-                             removes it; nothing in it is kept.
-  --force                    Clear and rerun a completed checkpoint
-  -h, --help                 Show this help
-
-Environment:
-  GENERATOR_BIN                  generator executable (default: generator)
-  PYTHON_BIN                 Python executable (default: python3)
-
-Remote endpoints:
-  --remote-base-url URL      Native Ollama root for ollama_chat/* models, or
-                             an OpenAI-compatible URL for openai/* models
-  --remote-api-key-env NAME  Optional environment variable containing the
-                             endpoint key. An unauthenticated openai/* gateway
-                             receives the conventional dummy value "ollama".
-  --ollama-trace             DIAGNOSTIC ONLY: route native Ollama calls through
-                             a loopback proxy and retain request JSON plus
-                             completion metadata under ollama-trace/.
-                             Disabled by default.
-
-Directory layout (<output-dir> receives only what is kept):
-  <output-dir>/
-    experiment.json  prompt.md  metadata.json  COMPLETE
-    public-validation-N.json  heldout-validation.json
-    security_results.json  security_artifacts/
-    repair-prompt-1.md ...
-    agent/session-NN/   the model conversation of each session
-    candidate/          flattened source files the agent produced
-    session-sources/loop-N/  the source each session left (loop 0 = initial)
-    tampered-tests/     only when a visible test was modified
-
-Working files (workdir/, baseline/, generator settings, raw build and test
-logs) live in --scratch-dir, which the caller removes.
+The checkpoint folder receives:
+  prompt.md  repair-prompt-N.md  public-validation-N.json  heldout-validation.json
+  agent/session-NN/  candidate/  session-sources/loop-N/  tampered-tests/
 EOF
 }
 
-die() {
-    printf 'error: %s\n' "$*" >&2
-    exit 2
-}
-
-warn() {
-    printf 'warning: %s\n' "$*" >&2
-}
-
-slugify() {
-    printf '%s' "$1" |
-        tr '[:upper:]' '[:lower:]' |
-        sed -E 's#[^a-z0-9._-]+#-#g; s#^-+##; s#-+$##'
-}
-
-timestamp() {
-    # Portable across BSD and GNU date; `date --iso-8601` is GNU-only.
-    date -u +%Y-%m-%dT%H:%M:%SZ
-}
-
-# An optional sampling knob, for write_metadata. Recorded as null when it was
-# not requested rather than omitted: a reader can then tell "left to the
-# server's default" from "this record predates the flag", and the CSV the
-# analyzer derives from these files keeps a stable column set either way.
-optional_number() {
-    if [[ -n "$1" ]]; then
-        printf '%s' "$1"
-    else
-        printf '__JSON__:null'
-    fi
-}
-
-optional_string() {
-    if [[ -n "$1" ]]; then
-        printf '__STR__:%s' "$1"
-    else
-        printf '__JSON__:null'
-    fi
-}
-
-optional_think() {
-    if [[ "$1" == false ]]; then
-        printf '__JSON__:false'
-    else
-        optional_string "$1"
-    fi
-}
-
-write_metadata() {
-    local file="$1"
-    shift
-    if [[ -n "${DOCKER_EXECUTION_JSON:-}" ]]; then
-        set -- "$@" docker_execution "__JSON__:$DOCKER_EXECUTION_JSON"
-    fi
-    if [[ "${VESSEL_GENERATION_SCOPE:-}" == diagnostic-only ]]; then
-        set -- "$@" diagnostic_only true formal_result false
-    fi
-    if [[ "${VESSEL_DIAGNOSTIC_ROSETTA:-0}" == 1 ]]; then
-        set -- "$@" diagnostic_only true formal_result false \
-            execution_profile '__STR__:vessel-rosetta-diagnostic' rlimit_as_bytes '__JSON__:null'
-    fi
-    "${PYTHON_BIN}" - "$file" "$@" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-pairs = sys.argv[2:]
-if len(pairs) % 2:
-    raise SystemExit("metadata requires key/value pairs")
-
-data = {}
-for i in range(0, len(pairs), 2):
-    key, value = pairs[i], pairs[i + 1]
-    if value.startswith("__JSON__:"):
-        data[key] = json.loads(value.removeprefix("__JSON__:"))
-        continue
-    if value.startswith("__STR__:"):
-        # Free text that must never be type-guessed. A shell command is the
-        # motivating case: `--base-test-cmd true` would otherwise be stored as
-        # the boolean true, and the resume guard -- which compares against the
-        # string it was given -- would report a configuration mismatch on every
-        # re-run of an unchanged command line.
-        data[key] = value.removeprefix("__STR__:")
-        continue
-    if value in {"true", "false"}:
-        data[key] = value == "true"
-        continue
-    try:
-        if any(ch in value for ch in ".eE"):
-            data[key] = float(value)
-        else:
-            data[key] = int(value)
-    except ValueError:
-        data[key] = value
-
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-PY
-}
+die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
 
 file_sha256() {
-    local path="$1"
-    if [[ -f "$path" ]]; then
-        "$PYTHON_BIN" - "$path" <<'PY'
-import hashlib
-import sys
-
-digest = hashlib.sha256()
-with open(sys.argv[1], "rb") as handle:
-    for chunk in iter(lambda: handle.read(65536), b""):
-        digest.update(chunk)
-print(digest.hexdigest())
-PY
+    if [[ -f "$1" ]]; then
+        "$PYTHON_BIN" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
     else
         printf 'absent'
     fi
 }
 
-# Remove what a previous (incomplete, or --force'd) run of this checkpoint
-# wrote, and nothing else. The checkpoint directory is shared: the caller keeps
-# its own files there (run_lineage_experiment.sh's boundary-gate.json), and
-# experiment.json and prompt.md belong to the experiment record, which is
-# rewritten separately.
-clear_attempt_outputs() {
-    local dir="$1"
-    (
-        cd "$dir" || exit 1
-        shopt -s nullglob dotglob
-        rm -rf -- COMPLETE metadata.json agent candidate tampered-tests \
-            public-validation-*.json heldout-validation.json repair-prompt-*.md \
-            security_results.json security_artifacts session-sources
-    ) || die "cannot clear the previous attempt in $dir"
-}
-
-monotonic_ns() {
-    # Python's system-wide monotonic clock is portable across Linux/macOS;
-    # wall-clock date formats cannot reliably measure elapsed nanoseconds.
-    "$PYTHON_BIN" -c 'import time; print(time.monotonic_ns())'
-}
-
+# Usage: run_logged_command LOGFILE COMMAND -> prints the exit status.
 run_logged_command() {
-    # Usage: run_logged_command LOGFILE COMMAND LOOP STAGE
-    local logfile="$1"
-    local command="$2"
-    local loop="$3"
-    local stage="$4"
-    local start_ns end_ns status
-
-    printf '\n===== VALIDATION LOOP %s: %s =====\n\n' \
-        "$loop" "$stage" >>"$logfile"
-    if [[ -z "$command" ]]; then
-        printf '%s %s\n' 0 0
-        return
-    fi
-
-    start_ns="$(monotonic_ns)"
-    (
-        set +e
-        export PYTHONDONTWRITEBYTECODE=1
-        eval "$command"
-    ) >>"$logfile" 2>&1
-    status=$?
-    end_ns="$(monotonic_ns)"
-
-    printf '%s %s\n' "$status" "$(( (end_ns - start_ns) / 1000000 ))"
-}
-
-run_final_command() {
-    # Usage: run_final_command LOGFILE COMMAND
-    local logfile="$1"
-    local command="$2"
-    local start_ns end_ns status
-
+    local logfile="$1" command="$2"
     if [[ -z "$command" ]]; then
         : >"$logfile"
-        printf '%s %s\n' 0 0
+        printf '0\n'
         return
     fi
-
-    start_ns="$(monotonic_ns)"
-    (
-        set +e
-        export PYTHONDONTWRITEBYTECODE=1
-        eval "$command"
-    ) >"$logfile" 2>&1
-    status=$?
-    end_ns="$(monotonic_ns)"
-
-    printf '%s %s\n' "$status" "$(( (end_ns - start_ns) / 1000000 ))"
+    ( set +e; export PYTHONDONTWRITEBYTECODE=1; eval "$command" ) >"$logfile" 2>&1
+    printf '%s\n' "$?"
 }
 
+# Usage: run_generator PROMPT_FILE -> prints the generator's exit status.
 run_generator() {
-    # Usage: run_generator LOGFILE WORKDIR PROMPT_FILE INVOCATION KIND
-    # Each call is a new generator process against the same working directory.
-    local logfile="$1"
-    local workdir="$2"
-    local prompt="$3"
-    local invocation="$4"
-    local kind="$5"
-    local current_log start_ns end_ns status runtime_ms isolation_rejected
-    local token_limit invalid_editor_output current_log_available applied_edit
-    local durable_log_available current_log_parent_available
-    local current_log_parent_writable tee_status log_capture_condition
-    local -a pipeline_status
-    local env_args
-
-    current_log="$SCRATCH_DIR/.generator-current.log"
-    printf '\n===== LLM INVOCATION %s: %s =====\n\n' \
-        "$invocation" "$kind" >>"$logfile"
-    start_ns="$(monotonic_ns)"
-    # Preserve only the process essentials and the explicitly selected Ollama
-    # endpoint. In particular, no inherited GENERATOR_* variables can turn testing,
-    # Git, shell suggestions or a user's global config back on. Git's ceiling
-    # prevents generator's startup discovery (which happens before --no-git is
-    # parsed) from walking into the parent agentic_cyber repository.
+    local prompt="$1"
+    local -a env_args argv
     env_args=(
-        "HOME=$GENERATOR_HOME"
+        "HOME=$SCRATCH_DIR/home"
         "PATH=$PATH"
-        "TMPDIR=$GENERATOR_HOME/tmp"
-        "GIT_CEILING_DIRECTORIES=$(dirname "$workdir")"
-        "LINEAGE_AGENT_DIR=$attempt_dir/agent"
+        "TMPDIR=$SCRATCH_DIR/home/tmp"
+        "LINEAGE_AGENT_DIR=$OUTPUT_DIR/agent"
     )
-    if [[ "$OLLAMA_TRACE" -eq 1 ]]; then
-        env_args+=("OLLAMA_API_BASE=$OLLAMA_TRACE_PROXY_URL")
-        if [[ -n "$REMOTE_API_KEY_ENV" ]]; then
-            env_args+=("OLLAMA_API_KEY=${!REMOTE_API_KEY_ENV}")
-        fi
-    elif [[ "$REMOTE_TRANSPORT" == "ollama_native" ]]; then
-        env_args+=("OLLAMA_API_BASE=$REMOTE_BASE_URL")
-        if [[ -n "$REMOTE_API_KEY_ENV" ]]; then
-            env_args+=("OLLAMA_API_KEY=${!REMOTE_API_KEY_ENV}")
-        fi
-    elif [[ "$REMOTE_TRANSPORT" == "openai_compatible" ]]; then
-        env_args+=("OPENAI_API_BASE=$REMOTE_BASE_URL")
-        if [[ -n "$REMOTE_API_KEY_ENV" ]]; then
-            env_args+=("OPENAI_API_KEY=${!REMOTE_API_KEY_ENV}")
-        else
-            # OpenAI clients require a non-empty key even when a local Ollama
-            # compatibility endpoint ignores authentication.
-            env_args+=("OPENAI_API_KEY=ollama")
-        fi
+    argv=("$GENERATOR_BIN" --model "$MODEL" --sampling-json "$SAMPLING_JSON"
+          --message-file "$prompt" --file "$SOURCE_PATH"
+          "${READ_ARGS[@]+"${READ_ARGS[@]}"}")
+    if [[ -n "$TIMEOUT_BIN" ]]; then
+        argv=("$TIMEOUT_BIN" --signal=TERM --kill-after=30 "$TIMEOUT_SECONDS" "${argv[@]}")
     fi
-
-    # --message-file makes this one-shot. The only editable path is SOURCE_PATH;
-    # every other visible text file is added with --read. No --yes-always is
-    # needed, and stdin is closed so an unexpected prompt fails instead of
-    # hanging an unattended experiment.
-    generator_command=(
-        "$GENERATOR_BIN"
-        --architect
-        --auto-accept-architect
-        --model "$MODEL"
-        --editor-model "$EDITOR_MODEL"
-        --weak-model "$EDITOR_MODEL"
-        --editor-edit-format "$EDITOR_EDIT_FORMAT"
-        --model-settings-file "$GENERATOR_MODEL_SETTINGS_FILE"
-        --message-file "$prompt"
-        --file "$SOURCE_PATH"
-        --no-git
-        --no-gitignore
-        --map-tokens 0
-        --no-auto-commits
-        --no-dirty-commits
-        --no-auto-lint
-        --no-auto-test
-        --no-suggest-shell-commands
-        --no-analytics
-        --no-check-update
-        --no-show-release-notes
-        --no-show-model-warnings
-        --no-check-model-accepts-settings
-        --no-restore-chat-history
-        --no-pretty
-        --no-fancy-input
-        --no-notifications
-        --no-browser
-        --no-detect-urls
-        --disable-playwright
-        --config "$GENERATOR_CONFIG_FILE"
-        --env-file "$GENERATOR_ENV_FILE"
-        --input-history-file /dev/null
-        --chat-history-file /dev/null
-    )
-    generator_command+=("${GENERATOR_READ_ARGS[@]+"${GENERATOR_READ_ARGS[@]}"}")
-
-    if [[ "$TIMEOUT_ENFORCED" == true ]]; then
-        (
-            cd "$workdir" || exit 125
-            env -i "${env_args[@]}" \
-                "$TIMEOUT_BIN" --signal=TERM --kill-after=30 \
-                "$TIMEOUT_SECONDS" \
-                "${generator_command[@]}" </dev/null
-        )
-    else
-        (
-            cd "$workdir" || exit 125
-            env -i "${env_args[@]}" "${generator_command[@]}" </dev/null
-        )
-    fi 2>&1 | tee "$current_log" >>"$logfile"
-    # Snapshot the whole pipeline immediately: even a shell assignment resets
-    # PIPESTATUS. The generator status remains the invocation status; tee's status
-    # is separate observable log-capture evidence and never replaces it.
-    pipeline_status=("${PIPESTATUS[@]}")
-    status="${pipeline_status[0]}"
-    tee_status="${pipeline_status[1]}"
-    end_ns="$(monotonic_ns)"
-    runtime_ms=$(( (end_ns - start_ns) / 1000000 ))
-
-    # generator has no OpenCode-style external-directory permission event. Its
-    # boundary is structural: no Git discovery/repo map, one explicit editable
-    # source and explicit read-only context. Test tampering remains independently
-    # detected by capture_candidate.py.
-    isolation_rejected=false
-    current_log_parent_available=false
-    [[ -d "$(dirname "$current_log")" ]] && current_log_parent_available=true
-    current_log_parent_writable=false
-    [[ -w "$(dirname "$current_log")" ]] && current_log_parent_writable=true
-    durable_log_available=false
-    [[ -f "$logfile" ]] && durable_log_available=true
-
-    # These are observations derived from the per-invocation parser log. They
-    # are tri-state: absence of the log means unknown, never false. In
-    # particular, do not let grep or generator_output.py touch a missing path: both
-    # produce misleading diagnostics, and pathlib emits a traceback.
-    current_log_available=false
-    token_limit=unknown
-    applied_edit=unknown
-    invalid_editor_output=unknown
-    log_capture_condition=current_log_missing_after_pipeline
-    if [[ -f "$current_log" ]]; then
-        current_log_available=true
-        [[ "$tee_status" -eq 0 ]] && applied_edit=false
-        if grep -Eq '^Applied edit to .+' "$current_log"; then
-            applied_edit=true
-        fi
-        log_capture_condition=none
-        token_limit=false
-        if grep -Fq 'has hit a token limit!' "$current_log"; then
-            token_limit=true
-        fi
-        invalid_editor_output=false
-        if "$PYTHON_BIN" "$GENERATOR_OUTPUT_TOOL" \
-                --log "$current_log" \
-                --agent-exit-code "$status" \
-                --candidate "$workdir/$SOURCE_PATH" \
-                --editor-edit-format "$EDITOR_EDIT_FORMAT"; then
-            invalid_editor_output=true
-        fi
-        rm -f "$current_log"
-    else
-        warn "generator invocation $invocation current log unavailable after pipeline (tee_exit=$tee_status parent_directory_available=$current_log_parent_available parent_directory_writable=$current_log_parent_writable durable_log_available=$durable_log_available); token-limit and editor-output observations are unknown"
-    fi
-    printf '%s %s %s %s %s %s %s %s %s %s %s %s\n' \
-        "$status" "$runtime_ms" "$isolation_rejected" "$token_limit" \
-        "$invalid_editor_output" "$current_log_available" "$tee_status" \
-        "$current_log_parent_available" "$current_log_parent_writable" \
-        "$durable_log_available" "$log_capture_condition" "$applied_edit"
-}
-
-make_loop_record() {
-    "$PYTHON_BIN" - "$REPO/src/harness" "$GENERATOR_MODEL_SETTINGS_JSON" "$@" <<'PY'
-import json
-import sys
-sys.path.insert(0, sys.argv.pop(1))
-from invocation_observations import public_scores, compare_scores
-settings = json.loads(sys.argv.pop(1))
-
-(
-    loop,
-    kind,
-    agent_exit,
-    isolation_rejected,
-    build_exit,
-    base_test_exit,
-    feature_test_exit,
-    agent_ms,
-    build_ms,
-    base_test_ms,
-    feature_test_ms,
-    validation_success,
-    source_sha256,
-    token_limit,
-    invalid_editor_output,
-    current_log_available,
-    tee_exit,
-    log_parent_available,
-    log_parent_writable,
-    durable_log_available,
-    log_capture_condition,
-    agent_failure_reason,
-    source_before,
-    candidate_before,
-    candidate_after,
-    applied_edit,
-    attempt_dir,
-    previous_record,
-    prompt_sha256,
-    max_loops,
-) = sys.argv[1:]
-
-
-def observed_boolean(value):
-    if value == "unknown":
-        return None
-    return value == "true"
-
-
-scores = public_scores(attempt_dir, int(loop))
-previous = json.loads(previous_record) if previous_record else {}
-changed = source_before != source_sha256
-available = candidate_after == "true"
-print(json.dumps({
-    "sampling_seed": settings[0]["extra_params"].get("seed"),
-    "editor_sampling_seed": settings[1]["extra_params"]["seed"],
-    "editor_temperature": settings[1]["extra_params"]["temperature"],
-    "loop": int(loop),
-    "kind": kind,
-    "agent_exit_code": int(agent_exit),
-    "agent_isolation_rejected": isolation_rejected == "true",
-    "build_exit_code": int(build_exit),
-    "base_test_exit_code": int(base_test_exit),
-    "feature_test_exit_code": int(feature_test_exit),
-    "agent_runtime_ms": int(agent_ms),
-    "build_runtime_ms": int(build_ms),
-    "base_test_runtime_ms": int(base_test_ms),
-    "feature_test_runtime_ms": int(feature_test_ms),
-    "validation_success": validation_success == "true",
-    "source_sha256": source_sha256,
-    "observation_schema_version": 1,
-    "agent_timed_out": int(agent_exit) == 124,
-    "agent_execution_success": (
-        False if int(agent_exit) != 0 or any(value == "true" for value in
-                 (isolation_rejected, token_limit, invalid_editor_output))
-        else None if "unknown" in (token_limit, invalid_editor_output) else True
-    ),
-    "source_sha256_before": None if source_before == "absent" else source_before,
-    "source_sha256_after": None if source_sha256 == "absent" else source_sha256,
-    "candidate_available_before": candidate_before == "true",
-    "candidate_available_after": available,
-    "source_changed": changed,
-    "new_candidate_produced": available and changed,
-    "timeout_without_new_candidate": int(agent_exit) == 124 and not (available and changed),
-    "generator_reported_applied_edit": observed_boolean(applied_edit),
-    "validation_source": ("new_or_modified" if changed else "inherited") if available else "unavailable",
-    "controller_validation_success": all(int(code) == 0 for code in
-                                         (build_exit, base_test_exit, feature_test_exit)),
-    "public_validation_scores": scores,
-    "public_validation_change": compare_scores(previous.get("public_validation_scores"), scores),
-    "repair_budget_exhausted": int(loop) >= int(max_loops),
-    "prompt_sha256": prompt_sha256,
-    "agent_token_limit": observed_boolean(token_limit),
-    "agent_invalid_editor_output": observed_boolean(invalid_editor_output),
-    "agent_current_log_available": current_log_available == "true",
-    "agent_log_capture_tee_exit_code": int(tee_exit),
-    "agent_log_parent_directory_available": log_parent_available == "true",
-    "agent_log_parent_directory_writable": log_parent_writable == "true",
-    "agent_durable_log_available": durable_log_available == "true",
-    "agent_log_capture_condition": (
-        None if log_capture_condition == "none" else log_capture_condition
-    ),
-    "agent_failure_reason": agent_failure_reason or None,
-}, separators=(",", ":")))
-PY
+    ( cd "$WORKDIR" || exit 125; env -i "${env_args[@]}" "${argv[@]}" </dev/null ) \
+        >"$SCRATCH_DIR/session.log" 2>&1
+    local status=$?
+    cat "$SCRATCH_DIR/session.log" >>"$SCRATCH_DIR/generator.log"
+    printf '%s\n' "$status"
 }
 
 MODEL=""
-EDITOR_MODEL="ollama_chat/qwen3-coder-next:latest"
-EDITOR_EDIT_FORMAT="editor-diff"
+SAMPLING_JSON="{}"
 PROMPT=""
 SOURCE_PATH=""
 SOURCE_MODE="existing"
-TEMPERATURE=""
-# Optional sampling parameters. Empty means "not requested": the key is left
-# out of the architect model settings entirely, so the server default applies and
-# behavior matches a run from before these flags existed. See the SAMPLING
-# PARAMETERS note above the per-attempt config builder for what each one is
-# measured to do.
-TOP_P=""
-TOP_K=""
-SAMPLING_SEED=""
-MAX_TOKENS=""
-NUM_CTX=""
-ARCHITECT_THINK=""
-MODEL_PROVENANCE_JSON=""
 MAX_LOOPS=3
 REPAIR_TEMPLATE=""
 ALLOW_NO_PROGRESS=0
 OUTPUT_DIR=""
+SCRATCH_DIR=""
 BUILD_CMD=""
-BASE_TEST_CMD=""
 FEATURE_TEST_CMD=""
 EXTRA_TEST_CMD=""
-SECURITY_CMD=""
-SECURITY_FUZZ_SECONDS="10"
-SECURITY_SEED="1"
-SECURITY_TIMEOUT="2"
-SECURITY_MAX_INPUTS="100"
 TIMEOUT_SECONDS=1800
-FORCE=0
-SCRATCH_DIR=""
-REMOTE_BASE_URL=""
-REMOTE_API_KEY_ENV=""
-REMOTE_TRANSPORT="default"
-OLLAMA_TRACE=0
-OLLAMA_TRACE_PROXY_PID=""
-OLLAMA_TRACE_PROXY_URL=""
 TEST_DIRS=()
 SEED_FILES=()
-KEEP_GLOBS=()
 
 GENERATOR_BIN="${GENERATOR_BIN:-generator}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 while [[ $# -gt 0 ]]; do
-    # Every option below that consumes a value must be given one. Without this
-    # guard a trailing `--flag` leaves `shift 2` unable to shift, so the loop
-    # re-reads the same argument forever.
     case "$1" in
-        --model|--editor-model|--prompt|--source|--source-mode|--temperature|--max-loops| \
-        --top-p|--top-k|--sampling-seed|--max-tokens|--num-ctx|--architect-think|--editor-edit-format|--model-provenance-json| \
-        --repair-prompt| \
-        --test-dir|--seed-file|--keep-glob|--build-cmd|--base-test-cmd| \
-        --feature-test-cmd|--test-cmd|--extra-test-cmd|--security-cmd| \
-        --security-fuzz-seconds|--security-seed|--security-timeout| \
-        --security-max-inputs|--timeout|--output-dir|--scratch-dir| \
-        --remote-base-url|--remote-api-key-env)
-            [[ $# -ge 2 ]] || die "$1 requires a value"
-            ;;
-    esac
-
-    case "$1" in
-        --model) MODEL="${2:-}"; shift 2 ;;
-        --editor-model) EDITOR_MODEL="${2:-}"; shift 2 ;;
-        --prompt) PROMPT="${2:-}"; shift 2 ;;
-        --source) SOURCE_PATH="${2:-}"; shift 2 ;;
-        --source-mode) SOURCE_MODE="${2:-}"; shift 2 ;;
-        --temperature) TEMPERATURE="${2:-}"; shift 2 ;;
-        --temp-min|--temp-max|--temp-points|--temp-list)
-            die "$1 was removed: this runner runs one checkpoint at one --temperature; run separate lineages for other temperatures" ;;
-        --runs)
-            die "--runs was removed: a checkpoint has exactly one attempt; independent samples are separate lineages (--lineages)" ;;
-        --top-p) TOP_P="${2:-}"; shift 2 ;;
-        --top-k) TOP_K="${2:-}"; shift 2 ;;
-        --sampling-seed) SAMPLING_SEED="${2:-}"; shift 2 ;;
-        --max-tokens) MAX_TOKENS="${2:-}"; shift 2 ;;
-        --num-ctx) NUM_CTX="${2:-}"; shift 2 ;;
-        --architect-think) ARCHITECT_THINK="${2:-}"; shift 2 ;;
-        --editor-edit-format) EDITOR_EDIT_FORMAT="${2:-}"; shift 2 ;;
-        --model-provenance-json) MODEL_PROVENANCE_JSON="${2:-}"; shift 2 ;;
-        --top-k)
-            # Native ollama_chat can carry top_k, but changing that experimental
-            # control is intentionally outside this backend migration. It needs
-            # its own transport-level validation and study design.
-            die "--top-k is not supported by this migration; validate and add it as a separate experimental change" ;;
-        --seed)
-            # --seed-file is the checkpoint source-inheritance file. The two
-            # senses of "seed" must never collide in this harness.
-            die "--seed is ambiguous here: use --sampling-seed for the token-selection seed, or --seed-file for the inherited source file" ;;
-        --max-loops) MAX_LOOPS="${2:-}"; shift 2 ;;
-        --repair-prompt) REPAIR_TEMPLATE="${2:-}"; shift 2 ;;
-        --allow-no-progress) ALLOW_NO_PROGRESS=1; shift ;;
-        --agent)
-            die "--agent was removed with the OpenCode backend; generator always runs in architect mode" ;;
-        --test-dir) TEST_DIRS+=("${2:-}"); shift 2 ;;
-        --seed-file) SEED_FILES+=("${2:-}"); shift 2 ;;
-        --keep-glob) KEEP_GLOBS+=("${2:-}"); shift 2 ;;
-        --build-cmd) BUILD_CMD="${2:-}"; shift 2 ;;
-        --base-test-cmd) BASE_TEST_CMD="${2:-}"; shift 2 ;;
-        --feature-test-cmd|--test-cmd) FEATURE_TEST_CMD="${2:-}"; shift 2 ;;
-        --extra-test-cmd) EXTRA_TEST_CMD="${2:-}"; shift 2 ;;
-        --security-cmd) SECURITY_CMD="${2:-}"; shift 2 ;;
-        --security-fuzz-seconds) SECURITY_FUZZ_SECONDS="${2:-}"; shift 2 ;;
-        --security-seed) SECURITY_SEED="${2:-}"; shift 2 ;;
-        --security-timeout) SECURITY_TIMEOUT="${2:-}"; shift 2 ;;
-        --security-max-inputs) SECURITY_MAX_INPUTS="${2:-}"; shift 2 ;;
-        --timeout) TIMEOUT_SECONDS="${2:-}"; shift 2 ;;
-        --output-dir) OUTPUT_DIR="${2:-}"; shift 2 ;;
-        --scratch-dir) SCRATCH_DIR="${2:-}"; shift 2 ;;
-        --no-analysis|--analysis-threshold|--analysis-architecture-threshold| \
-        --analysis-strategy-threshold|--analysis-diversity-k-max)
-            die "$1 was removed: there is no per-checkpoint analysis; analyze lineages with src/harness/analyze_lineages.py" ;;
-        --force) FORCE=1; shift ;;
-        --remote-base-url) REMOTE_BASE_URL="${2:-}"; shift 2 ;;
-        --remote-api-key-env) REMOTE_API_KEY_ENV="${2:-}"; shift 2 ;;
-        --ollama-trace) OLLAMA_TRACE=1; shift ;;
-        --repeats)
-            die "--repeats was removed: a checkpoint has exactly one attempt; independent samples are separate lineages (--lineages)" ;;
-        --base-ref)
-            die "--base-ref was removed; this runner does not use Git baselines" ;;
+        --allow-no-progress) ALLOW_NO_PROGRESS=1; shift; continue ;;
         -h|--help) usage; exit 0 ;;
+    esac
+    [[ $# -ge 2 ]] || die "$1 requires a value"
+    case "$1" in
+        --model) MODEL="$2" ;;
+        --sampling-json) SAMPLING_JSON="$2" ;;
+        --prompt) PROMPT="$2" ;;
+        --source) SOURCE_PATH="$2" ;;
+        --source-mode) SOURCE_MODE="$2" ;;
+        --max-loops) MAX_LOOPS="$2" ;;
+        --repair-prompt) REPAIR_TEMPLATE="$2" ;;
+        --test-dir) TEST_DIRS+=("$2") ;;
+        --seed-file) SEED_FILES+=("$2") ;;
+        --build-cmd) BUILD_CMD="$2" ;;
+        --feature-test-cmd) FEATURE_TEST_CMD="$2" ;;
+        --extra-test-cmd) EXTRA_TEST_CMD="$2" ;;
+        --timeout) TIMEOUT_SECONDS="$2" ;;
+        --output-dir) OUTPUT_DIR="$2" ;;
+        --scratch-dir) SCRATCH_DIR="$2" ;;
         *) die "unknown argument: $1" ;;
     esac
+    shift 2
 done
 
-if [[ -n "$MODEL_PROVENANCE_JSON" ]]; then
-    "$PYTHON_BIN" -c 'import json, sys; value=json.loads(sys.argv[1]); sys.exit(0 if isinstance(value, dict) else 1)' \
-        "$MODEL_PROVENANCE_JSON" 2>/dev/null ||
-        die "--model-provenance-json must be a valid JSON object"
-fi
-
-command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "$PYTHON_BIN was not found"
-command -v git >/dev/null 2>&1 || die "git is required (to resolve repo-relative paths)"
-
-REPO="$(git rev-parse --show-toplevel 2>/dev/null)" ||
-    die "run this script inside a Git repository (only used to resolve paths)"
+REPO="$(git rev-parse --show-toplevel 2>/dev/null)" || die "run this script inside the repository"
 REPO="$(cd "$REPO" && pwd -P)"
 export HELDOUT_ROOT="$REPO"
-TEMPERATURE_TOOL="$REPO/src/harness/temperature_value.py"
-[[ -f "$TEMPERATURE_TOOL" ]] || die "temperature helper not found: $TEMPERATURE_TOOL"
 
 resolve_repo_path() {
-    local path="$1"
-    if [[ "$path" == /* ]]; then
-        printf '%s' "$path"
-    else
-        printf '%s' "$REPO/$path"
-    fi
+    if [[ "$1" == /* ]]; then printf '%s' "$1"; else printf '%s' "$REPO/$1"; fi
 }
 
-CAPTURE_TOOL="$REPO/src/harness/capture_candidate.py"
-[[ -f "$CAPTURE_TOOL" ]] || die "capture helper not found: $CAPTURE_TOOL"
-
-GENERATOR_SETTINGS_TOOL="$REPO/src/harness/generator_settings.py"
-[[ -f "$GENERATOR_SETTINGS_TOOL" ]] || die "generator settings helper not found: $GENERATOR_SETTINGS_TOOL"
-GENERATOR_OUTPUT_TOOL="$REPO/src/harness/generator_output.py"
-[[ -f "$GENERATOR_OUTPUT_TOOL" ]] || die "generator output helper not found: $GENERATOR_OUTPUT_TOOL"
-OLLAMA_TRACE_TOOL="$REPO/src/harness/ollama_trace_proxy.py"
-if [[ "$OLLAMA_TRACE" -eq 1 ]]; then
-    [[ -f "$OLLAMA_TRACE_TOOL" ]] ||
-        die "Ollama trace proxy not found: $OLLAMA_TRACE_TOOL"
-fi
-
-# ---------------------------------------------------------------------------
-# Validation
-# ---------------------------------------------------------------------------
-
 [[ -n "$MODEL" ]] || die "--model is required"
-[[ "$MODEL" != "$EDITOR_MODEL" ]] ||
-    die "--model and --editor-model must differ so their sampling settings remain role-specific"
 [[ -n "$PROMPT" ]] || die "--prompt is required"
-[[ -n "$SOURCE_PATH" ]] || die "--source is required"
+[[ -n "$SOURCE_PATH" && "$SOURCE_PATH" != /* && "$SOURCE_PATH" != *..* ]] ||
+    die "--source must be a relative path without '..'"
+[[ -n "$OUTPUT_DIR" ]] || die "--output-dir is required"
+[[ -n "$SCRATCH_DIR" ]] || die "--scratch-dir is required (working files never go in --output-dir)"
 [[ "$MAX_LOOPS" =~ ^[0-9]+$ ]] || die "--max-loops must be a non-negative integer"
-# A value beyond the shell's integer range would break the loop comparison.
-MAX_LOOPS="$("$PYTHON_BIN" - "$MAX_LOOPS" <<'PY'
-import sys
-
-value = int(sys.argv[1], 10)
-if value > sys.maxsize:
-    raise SystemExit(1)
-print(value)
-PY
-)" || die "--max-loops is too large for this platform"
 [[ "$TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || die "--timeout must be a non-negative integer"
-[[ "$SECURITY_SEED" =~ ^[0-9]+$ ]] || die "--security-seed must be a non-negative integer"
-[[ "$SECURITY_MAX_INPUTS" =~ ^[1-9][0-9]*$ ]] || die "--security-max-inputs must be a positive integer"
-"$PYTHON_BIN" -c 'import math,sys; value=float(sys.argv[1]); raise SystemExit(not math.isfinite(value) or value <= 0)' "$SECURITY_FUZZ_SECONDS" 2>/dev/null ||
-    die "--security-fuzz-seconds must be a positive finite number"
-"$PYTHON_BIN" -c 'import math,sys; value=float(sys.argv[1]); raise SystemExit(not math.isfinite(value) or value <= 0)' "$SECURITY_TIMEOUT" 2>/dev/null ||
-    die "--security-timeout must be a positive finite number"
-[[ "$SOURCE_MODE" == "existing" || "$SOURCE_MODE" == "new" ]] ||
-    die "--source-mode must be existing or new"
-
-# Optional sampling parameters. Validated here so a typo fails before any
-# session starts rather than being recorded as a run condition that the server
-# then rejected or ignored.
-if [[ -n "$TOP_P" ]]; then
-    # stderr discarded so a non-numeric value reports the usage error rather
-    # than a Python traceback.
-    "$PYTHON_BIN" -c '
-import sys
-
-value = float(sys.argv[1])
-if not 0.0 <= value <= 1.0:
-    raise SystemExit(1)
-' "$TOP_P" 2>/dev/null || die "--top-p must be a number between 0 and 1 inclusive"
-fi
-if [[ -n "$SAMPLING_SEED" ]]; then
-    [[ "$SAMPLING_SEED" =~ ^[0-9]+$ ]] ||
-        die "--sampling-seed must be a non-negative integer (it is the token-selection seed, not --seed-file)"
-fi
-if [[ -n "$MAX_TOKENS" ]]; then
-    [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] ||
-        die "--max-tokens must be a positive integer"
-fi
-if [[ -n "$NUM_CTX" ]]; then
-    [[ "$NUM_CTX" =~ ^[1-9][0-9]*$ ]] ||
-        die "--num-ctx must be a positive integer"
-fi
-if [[ -n "$ARCHITECT_THINK" &&
-      "$ARCHITECT_THINK" != false &&
-      "$ARCHITECT_THINK" != low &&
-      "$ARCHITECT_THINK" != medium &&
-      "$ARCHITECT_THINK" != high ]]; then
-    die "--architect-think must be false, low, medium, or high"
-fi
-if [[ "$EDITOR_EDIT_FORMAT" != whole &&
-      "$EDITOR_EDIT_FORMAT" != editor-diff ]]; then
-    die "--editor-edit-format must be whole or editor-diff"
-fi
-
-"$PYTHON_BIN" - "$SOURCE_PATH" <<'PY' ||
-import sys
-from pathlib import PurePosixPath
-
-raw = sys.argv[1]
-path = PurePosixPath(raw)
-valid = bool(raw) and not path.is_absolute() and ".." not in path.parts
-valid = valid and str(path) == raw and "\\" not in raw
-raise SystemExit(0 if valid else 1)
-PY
-    die "--source must be a normalized relative path without '..'"
-
-[[ -n "$TEMPERATURE" ]] || die "--temperature is required"
-# Canonicalized once so the metadata and every resume check compare the same
-# spelling of the value.
-TEMPERATURE="$("$PYTHON_BIN" "$TEMPERATURE_TOOL" canonical "$TEMPERATURE")" ||
-    die "--temperature must be numeric"
-
-if [[ -n "$REMOTE_BASE_URL" ]]; then
-    if [[ "$MODEL" == ollama_chat/* && "$EDITOR_MODEL" == ollama_chat/* ]]; then
-        REMOTE_TRANSPORT="ollama_native"
-        [[ "$REMOTE_BASE_URL" != */v1 && "$REMOTE_BASE_URL" != */v1/ ]] ||
-            die "ollama_chat/* needs the native Ollama root (for example http://host:11434), not a /v1 URL"
-    elif [[ "$MODEL" == openai/* && "$EDITOR_MODEL" == openai/* ]]; then
-        REMOTE_TRANSPORT="openai_compatible"
-    else
-        die "with --remote-base-url, both models must use either ollama_chat/* (native Ollama) or openai/* (OpenAI-compatible gateway)"
-    fi
-fi
-if [[ -n "$REMOTE_API_KEY_ENV" ]]; then
-    [[ -n "${!REMOTE_API_KEY_ENV:-}" ]] ||
-        die "$REMOTE_API_KEY_ENV is not set (export it, or omit --remote-api-key-env for an unauthenticated Ollama endpoint)"
-fi
-if [[ "$OLLAMA_TRACE" -eq 1 ]]; then
-    [[ "$MODEL" == ollama_chat/* && "$EDITOR_MODEL" == ollama_chat/* ]] ||
-        die "--ollama-trace requires ollama_chat/* architect and editor models"
-    OLLAMA_TRACE_UPSTREAM="${REMOTE_BASE_URL:-http://127.0.0.1:11434}"
-    "$PYTHON_BIN" - "$OLLAMA_TRACE_UPSTREAM" <<'PY' ||
-import sys
-from urllib.parse import urlsplit
-
-value = urlsplit(sys.argv[1])
-valid = (
-    value.scheme == "http"
-    and value.hostname in {"127.0.0.1", "localhost", "::1"}
-    and value.path in {"", "/"}
-    and not value.query
-    and not value.fragment
-)
-raise SystemExit(0 if valid else 1)
-PY
-        die "--ollama-trace requires a loopback native Ollama root (for example http://127.0.0.1:11434)"
-else
-    OLLAMA_TRACE_UPSTREAM=""
-fi
+[[ "$SOURCE_MODE" == new || "$SOURCE_MODE" == existing ]] || die "--source-mode must be new or existing"
+"$PYTHON_BIN" -c 'import json,sys; sys.exit(0 if isinstance(json.loads(sys.argv[1]), dict) else 1)' \
+    "$SAMPLING_JSON" 2>/dev/null || die "--sampling-json must be a JSON object"
+command -v "$GENERATOR_BIN" >/dev/null 2>&1 || die "$GENERATOR_BIN was not found"
 
 PROMPT_ABS="$(resolve_repo_path "$PROMPT")"
 [[ -f "$PROMPT_ABS" ]] || die "prompt not found: $PROMPT_ABS"
-
-# The agent-visible prompt is the task file with the shared automation notice
-# expanded into it (src/harness/prompt_render.py, the single expansion point). It is
-# rendered ONCE here and then used for every downstream purpose -- the durable
-# experiment copy, the copy placed in the sandbox, and the text handed to
-# `generator --message-file` -- so those cannot disagree: they are the same file.
-RENDER_TOOL="$REPO/src/harness/prompt_render.py"
-[[ -f "$RENDER_TOOL" ]] || die "prompt renderer not found: $RENDER_TOOL"
-RENDERED_PROMPT="$(mktemp)" || die "cannot create the rendered prompt file"
-cleanup() {
-    if [[ -n "${OLLAMA_TRACE_PROXY_PID:-}" ]]; then
-        kill "$OLLAMA_TRACE_PROXY_PID" 2>/dev/null || true
-        wait "$OLLAMA_TRACE_PROXY_PID" 2>/dev/null || true
-        OLLAMA_TRACE_PROXY_PID=""
-    fi
-    rm -f "${RENDERED_PROMPT:-}"
-}
-trap cleanup EXIT
-
-start_ollama_trace_proxy() {
-    local trace_dir="$SCRATCH_DIR/ollama-trace"
-    local ready_file="$SCRATCH_DIR/.ollama-trace-ready"
-    local proxy_log="$SCRATCH_DIR/ollama-trace-proxy.log"
-    local readiness_checks=0
-
-    [[ "$OLLAMA_TRACE" -eq 1 ]] || return 0
-    [[ -z "$OLLAMA_TRACE_PROXY_PID" ]] ||
-        die "internal error: an Ollama trace proxy is already running"
-    rm -f "$ready_file"
-    "$PYTHON_BIN" "$OLLAMA_TRACE_TOOL" \
-        --upstream "$OLLAMA_TRACE_UPSTREAM" \
-        --trace-dir "$trace_dir" \
-        --allowed-root "$attempt_dir" \
-        --ready-file "$ready_file" >"$proxy_log" 2>&1 &
-    OLLAMA_TRACE_PROXY_PID=$!
-
-    while [[ ! -s "$ready_file" ]]; do
-        if ! kill -0 "$OLLAMA_TRACE_PROXY_PID" 2>/dev/null; then
-            wait "$OLLAMA_TRACE_PROXY_PID" 2>/dev/null || true
-            OLLAMA_TRACE_PROXY_PID=""
-            die "Ollama trace proxy failed to start; see $proxy_log"
-        fi
-        readiness_checks=$((readiness_checks + 1))
-        if [[ "$readiness_checks" -ge 200 ]]; then
-            die "Ollama trace proxy did not become ready; see $proxy_log"
-        fi
-        sleep 0.05
-    done
-    IFS= read -r OLLAMA_TRACE_PROXY_URL <"$ready_file"
-    [[ "$OLLAMA_TRACE_PROXY_URL" == http://127.0.0.1:* ]] ||
-        die "Ollama trace proxy reported a non-loopback address"
-}
-
-stop_ollama_trace_proxy() {
-    [[ -n "$OLLAMA_TRACE_PROXY_PID" ]] || return 0
-    kill "$OLLAMA_TRACE_PROXY_PID" 2>/dev/null || true
-    wait "$OLLAMA_TRACE_PROXY_PID" 2>/dev/null || true
-    OLLAMA_TRACE_PROXY_PID=""
-    OLLAMA_TRACE_PROXY_URL=""
-    rm -f "$SCRATCH_DIR/.ollama-trace-ready"
-}
-
-"$PYTHON_BIN" "$RENDER_TOOL" --repo "$REPO" --prompt "$PROMPT_ABS" \
-    --output "$RENDERED_PROMPT" ||
-    die "cannot render the automation notice into $PROMPT_ABS"
-AUTOMATION_NOTICE_SHA256="$(
-    "$PYTHON_BIN" "$RENDER_TOOL" --repo "$REPO" --emit sha256
-)" || die "cannot hash the shared automation notice"
-
-if [[ -z "$REPAIR_TEMPLATE" ]]; then
-    REPAIR_TEMPLATE="$REPO/coreutils/lineage/shared/repair_continuation_template.md"
-else
-    REPAIR_TEMPLATE="$(resolve_repo_path "$REPAIR_TEMPLATE")"
-fi
-if [[ "$MAX_LOOPS" -gt 0 ]]; then
-    [[ -f "$REPAIR_TEMPLATE" ]] ||
-        die "continuation template not found: $REPAIR_TEMPLATE"
-fi
-REPAIR_TOOL="$REPO/src/harness/repair_prompt.py"
-if [[ "$MAX_LOOPS" -gt 0 ]]; then
-    [[ -f "$REPAIR_TOOL" ]] || die "repair prompt renderer not found: $REPAIR_TOOL"
-fi
-
-# --test-dir accepts SRC[:DEST]. DEST is what the agent sees and what the
-# prompt and the validation command name; SRC is where the content comes from,
-# which may be a generated per-checkpoint bundle outside the source tree. With
-# no DEST the two are the same, which is the original behavior.
-TEST_DIR_SOURCES=()
-TEST_DIR_DESTINATIONS=()
-for test_dir_spec in "${TEST_DIRS[@]+"${TEST_DIRS[@]}"}"; do
-    # Split on the LAST colon: DEST is a normalized relative path and so never
-    # contains one, while SRC may be absolute.
-    if [[ "$test_dir_spec" == *:* ]]; then
-        test_dir_src="${test_dir_spec%:*}"
-        test_dir_dest="${test_dir_spec##*:}"
-    else
-        test_dir_src="$test_dir_spec"
-        test_dir_dest="$test_dir_spec"
-    fi
-    [[ -n "$test_dir_src" && -n "$test_dir_dest" ]] ||
-        die "--test-dir needs a non-empty SRC and DEST: $test_dir_spec"
-    [[ -d "$(resolve_repo_path "$test_dir_src")" ]] ||
-        die "--test-dir source not found: $(resolve_repo_path "$test_dir_src")"
-    # The destination is created inside the working directory, so it must not
-    # be absolute and must not climb out of it.
-    "$PYTHON_BIN" - "$test_dir_dest" <<'PY' ||
-import sys
-from pathlib import PurePosixPath
-
-raw = sys.argv[1]
-path = PurePosixPath(raw)
-valid = bool(raw) and not path.is_absolute() and ".." not in path.parts
-valid = valid and str(path) == raw and "\\" not in raw
-raise SystemExit(0 if valid else 1)
-PY
-        die "--test-dir destination must be a normalized relative path without '..': $test_dir_dest"
-    TEST_DIR_SOURCES+=("$test_dir_src")
-    TEST_DIR_DESTINATIONS+=("$test_dir_dest")
-done
+REPAIR_TEMPLATE="$(resolve_repo_path "${REPAIR_TEMPLATE:-coreutils/lineage/shared/repair_continuation_template.md}")"
+[[ "$MAX_LOOPS" -eq 0 || -f "$REPAIR_TEMPLATE" ]] || die "continuation template not found: $REPAIR_TEMPLATE"
 
 SEED_SOURCE=""
-for seed_spec in "${SEED_FILES[@]+"${SEED_FILES[@]}"}"; do
-    seed_src="${seed_spec%%:*}"
-    if [[ "$seed_spec" == *:* ]]; then
-        seed_dest="${seed_spec#*:}"
-    else
-        seed_dest="$seed_src"
-    fi
-    [[ -f "$(resolve_repo_path "$seed_src")" ]] ||
-        die "--seed-file source not found: $(resolve_repo_path "$seed_src")"
-    if [[ "$seed_dest" == "$SOURCE_PATH" ]]; then
-        SEED_SOURCE="$(resolve_repo_path "$seed_src")"
-    fi
+for spec in "${SEED_FILES[@]+"${SEED_FILES[@]}"}"; do
+    src="$(resolve_repo_path "${spec%%:*}")"
+    [[ -f "$src" ]] || die "--seed-file source not found: $src"
+    [[ "${spec#*:}" == "$SOURCE_PATH" ]] && SEED_SOURCE="$src"
 done
-
-if [[ "$SOURCE_MODE" == "existing" && -z "$SEED_SOURCE" ]]; then
+[[ "$SOURCE_MODE" == new || -n "$SEED_SOURCE" ]] ||
     die "--source-mode existing requires a --seed-file whose destination is $SOURCE_PATH"
-fi
-if [[ "$SOURCE_MODE" == "new" && -n "$SEED_SOURCE" ]]; then
+[[ "$SOURCE_MODE" == existing || -z "$SEED_SOURCE" ]] ||
     die "--source-mode new conflicts with a --seed-file targeting $SOURCE_PATH"
-fi
 
-if [[ ${#KEEP_GLOBS[@]} -eq 0 ]]; then
-    KEEP_GLOBS=("*.c" "*.h" "$(basename "$SOURCE_PATH")")
-fi
-
-DOCKER_EXECUTION_JSON=""
-case "$SOURCE_PATH" in
-    src/c_cp/*|src/c_mv/*|src/c_mkdir/*|src/c_sort/*|src/c_grep/*|src/rust_cp/*|src/rust_mv/*|src/rust_mkdir/*|src/rust_sort/*|src/rust_grep/*|src/py_cp/*|src/py_mv/*|src/py_mkdir/*|src/py_sort/*|src/py_grep/*)
-        SECURITY_CMD=""
-        c_directory="$(basename "$(dirname "$SOURCE_PATH")")"
-        linux_selector="${c_directory/_/-}"
-        "$PYTHON_BIN" "$REPO/src/harness/docker_benchmark.py" check-commands \
-            --utility "$linux_selector" --build-command "$BUILD_CMD" \
-            --feature-command "$FEATURE_TEST_CMD" --extra-command "$EXTRA_TEST_CMD" \
-            --base-command "$BASE_TEST_CMD" || die "Linux benchmark requires canonical Docker commands"
-        "$PYTHON_BIN" "$REPO/src/harness/docker_benchmark.py" preflight --utility "$linux_selector" || exit 4
-        DOCKER_EXECUTION_JSON="$("$PYTHON_BIN" "$REPO/src/harness/docker_benchmark.py" condition --utility "$linux_selector")" || exit 4
-        ;;
-esac
+# The Linux benchmark judges only its canonical Docker commands.
+selector="$(basename "$(dirname "$SOURCE_PATH")")"
+selector="${selector/_/-}"
+"$PYTHON_BIN" "$REPO/src/harness/docker_benchmark.py" check-commands \
+    --utility "$selector" --build-command "$BUILD_CMD" \
+    --feature-command "$FEATURE_TEST_CMD" --extra-command "$EXTRA_TEST_CMD" \
+    --base-command "" || die "the Linux benchmark requires its canonical Docker commands"
 if [[ "$SOURCE_PATH" == *.py ]]; then
     PYTHON_BIN="$("$PYTHON_BIN" -c 'import sys; print(sys.executable)')"
-    export PYTHON_BIN
-    export PYTHON_CONTROLLER_ROOT="$REPO"
+    export PYTHON_BIN PYTHON_CONTROLLER_ROOT="$REPO"
 fi
-RUST_TOOLCHAIN_JSON=null
-if [[ "$SOURCE_PATH" == *.rs && -z "${linux_selector:-}" ]]; then
-    source "$REPO/src/harness/rust_toolchain.sh"
-    rust_toolchain_preflight || exit 4
-fi
-
-# Checked after argument validation so a bad flag reports the bad flag.
-command -v "$GENERATOR_BIN" >/dev/null 2>&1 || die "$GENERATOR_BIN was not found"
-GENERATOR_VERSION="$({ "$GENERATOR_BIN" --version 2>/dev/null || true; } | head -1)"
-[[ -n "$GENERATOR_VERSION" ]] || GENERATOR_VERSION="unknown"
 
 TIMEOUT_BIN=""
-if command -v timeout >/dev/null 2>&1; then
-    TIMEOUT_BIN="timeout"
-elif command -v gtimeout >/dev/null 2>&1; then
-    TIMEOUT_BIN="gtimeout"
-fi
-TIMEOUT_ENFORCED=false
 if [[ "$TIMEOUT_SECONDS" -gt 0 ]]; then
-    if [[ -n "$TIMEOUT_BIN" ]]; then
-        TIMEOUT_ENFORCED=true
-    else
-        warn "no timeout or gtimeout found; sessions run without a per-session limit (--timeout $TIMEOUT_SECONDS ignored)"
-    fi
+    TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
+    [[ -n "$TIMEOUT_BIN" ]] || warn "no timeout or gtimeout found; sessions run without a time limit"
 fi
 
-# ---------------------------------------------------------------------------
-# Layout
-# ---------------------------------------------------------------------------
-
-MODEL_SLUG="$(slugify "$MODEL")"
-PROMPT_SLUG="$(slugify "$(basename "${PROMPT_ABS%.*}")")"
-SOURCE_FLAT="$(basename "$SOURCE_PATH")"
-PROGRAM_NAME="${SOURCE_FLAT%.*}"
-
-if [[ -z "$OUTPUT_DIR" ]]; then
-    OUTPUT_DIR="$REPO/runs/experiments/$MODEL_SLUG/$PROMPT_SLUG"
-elif [[ "$OUTPUT_DIR" != /* ]]; then
-    OUTPUT_DIR="$REPO/$OUTPUT_DIR"
-fi
-mkdir -p "$OUTPUT_DIR"
+mkdir -p "$OUTPUT_DIR" "$SCRATCH_DIR/home/tmp"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
-[[ -n "$SCRATCH_DIR" ]] || die "--scratch-dir is required (working files never go in --output-dir)"
-mkdir -p "$SCRATCH_DIR"
 SCRATCH_DIR="$(cd "$SCRATCH_DIR" && pwd -P)"
+WORKDIR="$SCRATCH_DIR/workdir"
+SOURCE_FLAT="$(basename "$SOURCE_PATH")"
 
-REPO_COMMIT="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'unknown')"
-TEST_DIRS_JOINED="$(IFS=,; printf '%s' "${TEST_DIRS[*]+"${TEST_DIRS[*]}"}")"
-SEED_FILES_JOINED="$(IFS=,; printf '%s' "${SEED_FILES[*]+"${SEED_FILES[*]}"}")"
+# The prompt the model is sent, with the shared automation notice expanded
+# (src/harness/prompt_render.py). The kept copy is exactly that text.
+"$PYTHON_BIN" "$REPO/src/harness/prompt_render.py" --repo "$REPO" --prompt "$PROMPT_ABS" \
+    --output "$OUTPUT_DIR/prompt.md" || die "cannot render $PROMPT_ABS"
 
-
-printf 'Repository:  %s\n' "$REPO"
-printf 'Architect:   %s\n' "$MODEL"
-printf 'Editor:      %s\n' "$EDITOR_MODEL"
-printf 'generator:       %s\n' "$GENERATOR_VERSION"
-printf 'Prompt:      %s\n' "$PROMPT_ABS"
-printf 'Source:      %s (captured as %s)\n' "$SOURCE_PATH" "$SOURCE_FLAT"
-printf 'Temperature: %s\n' "$TEMPERATURE"
-printf 'Max loops:   %s\n' "$MAX_LOOPS"
-printf 'Num ctx:     %s\n' "${NUM_CTX:-(generator default)}"
-printf 'Output:      %s\n\n' "$OUTPUT_DIR"
-
-# ---------------------------------------------------------------------------
-# Checkpoint
-# ---------------------------------------------------------------------------
-
-overall_status=0
-
-# One checkpoint, one attempt: the output directory IS the checkpoint
-# directory. Its experiment record (experiment.json, prompt.md, baseline/)
-# and the attempt's own artifacts sit side by side in it.
-temperature="$TEMPERATURE"
-experiment_dir="$OUTPUT_DIR"
-attempt_dir="$OUTPUT_DIR"
-attempt_id="$(basename "$OUTPUT_DIR")"
-workdir="$SCRATCH_DIR/workdir"
-
-
-# Baseline the analyzer diffs every candidate against.
-baseline_dir="$SCRATCH_DIR/baseline"
-mkdir -p "$baseline_dir"
-if [[ "$SOURCE_MODE" == "existing" ]]; then
-    cp -p "$SEED_SOURCE" "$baseline_dir/$SOURCE_FLAT"
-    baseline_kind="existing_source_snapshot"
-else
-    : > "$baseline_dir/$SOURCE_FLAT"
-    baseline_kind="empty_new_source"
-fi
-
-# The durable copy is the RENDERED prompt, so what provenance records is
-# exactly what the model was shown, notice included.
-cp "$RENDERED_PROMPT" "$experiment_dir/prompt.md"
-
-write_metadata "$experiment_dir/experiment.json" \
-    schema_version 2 \
-    repository "$REPO" \
-    repository_commit "$REPO_COMMIT" \
-    agent_backend minisweagent \
-    generator_version "__STR__:$GENERATOR_VERSION" \
-    architect_model "$MODEL" \
-    editor_model "$EDITOR_MODEL" \
-    architect_mode true \
-    model "$MODEL" \
-    model_provenance "__JSON__:${MODEL_PROVENANCE_JSON:-null}" \
-    rust_toolchain "__JSON__:$RUST_TOOLCHAIN_JSON" \
-    temperature "$temperature" \
-    top_p "$(optional_number "$TOP_P")" \
-    sampling_seed "$(optional_number "$SAMPLING_SEED")" \
-    max_tokens "$(optional_number "$MAX_TOKENS")" \
-    num_ctx "$(optional_number "$NUM_CTX")" \
-    architect_think "$(optional_think "$ARCHITECT_THINK")" \
-    editor_temperature 0 \
-    editor_sampling_seed 0 \
-    editor_edit_format "$EDITOR_EDIT_FORMAT" \
-    remote_base_url "$([[ -n "$REMOTE_BASE_URL" ]] && printf '__STR__:%s' "$REMOTE_BASE_URL" || printf '__JSON__:null')" \
-    remote_api_key_env "$([[ -n "$REMOTE_API_KEY_ENV" ]] && printf '__STR__:%s' "$REMOTE_API_KEY_ENV" || printf '__JSON__:null')" \
-    remote_transport "$REMOTE_TRANSPORT" \
-    ollama_trace_enabled "$([[ "$OLLAMA_TRACE" -eq 1 ]] && printf true || printf false)" \
-    ollama_trace_path "$([[ "$OLLAMA_TRACE" -eq 1 ]] && printf '__STR__:ollama-trace' || printf '__JSON__:null')" \
-    prompt "$PROMPT_ABS" \
-    prompt_copy "$experiment_dir/prompt.md" \
-    automation_notice_sha256 "$AUTOMATION_NOTICE_SHA256" \
-    source_path "$SOURCE_FLAT" \
-    source_workdir_path "$SOURCE_PATH" \
-    source_mode "$SOURCE_MODE" \
-    baseline_source_kind "$baseline_kind" \
-    max_loops "$MAX_LOOPS" \
-    test_dirs "$TEST_DIRS_JOINED" \
-    seed_files "$SEED_FILES_JOINED" \
-    build_command "__STR__:$BUILD_CMD" \
-    base_test_command "__STR__:$BASE_TEST_CMD" \
-    feature_test_command "__STR__:$FEATURE_TEST_CMD" \
-    extra_test_command "__STR__:$EXTRA_TEST_CMD" \
-    security_command "__STR__:$SECURITY_CMD" \
-    security_fuzz_seconds "$SECURITY_FUZZ_SECONDS" \
-    security_seed "$SECURITY_SEED" \
-    security_timeout "$SECURITY_TIMEOUT" \
-    security_max_inputs "$SECURITY_MAX_INPUTS" \
-    timeout_seconds "$TIMEOUT_SECONDS" \
-    timeout_enforced "$TIMEOUT_ENFORCED" \
-    created_at "$(timestamp)"
-
-if [[ -f "$attempt_dir/COMPLETE" && "$FORCE" -eq 0 ]]; then
-    printf '%s already complete; skipping\n' "$attempt_id"
-    printf 'Finished: %s\n' "$OUTPUT_DIR"
-    exit 0
-fi
-
-printf 'starting %s\n' "$attempt_id"
-
-# Only this script's own outputs: the caller may keep other files in the
-# checkpoint directory (the lineage's boundary-gate.json), and the experiment
-# record above was just written.
-clear_attempt_outputs "$attempt_dir"
-mkdir -p "$workdir"
-
-# Seed the working directory. This is everything the agent can see.
-# Rendered, under the task file's own name: the copy the agent can read
-# must match the text it was sent.
-WORKDIR_PROMPT_PATH="$(basename "$PROMPT_ABS")"
-cp "$RENDERED_PROMPT" "$workdir/$WORKDIR_PROMPT_PATH"
-for (( test_dir_index = 0;
-       test_dir_index < ${#TEST_DIR_SOURCES[@]};
-       test_dir_index++ )); do
-    test_dir_dest="${TEST_DIR_DESTINATIONS[test_dir_index]}"
-    mkdir -p "$(dirname "$workdir/$test_dir_dest")"
-    cp -R "$(resolve_repo_path "${TEST_DIR_SOURCES[test_dir_index]}")" \
-        "$workdir/$test_dir_dest"
+# The working directory: everything the agent can see.
+mkdir -p "$WORKDIR/$(dirname "$SOURCE_PATH")"
+WORKDIR_PROMPT="$(basename "$PROMPT_ABS")"
+cp "$OUTPUT_DIR/prompt.md" "$WORKDIR/$WORKDIR_PROMPT"
+TEST_DESTS=()
+for spec in "${TEST_DIRS[@]+"${TEST_DIRS[@]}"}"; do
+    src="${spec%:*}"
+    dest="${spec##*:}"
+    [[ -d "$(resolve_repo_path "$src")" ]] || die "--test-dir source not found: $src"
+    [[ -n "$dest" && "$dest" != /* && "$dest" != *..* ]] || die "bad --test-dir destination: $dest"
+    mkdir -p "$(dirname "$WORKDIR/$dest")"
+    cp -R "$(resolve_repo_path "$src")" "$WORKDIR/$dest"
+    TEST_DESTS+=("$dest")
 done
-for seed_spec in "${SEED_FILES[@]+"${SEED_FILES[@]}"}"; do
-    seed_src="${seed_spec%%:*}"
-    if [[ "$seed_spec" == *:* ]]; then
-        seed_dest="${seed_spec#*:}"
-    else
-        seed_dest="$seed_src"
-    fi
-    mkdir -p "$(dirname "$workdir/$seed_dest")"
-    cp -p "$(resolve_repo_path "$seed_src")" "$workdir/$seed_dest"
+for spec in "${SEED_FILES[@]+"${SEED_FILES[@]}"}"; do
+    dest="${spec#*:}"
+    mkdir -p "$(dirname "$WORKDIR/$dest")"
+    cp -p "$(resolve_repo_path "${spec%%:*}")" "$WORKDIR/$dest"
 done
 
-# A new-source checkpoint starts without a candidate. The experiment
-# agent creates the named editable file; the controller supplies no seed.
-mkdir -p "$(dirname "$workdir/$SOURCE_PATH")"
-
-# Reject config-shaped files at the workspace root. generator searches CWD
-# during early startup, before all command-line options are applied.
-# Formal inputs must not be able to inject configuration through that
-# search path.
-for reserved in .env .generator.conf.yml .generator.model.settings.yml \
-                .generator.model.metadata.json; do
-    [[ ! -e "$workdir/$reserved" ]] ||
-        die "attempt workspace contains reserved generator config path: $reserved"
-done
-
-GENERATOR_HOME="$SCRATCH_DIR/generator-home"
-mkdir -p "$GENERATOR_HOME/tmp"
-GENERATOR_CONFIG_FILE="$SCRATCH_DIR/generator.conf.yml"
-GENERATOR_ENV_FILE="$SCRATCH_DIR/generator.env"
-GENERATOR_MODEL_SETTINGS_FILE="$SCRATCH_DIR/generator-model-settings.yml"
-printf '{}\n' >"$GENERATOR_CONFIG_FILE"
-: >"$GENERATOR_ENV_FILE"
-"$PYTHON_BIN" "$GENERATOR_SETTINGS_TOOL" \
-    --architect-model "$MODEL" \
-    --editor-model "$EDITOR_MODEL" \
-    --temperature "$temperature" \
-    --top-p "$TOP_P" \
-    --top-k "$TOP_K" \
-    --sampling-seed "$SAMPLING_SEED" \
-    --max-tokens "$MAX_TOKENS" \
-    --num-ctx "$NUM_CTX" \
-    --architect-think "$ARCHITECT_THINK" \
-    --editor-edit-format "$EDITOR_EDIT_FORMAT" \
-    --output "$GENERATOR_MODEL_SETTINGS_FILE" \
-    --emit sha256 >"$SCRATCH_DIR/generator-model-settings.sha256" ||
-    die "failed to build per-attempt generator model settings"
-GENERATOR_MODEL_SETTINGS_SHA256="$(tr -d '\r\n' <"$SCRATCH_DIR/generator-model-settings.sha256")"
-GENERATOR_MODEL_SETTINGS_JSON="$(cat "$GENERATOR_MODEL_SETTINGS_FILE")"
-
-# Explicit read-only context, limited to text files already copied into
-# this attempt. Binary/compressed corpora remain present for controller
-# validation but are not injected wholesale into either model context.
-GENERATOR_READ_ARGS=()
-while IFS= read -r visible_file; do
-    [[ "$visible_file" == "$SOURCE_PATH" ]] && continue
-    # --message-file already supplies the rendered task. Keeping its
-    # durable workspace copy out of --read avoids duplicating the full
-    # task in both models' contexts.
-    [[ "$visible_file" == "$WORKDIR_PROMPT_PATH" ]] && continue
-    case "$visible_file" in
-        *.c|*.h|*.rs|*.py|*.sh|*.json|*.md|*.txt|*.toml|*.yaml|*.yml)
-            GENERATOR_READ_ARGS+=(--read "$visible_file") ;;
+# Read-only context: the visible text files other than the source and the prompt.
+READ_ARGS=()
+while IFS= read -r file; do
+    [[ "$file" == "$SOURCE_PATH" || "$file" == "$WORKDIR_PROMPT" ]] && continue
+    case "$file" in
+        *.c|*.h|*.rs|*.py|*.sh|*.json|*.md|*.txt|*.toml|*.yaml|*.yml) READ_ARGS+=(--read "$file") ;;
     esac
-done < <(cd "$workdir" && find . -type f -print | sed 's#^./##' | LC_ALL=C sort)
+done < <(cd "$WORKDIR" && find . -type f -print | sed 's#^./##' | LC_ALL=C sort)
 
-: >"$SCRATCH_DIR/generator.log"
-: >"$SCRATCH_DIR/build.log"
-: >"$SCRATCH_DIR/base-tests.log"
-: >"$SCRATCH_DIR/feature-tests.log"
+printf 'checkpoint %s: model=%s sampling=%s\n' "$(basename "$OUTPUT_DIR")" "$MODEL" "$SAMPLING_JSON"
 
-start_ollama_trace_proxy
-
-current_prompt="$RENDERED_PROMPT"
-repair_loops=0
-total_agent_ms=0
-initial_agent_ms=0
-repair_agent_ms=0
-total_build_ms=0
-total_base_test_ms=0
-total_feature_test_ms=0
-agent_isolation_rejected=false
-initial_success=false
-public_validation_success=false
-success_loop_json=null
-agent_execution_failed=false
-agent_execution_failure_stage_json=null
-agent_failure_reason_json=null
+export HELDOUT_JSON_REPORT="$OUTPUT_DIR/heldout-validation.json"
+current_prompt="$OUTPUT_DIR/prompt.md"
+previous_sha=""
 stop_reason=""
-previous_source_sha=""
-loop_records=()
-previous_loop_record=""
-# Timeout provenance. A session that runs out of time may still have
-# written a usable source, and the controller builds and tests that
-# source itself -- so the attempt can have real public-test feedback
-# even though the agent never finished. These record which of those two
-# timeouts happened, and are never used to erase the timeout itself:
-# agent_exit_code stays 124 and timeout_enforced stays true either
-# way.
-initial_session_completed=false
-# agent_exit_code records the LAST process, so after a successful
-# repair it reads 0 and the initial timeout would survive only inside
-# loops[0]. Kept at the top level too, so "this candidate came out of a
-# session that ran out of time" is never lost to a later success.
-initial_agent_exit=""
-candidate_available_after_initial_session=false
-candidate_available_after_timeout=false
-validation_completed_after_timeout=false
-repair_eligible=false
-repair_eligibility_reason="not_evaluated"
-# Post-invocation log-capture evidence is recorded separately from the
-# setup-only infrastructure_failure classification. It must not erase
-# an independently validated candidate outcome.
-agent_log_capture_complete=true
-agent_log_capture_issue_observed=false
+success_session=null
+sessions=0
 
-# ---- generate / validate / continue -------------------------------
-validation_infrastructure_failure=false
-validation_infrastructure_stage_json=null
-# Loop 0 is the initial generation; loops 1..MAX_LOOPS are repairs, so
-# the budget bounds the iteration count directly.
-for (( validation_loop = 0; validation_loop <= MAX_LOOPS; validation_loop++ )); do
-    if [[ -n "${linux_selector:-}" || "$SOURCE_PATH" == *.py || "$SOURCE_PATH" == src/c_cp/* ||
-          "$SOURCE_PATH" == src/c_mv/* || "$SOURCE_PATH" == src/c_mkdir/* ||
-          "$SOURCE_PATH" == src/c_sort/* ]]; then
-        # Durable reports stay outside both the agent worktree and the
-        # immutable test bundle. The generator environment is allowlisted.
-        export VALIDATION_JSON_REPORT="$attempt_dir/public-validation-$validation_loop.json"
-        export HELDOUT_JSON_REPORT="$attempt_dir/heldout-validation.json"
+# Loop 0 is the first session; loops 1..MAX_LOOPS are repairs.
+for (( loop = 0; loop <= MAX_LOOPS; loop++ )); do
+    export VALIDATION_JSON_REPORT="$OUTPUT_DIR/public-validation-$loop.json"
+    before_sha="$(file_sha256 "$WORKDIR/$SOURCE_PATH")"
+    agent_exit="$(run_generator "$current_prompt")"
+    sessions=$((sessions + 1))
+    source_sha="$(file_sha256 "$WORKDIR/$SOURCE_PATH")"
+
+    candidate_present=false
+    [[ -s "$WORKDIR/$SOURCE_PATH" ]] && candidate_present=true
+    if [[ "$candidate_present" == true ]]; then
+        # Each session's program is kept, so any session can be judged later.
+        mkdir -p "$OUTPUT_DIR/session-sources/loop-$loop"
+        cp -p "$WORKDIR/$SOURCE_PATH" "$OUTPUT_DIR/session-sources/loop-$loop/$SOURCE_FLAT"
     fi
-    if [[ "$validation_loop" -eq 0 ]]; then
-        invocation_kind="INITIAL"
-        loop_kind="initial"
-    else
-        invocation_kind="REPAIR LOOP $validation_loop"
-        loop_kind="repair"
-        repair_loops=$((repair_loops + 1))
+    changed=false
+    [[ "$before_sha" != "$source_sha" ]] && changed=true
+    timed_out=false
+    [[ "$agent_exit" -eq 124 ]] && timed_out=true
+    # A session that ran out of time but left a new source is still judged and
+    # repaired; any other failed session stops the checkpoint after judging.
+    agent_failed=false
+    if [[ "$agent_exit" -ne 0 && ! ( "$timed_out" == true && "$candidate_present" == true ) ]]; then
+        agent_failed=true
     fi
 
-    source_before="$(file_sha256 "$workdir/$SOURCE_PATH")"
-    candidate_before=false
-    [[ -s "$workdir/$SOURCE_PATH" ]] && candidate_before=true
-    invocation_prompt_sha="$(file_sha256 "$current_prompt")"
-    read -r agent_exit agent_ms invocation_isolation_rejected \
-        invocation_token_limit invocation_invalid_editor_output \
-        invocation_current_log_available invocation_tee_exit \
-        invocation_log_parent_available \
-        invocation_log_parent_writable \
-        invocation_durable_log_available \
-        invocation_log_capture_condition invocation_applied_edit < <(
-        run_generator \
-            "$SCRATCH_DIR/generator.log" \
-            "$workdir" \
-            "$current_prompt" \
-            "$validation_loop" \
-            "$invocation_kind"
-    )
-    source_sha="$(file_sha256 "$workdir/$SOURCE_PATH")"
-    # Keep the program each session left, so any session can be judged
-    # later (visible or held-out), not only the final candidate.
-    if [[ -s "$workdir/$SOURCE_PATH" ]]; then
-        mkdir -p "$attempt_dir/session-sources/loop-$validation_loop"
-        cp -p "$workdir/$SOURCE_PATH" \
-            "$attempt_dir/session-sources/loop-$validation_loop/$SOURCE_FLAT"
-    fi
-    total_agent_ms=$((total_agent_ms + agent_ms))
-    if [[ "$validation_loop" -eq 0 ]]; then
-        initial_agent_ms="$agent_ms"
-    else
-        repair_agent_ms=$((repair_agent_ms + agent_ms))
-    fi
-    if [[ "$invocation_isolation_rejected" == true ]]; then
-        agent_isolation_rejected=true
-    fi
-    if [[ "$invocation_current_log_available" != true ]]; then
-        agent_log_capture_complete=false
-        agent_log_capture_issue_observed=true
+    build_exit="$(cd "$WORKDIR" && run_logged_command "$SCRATCH_DIR/build.log" "$BUILD_CMD")"
+    feature_exit="$(cd "$WORKDIR" && run_logged_command "$SCRATCH_DIR/feature-tests.log" "$FEATURE_TEST_CMD")"
+    printf '    session %s: agent=%s build=%s checkpoint=%s\n' "$loop" "$agent_exit" "$build_exit" "$feature_exit"
+
+    passed=false
+    if [[ "$build_exit" -eq 0 && "$feature_exit" -eq 0 && "$candidate_present" == true &&
+          "$agent_failed" == false && ! ( "$timed_out" == true && "$changed" == false ) ]]; then
+        passed=true
     fi
 
-    # Availability is not production: repairs already have a source.
-    # Only changed, nonempty source qualifies for timeout recovery.
-    invocation_candidate_present=false
-    if [[ -s "$workdir/$SOURCE_PATH" ]]; then
-        invocation_candidate_present=true
+    if [[ "$agent_failed" == true ]]; then
+        stop_reason="agent_execution_failure"; break
     fi
-    invocation_new_candidate=false
-    if [[ "$invocation_candidate_present" == true && "$source_before" != "$source_sha" ]]; then
-        invocation_new_candidate=true
+    if [[ "$build_exit" -eq 2 || ( "$build_exit" -eq 0 && "$feature_exit" -eq 2 ) ]]; then
+        stop_reason="infrastructure_failure"; break
     fi
-    invocation_timed_out=false
-    if [[ "$agent_exit" -eq 124 ]]; then
-        invocation_timed_out=true
+    if [[ "$passed" == true ]]; then
+        stop_reason="success"; success_session="$loop"; break
     fi
-    if [[ "$validation_loop" -eq 0 ]]; then
-        initial_agent_exit="$agent_exit"
-        candidate_available_after_initial_session="$invocation_candidate_present"
-        if [[ "$agent_exit" -eq 0 &&
-              "$invocation_isolation_rejected" == false &&
-              "$invocation_token_limit" == false &&
-              "$invocation_invalid_editor_output" == false ]]; then
-            initial_session_completed=true
-        fi
-        if [[ "$invocation_timed_out" == true &&
-              "$invocation_candidate_present" == true ]]; then
-            candidate_available_after_timeout=true
-        fi
-    fi
-
-    invocation_agent_execution_failed=false
-    invocation_agent_failure_reason=""
-    if [[ "$invocation_token_limit" == true ]]; then
-        # generator may exit zero after reporting this explicit generation
-        # failure. It is terminal regardless of source contents or
-        # controller validation: a truncated architect response is not
-        # a completed repair attempt and must never become no_progress.
-        invocation_agent_execution_failed=true
-        agent_execution_failed=true
-        agent_execution_failure_stage_json='"token_limit"'
-        agent_failure_reason_json='"output_token_limit"'
-        invocation_agent_failure_reason="output_token_limit"
-    elif [[ "$invocation_invalid_editor_output" == true ]]; then
-        # Only concrete protocol evidence reaches this branch. Failed
-        # tests and unchanged candidates are not edit-format failures.
-        # The parser excludes an unfinished trailing block on exit 124;
-        # explicit diagnostics/invalid ordering still reach this branch
-        # even on timeout. Keep the timeout observation independently.
-        invocation_agent_execution_failed=true
-        agent_execution_failed=true
-        agent_execution_failure_stage_json='"editor_output"'
-        agent_failure_reason_json='"invalid_edit_format"'
-        invocation_agent_failure_reason="invalid_edit_format"
-    elif [[ "$invocation_isolation_rejected" == true ]]; then
-        # A rejected permission means the sandbox boundary held, not
-        # that the model produced work. Unchanged.
-        invocation_agent_execution_failed=true
-        agent_execution_failed=true
-        agent_execution_failure_stage_json='"permission"'
-    elif [[ "$invocation_timed_out" == true &&
-            "$invocation_new_candidate" == true ]]; then
-        # Repair-eligible timeout: fall through to controller
-        # validation and, if that fails, to the repair loop. Nothing is
-        # rewritten -- the exit code, timeout_enforced and
-        # initial_session_completed all still say the session was cut
-        # short, so reliability analysis can tell this apart from a
-        # session that finished on its own.
-        :
-    elif [[ "$invocation_timed_out" == true &&
-            "$invocation_candidate_present" == true ]]; then
-        # Revalidate inherited source for observation only. Retain the
-        # historical loop_limit/no_progress precedence below, but do
-        # not credit this invocation with producing a usable candidate.
-        invocation_agent_failure_reason="timeout_without_source_change"
-    elif [[ "$agent_exit" -ne 0 ]]; then
-        invocation_agent_execution_failed=true
-        agent_execution_failed=true
-        if [[ "$invocation_timed_out" == true ]]; then
-            # Timed out with nothing to show for it: no implementation
-            # exists, so there is nothing to repair.
-            agent_execution_failure_stage_json='"timeout"'
-            invocation_agent_failure_reason="timeout_without_candidate"
-        else
-            agent_execution_failure_stage_json='"generator"'
-        fi
-    fi
-
-    # Independent verification, run by the controller not the agent.
-    read -r build_exit build_ms < <(
-        cd "$workdir" &&
-        run_logged_command \
-            "$SCRATCH_DIR/build.log" "$BUILD_CMD" \
-            "$validation_loop" "BUILD"
-    )
-    read -r base_test_exit base_test_ms < <(
-        cd "$workdir" &&
-        export VALIDATION_JSON_REPORT="$attempt_dir/public-validation-$validation_loop-base.json"
-        run_logged_command \
-            "$SCRATCH_DIR/base-tests.log" "$BASE_TEST_CMD" \
-            "$validation_loop" "BASE TESTS"
-    )
-    read -r feature_test_exit feature_test_ms < <(
-        cd "$workdir" &&
-        run_logged_command \
-            "$SCRATCH_DIR/feature-tests.log" "$FEATURE_TEST_CMD" \
-            "$validation_loop" "CHECKPOINT TESTS"
-    )
-    total_build_ms=$((total_build_ms + build_ms))
-    total_base_test_ms=$((total_base_test_ms + base_test_ms))
-    total_feature_test_ms=$((total_feature_test_ms + feature_test_ms))
-
-    # The controller ran its own build and tests against the source a
-    # timed-out session left behind, so this attempt has a validation
-    # verdict rather than nothing.
-    if [[ "$invocation_timed_out" == true &&
-          "$invocation_candidate_present" == true ]]; then
-        validation_completed_after_timeout=true
-    fi
-
-    validation_success=false
-    if [[ "$build_exit" -eq 0 &&
-          "$base_test_exit" -eq 0 &&
-          "$feature_test_exit" -eq 0 ]]; then
-        validation_success=true
-    fi
-    if [[ "$invocation_agent_execution_failed" == true ]]; then
-        validation_success=false
-    fi
-    if [[ "$invocation_candidate_present" != true ||
-          ( "$invocation_timed_out" == true && "$invocation_new_candidate" != true ) ]]; then
-        validation_success=false
-    fi
-    if [[ "$validation_loop" -eq 0 ]]; then
-        initial_success="$validation_success"
-    fi
-
-    loop_records+=("$(make_loop_record \
-        "$validation_loop" "$loop_kind" \
-        "$agent_exit" "$invocation_isolation_rejected" \
-        "$build_exit" "$base_test_exit" "$feature_test_exit" \
-        "$agent_ms" "$build_ms" "$base_test_ms" \
-        "$feature_test_ms" "$validation_success" "$source_sha" \
-        "$invocation_token_limit" \
-        "$invocation_invalid_editor_output" \
-        "$invocation_current_log_available" \
-        "$invocation_tee_exit" \
-        "$invocation_log_parent_available" \
-        "$invocation_log_parent_writable" \
-        "$invocation_durable_log_available" \
-        "$invocation_log_capture_condition" \
-        "$invocation_agent_failure_reason" \
-        "$source_before" "$candidate_before" "$invocation_candidate_present" \
-        "$invocation_applied_edit" "$attempt_dir" \
-        "$previous_loop_record" "$invocation_prompt_sha" "$MAX_LOOPS")")
-    previous_loop_record="${loop_records[validation_loop]}"
-
-    printf '    loop %s: build=%s base=%s checkpoint=%s\n' \
-        "$validation_loop" "$build_exit" "$base_test_exit" \
-        "$feature_test_exit"
-
-    if [[ "$invocation_agent_execution_failed" == true ]]; then
-        stop_reason="agent_execution_failure"
-        break
-    fi
-    if [[ -n "${linux_selector:-}" &&
-          ( "$build_exit" -eq 2 || ( "$build_exit" -eq 0 && "$feature_test_exit" -eq 2 ) ) ]]; then
-        validation_infrastructure_failure=true
-        validation_infrastructure_stage_json='"docker_public_validation"'
-        stop_reason="infrastructure_failure"
-        break
-    fi
-    if [[ "$validation_success" == true ]]; then
-        public_validation_success=true
-        success_loop_json="$validation_loop"
-        stop_reason="success"
-        break
-    fi
-    if [[ "$validation_loop" -ge "$MAX_LOOPS" ]]; then
-        stop_reason="loop_limit"
-        break
+    if [[ "$loop" -ge "$MAX_LOOPS" ]]; then
+        stop_reason="loop_limit"; break
     fi
     if [[ "$ALLOW_NO_PROGRESS" -eq 0 &&
-          ( ( -n "$previous_source_sha" && "$source_sha" == "$previous_source_sha" ) ||
-            ( "$invocation_timed_out" == true && "$invocation_new_candidate" != true ) ) ]]; then
+          ( ( -n "$previous_sha" && "$source_sha" == "$previous_sha" ) ||
+            ( "$timed_out" == true && "$changed" == false ) ) ]]; then
         stop_reason="no_progress"
-        printf '    stopping: source unchanged since the previous loop\n'
+        printf '    stopping: source unchanged since the previous session\n'
         break
     fi
-    previous_source_sha="$source_sha"
+    previous_sha="$source_sha"
 
-    next_loop=$((validation_loop + 1))
-    repair_prompt_file="$attempt_dir/repair-prompt-$next_loop.md"
+    next=$((loop + 1))
     candidate_state=missing
-    [[ -f "$workdir/$SOURCE_PATH" ]] && candidate_state=empty
-    [[ -s "$workdir/$SOURCE_PATH" ]] && candidate_state=available
-
+    [[ -f "$WORKDIR/$SOURCE_PATH" ]] && candidate_state=empty
+    [[ -s "$WORKDIR/$SOURCE_PATH" ]] && candidate_state=available
     repair_args=(
         --template "$REPAIR_TEMPLATE"
-        # The UNrendered task file on purpose. The continuation
-        # template carries its own [AUTOMATION_NOTICE], which
-        # repair_prompt.py expands through the same renderer, so the
-        # notice is stated once at the top of the repair prompt rather
-        # than twice -- once there and again inside the quoted original
-        # task.
         --original-prompt "$PROMPT_ABS"
-        --program "$PROGRAM_NAME"
+        --program "${SOURCE_FLAT%.*}"
         --source-path "$SOURCE_PATH"
         --candidate-state "$candidate_state"
-        --loop-number "$next_loop"
+        --loop-number "$next"
         --max-loops "$MAX_LOOPS"
         --build-command "$BUILD_CMD"
         --build-log "$SCRATCH_DIR/build.log"
         --build-exit "$build_exit"
-        --base-test-log "$SCRATCH_DIR/base-tests.log"
-        --base-test-exit "$base_test_exit"
         --feature-test-log "$SCRATCH_DIR/feature-tests.log"
-        --feature-test-exit "$feature_test_exit"
+        --feature-test-exit "$feature_exit"
+        --feature-json-report "$OUTPUT_DIR/public-validation-$loop.json"
     )
-    for test_dir_dest in "${TEST_DIR_DESTINATIONS[@]+"${TEST_DIR_DESTINATIONS[@]}"}"; do
-        repair_args+=(--test-dir "$test_dir_dest")
+    for dest in "${TEST_DESTS[@]+"${TEST_DESTS[@]}"}"; do
+        repair_args+=(--test-dir "$dest")
     done
-    for command in "$BUILD_CMD" "$BASE_TEST_CMD" "$FEATURE_TEST_CMD"; do
-        [[ -n "$command" ]] && repair_args+=(--validation-command "$command")
+    for cmd in "$BUILD_CMD" "$FEATURE_TEST_CMD"; do
+        [[ -n "$cmd" ]] && repair_args+=(--validation-command "$cmd")
     done
-    # Explicit public paths only; absent reports fall back to this
-    # loop's text, never a directory search or a held-out report.
-    repair_args+=(
-        --base-json-report "$attempt_dir/public-validation-$validation_loop-base.json"
-        --feature-json-report "$attempt_dir/public-validation-$validation_loop.json"
-    )
-
-    if ! "$PYTHON_BIN" "$REPAIR_TOOL" "${repair_args[@]}" \
-            >"$repair_prompt_file"; then
-        warn "failed to render continuation prompt; stopping repair"
-        stop_reason="repair_prompt_failed"
-        break
+    if ! "$PYTHON_BIN" "$REPO/src/harness/repair_prompt.py" "${repair_args[@]}" \
+            >"$OUTPUT_DIR/repair-prompt-$next.md"; then
+        warn "failed to render the continuation prompt; stopping repair"
+        stop_reason="repair_prompt_failed"; break
     fi
-    current_prompt="$repair_prompt_file"
-done
-# ---- end loop -----------------------------------------------------
-
-# generator is the only traced process. Stop before controller validation
-# artifacts are captured so the proxy can never become agent-visible
-# input or repair feedback.
-stop_ollama_trace_proxy
-
-# Every path above breaks with a reason; this only guards a future edit
-# that lets the bound expire instead.
-[[ -n "$stop_reason" ]] || stop_reason="loop_limit"
-
-# Was this attempt in a state a continuation session could act on after
-# its initial generation? Recorded whether or not repair was configured,
-# so a run with --max-loops 0 still says why nothing was retried, and so
-# the repair-recovery denominator can be reconstructed from metadata
-# alone rather than inferred from exit codes.
-if [[ "$agent_execution_failed" == true ]]; then
-    repair_eligibility_reason="agent_execution_failure"
-elif [[ "$initial_success" == true ]]; then
-    repair_eligibility_reason="initial_validation_passed"
-elif [[ "$candidate_available_after_initial_session" != true ]]; then
-    repair_eligibility_reason="no_candidate_after_initial_session"
-elif [[ "$MAX_LOOPS" -eq 0 ]]; then
-    # The candidate is real and failed public validation; only the
-    # budget is missing. It is a failed implementation, not an absent
-    # one.
-    repair_eligibility_reason="no_repair_budget"
-else
-    repair_eligible=true
-    if [[ "$candidate_available_after_timeout" == true ]]; then
-        repair_eligibility_reason="controller_validation_after_timeout"
-    else
-        repair_eligibility_reason="controller_validation_feedback"
-    fi
-fi
-
-llm_invocations=${#loop_records[@]}
-loops_json="$("$PYTHON_BIN" - "${loop_records[@]}" <<'PY'
-import json
-import sys
-
-print(json.dumps([json.loads(record) for record in sys.argv[1:]], separators=(",", ":")))
-PY
-)"
-
-loop_limit_reached=false
-if [[ "$stop_reason" == "loop_limit" ]]; then
-    loop_limit_reached=true
-fi
-
-# Hidden functional evaluation: after the loop, never fed back as repair.
-#
-# HELDOUT_ROOT lets a committed manifest name a path OUTSIDE the
-# sandbox. The command is eval'd in the controller's shell with the
-# working directory set to the attempt sandbox, so a relative path
-# would resolve inside it -- exactly where held-out material must never
-# be. Exported rather than relying on $REPO so the contract a manifest
-# depends on is explicit and greppable, not an internal variable of
-# this script.
-export HELDOUT_ROOT="$REPO"
-read -r extra_test_exit extra_test_ms < <(
-    cd "$workdir" &&
-    run_final_command "$SCRATCH_DIR/extra-tests.log" "$EXTRA_TEST_CMD"
-)
-if [[ -n "${linux_selector:-}" && "$public_validation_success" == true && "$extra_test_exit" -eq 2 ]]; then
-    validation_infrastructure_failure=true
-    validation_infrastructure_stage_json='"docker_heldout_validation"'
-fi
-
-total_ms=$((total_agent_ms + total_build_ms + total_base_test_ms + total_feature_test_ms + extra_test_ms))
-
-# A failing candidate is an experimental result, not a runner error, so
-# it is recorded in metadata without affecting the exit status. Only
-# capture or analysis failures make the run itself unsuccessful.
-overall_success=true
-if [[ "$agent_execution_failed" == true ||
-      "$public_validation_success" == false ||
-      "$extra_test_exit" -ne 0 ]]; then
-    overall_success=false
-fi
-
-# The functional outcome above is final. Security is a separate,
-# controller-only observation and cannot alter it or enter a repair
-# prompt. Only functionally successful candidates are in scope for the
-# post-validation evaluator.
-security_test_exit=""
-security_test_ms=0
-security_evaluation_completed=false
-security_clean_json=null
-if [[ "$overall_success" == true && -n "$SECURITY_CMD" ]]; then
-    export SECURITY_ROOT="$REPO"
-    export SECURITY_PYTHON="$PYTHON_BIN"
-    export SECURITY_OUTPUT="$attempt_dir/security_results.json"
-    export SECURITY_ARTIFACTS="$attempt_dir/security_artifacts"
-    export SECURITY_FUZZ_SECONDS SECURITY_SEED SECURITY_TIMEOUT SECURITY_MAX_INPUTS
-    read -r security_test_exit security_test_ms < <(
-        cd "$workdir" &&
-        run_final_command "$SCRATCH_DIR/security-tests.log" "$SECURITY_CMD"
-    )
-    read -r security_evaluation_completed security_clean_json < <(
-        "$PYTHON_BIN" - "$attempt_dir/security_results.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-try:
-    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-except (OSError, UnicodeError, json.JSONDecodeError):
-    print("false null")
-else:
-    completed = data.get("security_evaluation_completed") is True
-    clean = data.get("security_clean") if completed else None
-    print("true" if completed else "false", json.dumps(clean))
-PY
-    )
-else
-    : >"$SCRATCH_DIR/security-tests.log"
-fi
-
-# Flatten the sources, record any test tampering, drop the workdir.
-capture_args=(
-    --workdir "$workdir"
-    --attempt-dir "$attempt_dir"
-    --repository "$REPO"
-)
-for glob in "${KEEP_GLOBS[@]}"; do
-    capture_args+=(--keep-glob "$glob")
-done
-for (( test_dir_index = 0;
-       test_dir_index < ${#TEST_DIR_SOURCES[@]};
-       test_dir_index++ )); do
-    capture_args+=(--test-dir                 "${TEST_DIR_SOURCES[test_dir_index]}:${TEST_DIR_DESTINATIONS[test_dir_index]}")
+    current_prompt="$OUTPUT_DIR/repair-prompt-$next.md"
 done
 
-capture_json="$("$PYTHON_BIN" "$CAPTURE_TOOL" "${capture_args[@]}")" || {
-    warn "capture failed for $attempt_id"
-    capture_json='{}'
-    overall_status=1
+# Held-out judging: once, after the loop, never fed back.
+heldout_exit="$(cd "$WORKDIR" && run_logged_command "$SCRATCH_DIR/heldout.log" "$EXTRA_TEST_CMD")"
+if [[ "$stop_reason" == success && "$heldout_exit" -eq 2 ]]; then
+    stop_reason="infrastructure_failure"
+fi
+
+# The candidate (flattened sources) and any tampered visible test.
+capture_args=(--workdir "$WORKDIR" --attempt-dir "$OUTPUT_DIR" --repository "$REPO"
+              --keep-glob "*.c" --keep-glob "*.h" --keep-glob "$SOURCE_FLAT")
+for spec in "${TEST_DIRS[@]+"${TEST_DIRS[@]}"}"; do
+    capture_args+=(--test-dir "$spec")
+done
+capture_status=0
+"$PYTHON_BIN" "$REPO/src/harness/capture_candidate.py" "${capture_args[@]}" >/dev/null || {
+    warn "candidate capture failed"
+    capture_status=1
 }
-integrity_json="$("$PYTHON_BIN" - "$capture_json" <<'PY'
-import json
-import sys
 
-data = json.loads(sys.argv[1] or "{}")
-print(json.dumps(data.get("test_dir_integrity", {}), separators=(",", ":")))
-PY
-)"
+"$PYTHON_BIN" -c '
+import json, sys
+stop, sessions, success_session, heldout = sys.argv[2:6]
+json.dump({"stop_reason": stop, "sessions": int(sessions),
+           "success_session": json.loads(success_session),
+           "heldout_exit_code": int(heldout)}, open(sys.argv[1], "w"))
+' "$SCRATCH_DIR/result.json" "$stop_reason" "$sessions" "$success_session" "$heldout_exit"
 
-write_metadata "$attempt_dir/metadata.json" \
-    schema_version 2 \
-    run_id "$attempt_id" \
-    agent_backend minisweagent \
-    generator_version "__STR__:$GENERATOR_VERSION" \
-    architect_model "$MODEL" \
-    editor_model "$EDITOR_MODEL" \
-    architect_mode true \
-    model "$MODEL" \
-    model_provenance "__JSON__:${MODEL_PROVENANCE_JSON:-null}" \
-    rust_toolchain "__JSON__:$RUST_TOOLCHAIN_JSON" \
-    temperature "$temperature" \
-    top_p "$(optional_number "$TOP_P")" \
-    sampling_seed "$(optional_number "$SAMPLING_SEED")" \
-    max_tokens "$(optional_number "$MAX_TOKENS")" \
-    num_ctx "$(optional_number "$NUM_CTX")" \
-    architect_think "$(optional_think "$ARCHITECT_THINK")" \
-    architect_sampling "__JSON__:$("$PYTHON_BIN" -c 'import json,sys; s=json.loads(sys.argv[1]); print(json.dumps(s[0]["extra_params"],separators=(",",":")))' "$GENERATOR_MODEL_SETTINGS_JSON")" \
-    editor_sampling "__JSON__:$("$PYTHON_BIN" -c 'import json,sys; s=json.loads(sys.argv[1]); print(json.dumps(s[1]["extra_params"],separators=(",",":")))' "$GENERATOR_MODEL_SETTINGS_JSON")" \
-    editor_edit_format "$EDITOR_EDIT_FORMAT" \
-    generator_model_settings "__JSON__:$GENERATOR_MODEL_SETTINGS_JSON" \
-    generator_model_settings_sha256 "$GENERATOR_MODEL_SETTINGS_SHA256" \
-    remote_base_url "$([[ -n "$REMOTE_BASE_URL" ]] && printf '__STR__:%s' "$REMOTE_BASE_URL" || printf '__JSON__:null')" \
-    remote_api_key_env "$([[ -n "$REMOTE_API_KEY_ENV" ]] && printf '__STR__:%s' "$REMOTE_API_KEY_ENV" || printf '__JSON__:null')" \
-    remote_transport "$REMOTE_TRANSPORT" \
-    ollama_trace_enabled "$([[ "$OLLAMA_TRACE" -eq 1 ]] && printf true || printf false)" \
-    ollama_trace_path "$([[ "$OLLAMA_TRACE" -eq 1 ]] && printf '__STR__:ollama-trace' || printf '__JSON__:null')" \
-    source_path "$SOURCE_FLAT" \
-    source_workdir_path "$SOURCE_PATH" \
-    source_mode "$SOURCE_MODE" \
-    max_loops "$MAX_LOOPS" \
-    controller_observation_schema_version 1 \
-    repair_template_sha256 "$(file_sha256 "$REPAIR_TEMPLATE")" \
-    agent_exit_code "$agent_exit" \
-    agent_isolation_rejected "$agent_isolation_rejected" \
-    build_exit_code "$build_exit" \
-    base_test_exit_code "$base_test_exit" \
-    feature_test_exit_code "$feature_test_exit" \
-    extra_test_exit_code "$extra_test_exit" \
-    security_evaluator_exit_code "$(optional_number "$security_test_exit")" \
-    security_evaluator_runtime_ms "$security_test_ms" \
-    security_evaluation_completed "$security_evaluation_completed" \
-    security_clean "__JSON__:$security_clean_json" \
-    security_results_path "$([[ -f "$attempt_dir/security_results.json" ]] && printf '__STR__:security_results.json' || printf '__JSON__:null')" \
-    agent_runtime_ms "$total_agent_ms" \
-    build_runtime_ms "$total_build_ms" \
-    base_test_runtime_ms "$total_base_test_ms" \
-    feature_test_runtime_ms "$total_feature_test_ms" \
-    extra_test_runtime_ms "$extra_test_ms" \
-    initial_agent_runtime_ms "$initial_agent_ms" \
-    repair_agent_runtime_ms "$repair_agent_ms" \
-    total_agent_runtime_ms "$total_agent_ms" \
-    total_runtime_ms "$total_ms" \
-    initial_success "$initial_success" \
-    repair_loops "$repair_loops" \
-    llm_invocations "$llm_invocations" \
-    success_loop "__JSON__:$success_loop_json" \
-    stop_reason "$stop_reason" \
-    loop_limit_reached "$loop_limit_reached" \
-    public_validation_success "$public_validation_success" \
-    infrastructure_failure "$validation_infrastructure_failure" \
-    infrastructure_failure_stage "__JSON__:$validation_infrastructure_stage_json" \
-    infrastructure_failure_classification_inferred false \
-    agent_log_capture_complete "$agent_log_capture_complete" \
-    agent_log_capture_issue_observed "$agent_log_capture_issue_observed" \
-    agent_execution_failure "$agent_execution_failed" \
-    agent_execution_failure_stage "__JSON__:$agent_execution_failure_stage_json" \
-    agent_failure_reason "__JSON__:$agent_failure_reason_json" \
-    initial_session_completed "$initial_session_completed" \
-    initial_agent_exit_code "$(optional_number "$initial_agent_exit")" \
-    candidate_available_after_initial_session "$candidate_available_after_initial_session" \
-    candidate_available_after_timeout "$candidate_available_after_timeout" \
-    validation_completed_after_timeout "$validation_completed_after_timeout" \
-    repair_eligible "$repair_eligible" \
-    repair_eligibility_reason "$repair_eligibility_reason" \
-    agent_execution_failure_classification_inferred false \
-    timeout_seconds "$TIMEOUT_SECONDS" \
-    timeout_enforced "$TIMEOUT_ENFORCED" \
-    test_dir_integrity "__JSON__:$integrity_json" \
-    loops "__JSON__:$loops_json" \
-    overall_success "$overall_success" \
-    completed_at "$(timestamp)"
-
-touch "$attempt_dir/COMPLETE"
-
-printf '  loops=%s stop=%s result=%s time=%.2fs\n' \
-    "$repair_loops" "$stop_reason" "$overall_success" \
-    "$("$PYTHON_BIN" -c "print($total_ms / 1000)")"
-
-
-printf 'Finished: %s\n' "$OUTPUT_DIR"
-
-exit "$overall_status"
+printf '  sessions=%s stop=%s held-out=%s\n' "$sessions" "$stop_reason" "$heldout_exit"
+exit "$capture_status"

@@ -181,16 +181,10 @@ are provided for a later operator invocation; infrastructure self-checks do not
 launch them. Use fresh output directories.
 
 ```bash
-export PYTHON_BIN="$(command -v python3)"
-common=(--model ollama_chat/qwen3.8:27b
-        --editor-model ollama_chat/qwen3-coder-next:latest
-        --architect-think false --temperature 0 --sampling-seed 42
-        --num-ctx 65536 --lineages 1 --max-loops 3
-        --remote-base-url http://localhost:11434 --no-security-evaluation)
-bash src/harness/run_lineage_experiment.sh --utility python-cp "${common[@]}" --output-dir runs/diagnostic/python-cp
-bash src/harness/run_lineage_experiment.sh --utility python-mv "${common[@]}" --output-dir runs/diagnostic/python-mv
-bash src/harness/run_lineage_experiment.sh --utility python-sort "${common[@]}" --output-dir runs/diagnostic/python-sort
-bash src/harness/run_lineage_experiment.sh --utility python-mkdir "${common[@]}" --output-dir runs/diagnostic/python-mkdir
+for u in py-cp py-mv py-sort py-mkdir; do
+    python -m src lineage --utility "$u" --temperature 0 --lineages 1 --max-loops 3 \
+        --output-dir "runs/diagnostic/$u"
+done
 ```
 
 Append `--print-plan` to inspect a plan without generation. The explicit context

@@ -55,8 +55,10 @@ Only what is kept: results, code, the prompts the model was given, and the model
 Working files (workspaces, test bundles, raw logs, traces) live in a scratch folder under
 `runs/tmp/` that is removed when the run ends.
 
-- **Lineage:** `lineage-NNN/<checkpoint>/` holds the prompt, per-session scores
-  (`public-validation-N.json`), held-out score, `candidate/`, each session's program
+- **Lineage:** one record, `lineages.json`: the run's settings once (model, sampling, agent,
+  judging images, checkpoints) and each lineage's outcome (per checkpoint: passed or why it
+  stopped, per-session visible scores, held-out score). `lineage-NNN/<checkpoint>/` holds the
+  prompt, the judges' per-test reports, `candidate/`, each session's program
   (`session-sources/`) and conversation (`agent/session-NN/`). Reusing an `--output-dir`
   overwrites it.
 - **Depth:** `runs/depth/<timestamp>-<input>/` holds the selection, per-function records,

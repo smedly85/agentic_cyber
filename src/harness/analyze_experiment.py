@@ -128,9 +128,7 @@ PAPER_METRICS_COLUMNS = [
     "Checkpoint",
     "Model",
     "Temp",
-    "Architect Think",
     "Num Ctx",
-    "Editor Edit Format",
     "Reliability Scope",
     "Population N",
     "Lineages Started",
@@ -165,9 +163,7 @@ PAPER_DESCRIPTIVE_COLUMNS = [
     "Checkpoint",
     "Model",
     "Temp",
-    "Architect Think",
     "Num Ctx",
-    "Editor Edit Format",
     "Raw Architecture Families",
     "Architecture Family-Discovery AUC@K",
     "Architecture Vendi Score",
@@ -1549,13 +1545,7 @@ def build_paper_metrics_row(
         "Checkpoint": infer_paper_checkpoint(experiment_metadata, checkpoint_label),
         "Model": experiment_metadata.get("model", summary.get("model")),
         "Temp": experiment_metadata.get("temperature", summary.get("temperature")),
-        "Architect Think": experiment_metadata.get(
-            "architect_think", summary.get("architect_think")
-        ),
         "Num Ctx": experiment_metadata.get("num_ctx", summary.get("num_ctx")),
-        "Editor Edit Format": experiment_metadata.get(
-            "editor_edit_format", summary.get("editor_edit_format")
-        ),
         "Reliability Scope": (
             "parent_lineage_experiment" if is_lineage_view else "current_experiment"
         ),
@@ -1627,13 +1617,7 @@ def build_paper_descriptive_row(
         "Checkpoint": infer_paper_checkpoint(experiment_metadata, checkpoint_label),
         "Model": experiment_metadata.get("model", summary.get("model")),
         "Temp": experiment_metadata.get("temperature", summary.get("temperature")),
-        "Architect Think": experiment_metadata.get(
-            "architect_think", summary.get("architect_think")
-        ),
         "Num Ctx": experiment_metadata.get("num_ctx", summary.get("num_ctx")),
-        "Editor Edit Format": experiment_metadata.get(
-            "editor_edit_format", summary.get("editor_edit_format")
-        ),
         "Raw Architecture Families": architecture_primary.get("raw_family_count"),
         "Architecture Family-Discovery AUC@K": architecture_primary.get(
             "family_discovery_auc_at_kmax"
@@ -4145,11 +4129,7 @@ def main() -> int:
                 ),
                 "model": experiment_metadata.get("model"),
                 "temperature": experiment_metadata.get("temperature"),
-                "architect_think": experiment_metadata.get("architect_think"),
                 "num_ctx": experiment_metadata.get("num_ctx"),
-                "editor_edit_format": experiment_metadata.get(
-                    "editor_edit_format"
-                ),
             },
             formal=args.formal_analysis,
         )
@@ -4442,14 +4422,7 @@ def main() -> int:
         "model": experiment_metadata.get("model"),
         "agent_backend": experiment_metadata.get("agent_backend", "opencode"),
         "generator_version": experiment_metadata.get("generator_version"),
-        "architect_model": experiment_metadata.get(
-            "architect_model", experiment_metadata.get("model")
-        ),
-        "editor_model": experiment_metadata.get("editor_model"),
-        "architect_mode": experiment_metadata.get("architect_mode", False),
-        "architect_think": experiment_metadata.get("architect_think"),
         "num_ctx": experiment_metadata.get("num_ctx"),
-        "editor_edit_format": experiment_metadata.get("editor_edit_format"),
         "model_provenance": experiment_metadata.get("model_provenance"),
         "temperature": experiment_metadata.get("temperature"),
         "runs_analyzed": n,

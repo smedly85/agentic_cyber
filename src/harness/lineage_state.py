@@ -1,51 +1,57 @@
 #!/usr/bin/env python3
-"""Durable, atomically-updated state for one lineage.
+"""The one record of a lineage run: <output-dir>/lineages.json.
 
-Reliability is measured over every lineage the controller STARTED, so a lineage
-must become countable the moment it begins rather than when it finishes. The
-previous design wrote `lineage.json` once, after the walk was over: a run
-interrupted by Ctrl-C, a crash, a lost SSH session or a scheduler timeout left a
-lineage directory with stage results in it but no record, and the analyzer
-skipped it with a warning. That silently shrinks the denominator, and it shrinks
-it in exactly the biased direction -- interruptions are more likely in the long,
-repair-heavy lineages.
+    {
+      "schema_version": 2, "created_at", "updated_at", "repository_commit",
+      "utility", "model", "sampling": {...}, "agent": {...},
+      "max_loops", "session_timeout_s", "judging": {...},
+      "build_command", "heldout_command", "source_path",
+      "checkpoints": [{id, name, prompt, flags, judge_command}],
+      "config_fingerprint", "planned_lineage_ids",
+      "lineages": {
+        "lineage-001": {
+          "state", "started_at", "finished_at",
+          "checkpoints_completed", "failure_stage", "failure_reason", "final_source",
+          "stages": [{checkpoint_id, success, stop_reason, sessions, success_session,
+                      visible: [{passed, total}, ...], held_out: {passed, total},
+                      candidate_sha256}]
+        }
+      }
+    }
 
-So the record is created before checkpoint 000 runs, rewritten after every
-checkpoint, and only marked `completed` once the final checkpoint has passed:
+Every field appears once: the run's settings at the top, each lineage's outcome
+under `lineages`. A lineage is written as `running` before checkpoint 000, so a
+controller that dies mid-walk still leaves a countable lineage, and every stage
+is written as it finishes.
 
-    running    the controller created this and has not finished the walk. A
-               record still in this state at analysis time means the controller
-               died; the analyzer reports it as controller_interrupted.
-    stopped    a checkpoint failed. The lineage ended normally, unsuccessfully.
-    completed  every public checkpoint passed and final/ was written. Held-out
-               evaluation does not control this state or promotion.
+Parallel lineages write the same file, so every update is a read-modify-write
+under an exclusive lock (--lock, a file in the run's scratch folder) and lands
+through an atomic replace.
 
-Every write goes through `write_atomic`, which writes a sibling temporary file
-and `os.replace`s it into place. `os.replace` is atomic on POSIX and on Windows,
-so a process killed mid-write leaves either the old record or the new one, never
-a half-written file the analyzer would have to guess about.
+Used from src/harness/run_lineage_experiment.sh:
 
-Used from src/harness/run_lineage_experiment.sh, one subprocess per transition:
-
-    lineage_state.py --path L/lineage.json init  --lineage-id lineage-001 ...
-    lineage_state.py --path L/lineage.json stage --stage-json '{...}'
-    lineage_state.py --path L/lineage.json finish \
-        --public-checkpoint-completion true
+    lineage_state.py --path P --lock L run --plan-json J --judging-json J ...
+    lineage_state.py --path P --lock L init --lineage-id lineage-001
+    lineage_state.py --path P --lock L stage --lineage-id ... --checkpoint-dir D ...
+    lineage_state.py --path P --lock L finish --lineage-id ... --completed true
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-# 4: a stage's files sit directly in lineage-NNN/<checkpoint>/ (attempt_dir ==
-# stage_dir); 3 and earlier nested them in <checkpoint>/temp-<slug>/attempt-NNN/.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 2
 
 STATE_RUNNING = "running"
 STATE_STOPPED = "stopped"
@@ -57,24 +63,15 @@ class StateError(SystemExit):
         super().__init__(f"lineage_state: {message}")
 
 
-def write_atomic(path: Path, payload: Any) -> None:
-    """Replace `path` with `payload` as JSON, atomically.
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    The temporary file is created in the destination directory so that
-    `os.replace` stays within one filesystem, where it is atomic. Without that
-    an interrupted controller could leave a truncated lineage.json, which is
-    indistinguishable from a corrupted one and would force the analyzer to
-    discard a lineage that really did start.
-    """
+
+def write_atomic(path: Path, payload: Any) -> None:
+    """Replace `path` with `payload` as JSON: a killed writer leaves the old or the new file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-    )
+    handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=str(path.parent),
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False)
     temporary = Path(handle.name)
     try:
         with handle:
@@ -88,9 +85,11 @@ def write_atomic(path: Path, payload: Any) -> None:
         raise
 
 
-def read_record(path: Path) -> dict[str, Any]:
+def read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise StateError(f"cannot read {path}: {error}") from error
     if not isinstance(data, dict):
@@ -98,209 +97,192 @@ def read_record(path: Path) -> dict[str, Any]:
     return data
 
 
-def optional_float(value: str | None) -> float | None:
-    """An unset sampling knob stays null rather than becoming 0."""
-    if value is None or value == "":
+@contextlib.contextmanager
+def locked(lock: Path | None) -> Iterator[None]:
+    if lock is None:
+        yield
+        return
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def sha256(path: Path) -> str | None:
+    if not path.is_file():
         return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        raise StateError(f"expected a number, got {value!r}") from None
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def optional_int(value: str | None) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        raise StateError(f"expected an integer, got {value!r}") from None
+def judging(condition: dict[str, Any], utility: str) -> dict[str, Any]:
+    """The judging images and profile, without other utilities', other languages'
+    or distribution details."""
+    docker = dict(condition.get("docker") or {})
+    language = utility.split("-", 1)[0]
+    docker = {k: v for k, v in docker.items()
+              if (utility.endswith("grep") or not k.startswith("grep_"))
+              and (language == "rust" or not k.startswith("rust"))
+              and (language == "py" or k != "python")
+              and not k.endswith("_manifest") and k not in ("schema_version", "grep_distribution")}
+    profile = condition.get("execution_profile") or {}
+    if profile:
+        docker["execution_profile"] = profile.get("mode")
+    return docker
 
 
-def init_record(args: argparse.Namespace) -> dict[str, Any]:
-    from generator_settings import normalize_architect_think
-
-    try:
-        architect_think = normalize_architect_think(args.architect_think)
-    except ValueError as error:
-        raise StateError(str(error)) from error
-    if args.editor_edit_format not in ("whole", "editor-diff"):
-        raise StateError("editor edit format must be whole or editor-diff")
-    return {
+def run_record(record: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    plan = json.loads(args.plan_json)
+    provenance = dict(plan.get("model_provenance") or {})
+    agent = provenance.pop("pipeline", None)
+    top = {
         "schema_version": SCHEMA_VERSION,
-        "lineage_id": args.lineage_id,
-        "utility": args.utility,
-        "agent_backend": "minisweagent",
-        "generator_version": args.generator_version,
-        "architect_model": args.model,
-        "editor_model": args.editor_model,
-        "architect_mode": True,
-        "model": args.model,
-        "model_provenance": (
-            json.loads(args.model_provenance_json)
-            if args.model_provenance_json else None
-        ),
-        "temperature": float(args.temperature),
-        # Recorded as null when the flag was not passed: "the server default
-        # applied" is a different condition from "pinned to 0", and a lineage
-        # record has to be readable on its own years later.
-        "top_p": optional_float(args.top_p),
-        "top_k": optional_int(args.top_k),
-        "sampling_seed": optional_int(args.sampling_seed),
-        "max_tokens": optional_int(args.max_tokens),
-        "num_ctx": optional_int(args.num_ctx),
-        "architect_think": architect_think,
-        "editor_temperature": 0.0,
-        "editor_sampling_seed": 0,
-        "editor_edit_format": args.editor_edit_format,
-        "max_loops": int(args.max_loops),
-        "config_fingerprint": args.fingerprint,
-        "checkpoint_count": int(args.checkpoint_count),
-        "checkpoint_ids": [c for c in (args.checkpoint_ids or "").split(",") if c],
-        # Live from here on. The lineage is countable as started even if the
-        # controller never reaches another transition.
-        "state": STATE_RUNNING,
-        "current_checkpoint": None,
-        "checkpoints_completed": 0,
-        "completed_checkpoint_ids": [],
-        "public_checkpoint_completion": False,
-        # Compatibility for schema <=2 readers. Despite its old name, this
-        # field has always represented public trajectory completion.
-        "end_to_end_success": False,
-        "end_to_end_success_semantics": "legacy_public_checkpoint_completion",
-        "failure_stage": None,
-        "failure_reason": None,
-        "final_source": None,
-        "stages": [],
-        "started_at": args.now,
-        "updated_at": args.now,
-        "finished_at": None,
+        "created_at": record.get("created_at") or now(),
+        "updated_at": now(),
+        "repository_commit": args.repository_commit or None,
+        "utility": plan["utility"],
+        "model": plan["model"],
+        "sampling": plan["sampling"],
+        **({"sampling_seed_schedule": plan["sampling_seed_schedule"]} if "sampling_seed_schedule" in plan else {}),
+        "agent": agent,
+        **({"model_provenance": provenance} if provenance else {}),
+        "max_loops": plan["max_loops"],
+        "session_timeout_s": plan["timeout_seconds"],
+        "judging": judging(json.loads(args.judging_json or "{}"), plan["utility"]),
+        "build_command": plan["build_command"],
+        "heldout_command": plan.get("extra_test_command") or None,
+        "source_path": plan["source_path"],
+        "checkpoints": [
+            {"id": c["id"], "name": c["name"], "prompt": c["prompt"],
+             "flags": c["implemented_flags"], "judge_command": c["feature_test_command"]}
+            for c in plan["checkpoints"]
+        ],
+        "config_fingerprint": plan["config_fingerprint"],
+        "planned_lineage_ids": sorted(set(record.get("planned_lineage_ids") or [])
+                                      | {i for i in args.lineage_ids.split(",") if i}),
+        "lineages": record.get("lineages") or {},
+    }
+    return top
+
+
+def report_counts(path: Path) -> dict[str, int] | None:
+    """{passed, total} from a judge report; None when the judge wrote none."""
+    data = read_json(path) if path.is_file() else {}
+    counts = data.get("counts")
+    if not isinstance(counts, dict):
+        return None
+    return {"passed": int(counts.get("PASS", 0)), "total": int(sum(counts.values()))}
+
+
+def stage_record(args: argparse.Namespace) -> dict[str, Any]:
+    checkpoint = Path(args.checkpoint_dir)
+    result = read_json(Path(args.result)) if args.result else {}
+    candidate_sha = sha256(checkpoint / "candidate" / args.source_basename)
+
+    reports = []
+    for path in checkpoint.glob("public-validation-*.json"):
+        match = re.fullmatch(r"public-validation-(\d+)\.json", path.name)
+        if match:
+            reports.append((int(match.group(1)), path))
+    visible = [report_counts(path) for _, path in sorted(reports)]
+
+    if not result:
+        stop = "stage_runner_failure" if args.runner_exit != "0" else "stage_run_incomplete"
+    else:
+        stop = str(result.get("stop_reason") or "validation_failed")
+    if stop == "success" and candidate_sha is None:
+        stop = "candidate_missing"
+    if stop == "success" and args.gate_failure:
+        stop = args.gate_failure
+    return {
+        "checkpoint_id": args.checkpoint_id,
+        "success": stop == "success",
+        "stop_reason": stop,
+        "sessions": result.get("sessions"),
+        "success_session": result.get("success_session"),
+        "visible": visible,
+        "held_out": report_counts(checkpoint / "heldout-validation.json"),
+        "candidate_sha256": candidate_sha,
     }
 
 
-def apply_stage(record: dict[str, Any], stage: dict[str, Any],
-                now: str) -> dict[str, Any]:
-    """Fold one finished checkpoint into the record.
-
-    Re-running a checkpoint replaces its entry rather than appending a second
-    one, so a resumed or --force'd lineage cannot accumulate duplicates.
-    """
-    stages = [s for s in record.get("stages", [])
-              if s.get("checkpoint_id") != stage.get("checkpoint_id")]
-    stages.append(stage)
-    order = record.get("checkpoint_ids") or []
-
-    def position(entry: dict[str, Any]) -> int:
-        identifier = str(entry.get("checkpoint_id"))
-        return order.index(identifier) if identifier in order else len(order)
-
-    stages.sort(key=position)
-
-    record["stages"] = stages
-    record["current_checkpoint"] = stage.get("checkpoint_id")
-    succeeded = [s for s in stages if s.get("success")]
-    record["checkpoints_completed"] = len(succeeded)
-    record["completed_checkpoint_ids"] = [s["checkpoint_id"] for s in succeeded]
-    if not stage.get("success"):
-        record["state"] = STATE_STOPPED
-        record["failure_stage"] = stage.get("checkpoint_id")
-        record["failure_reason"] = stage.get("failure_reason") or "unknown"
-        record["finished_at"] = now
-    record["updated_at"] = now
-    return record
-
-
-def finish_record(record: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
-    completed = args.public_checkpoint_completion == "true"
-    record["schema_version"] = SCHEMA_VERSION
-    record["public_checkpoint_completion"] = completed
-    record["end_to_end_success"] = completed
-    record["end_to_end_success_semantics"] = (
-        "legacy_public_checkpoint_completion"
-    )
-    record["state"] = STATE_COMPLETED if completed else STATE_STOPPED
-    if completed:
-        record["failure_stage"] = None
-        record["failure_reason"] = None
-        record["final_source"] = f"final/{args.source_basename}"
-    else:
-        if args.failure_stage:
-            record["failure_stage"] = args.failure_stage
-        if args.failure_reason:
-            record["failure_reason"] = args.failure_reason
-        record["final_source"] = None
-    record["updated_at"] = args.now
-    record["finished_at"] = args.now
-    return record
+def lineage_entry(record: dict[str, Any], lineage_id: str) -> dict[str, Any]:
+    entry = (record.get("lineages") or {}).get(lineage_id)
+    if entry is None:
+        raise StateError(f"{lineage_id} was not initialized")
+    return entry
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--path", required=True, type=Path)
-    parser.add_argument("--now", default="")
+    parser.add_argument("--lock", type=Path)
     sub = parser.add_subparsers(dest="action", required=True)
 
-    start = sub.add_parser("init")
-    start.add_argument("--lineage-id", required=True)
-    start.add_argument("--utility", required=True)
-    start.add_argument("--model", default="")
-    start.add_argument("--editor-model", default="")
-    start.add_argument("--generator-version", default="unknown")
-    start.add_argument("--model-provenance-json", default="")
-    start.add_argument("--temperature", default="0")
-    start.add_argument("--top-p", default="")
-    start.add_argument("--top-k", default="")
-    start.add_argument("--sampling-seed", default="")
-    start.add_argument("--max-tokens", default="")
-    start.add_argument("--num-ctx", default="")
-    start.add_argument("--architect-think", default="")
-    start.add_argument("--editor-edit-format", default="editor-diff")
-    start.add_argument("--max-loops", default="0")
-    start.add_argument("--fingerprint", default="")
-    start.add_argument("--checkpoint-count", default="0")
-    start.add_argument("--checkpoint-ids", default="")
+    run = sub.add_parser("run")
+    run.add_argument("--plan-json", required=True)
+    run.add_argument("--judging-json", default="")
+    run.add_argument("--lineage-ids", default="")
+    run.add_argument("--repository-commit", default="")
+
+    init = sub.add_parser("init")
+    init.add_argument("--lineage-id", required=True)
+    init.add_argument("--sampling-seed", default="")
 
     stage = sub.add_parser("stage")
-    stage.add_argument("--stage-json", required=True)
+    stage.add_argument("--lineage-id", required=True)
+    stage.add_argument("--checkpoint-id", required=True)
+    stage.add_argument("--checkpoint-dir", required=True)
+    stage.add_argument("--result", default="")
+    stage.add_argument("--source-basename", required=True)
+    stage.add_argument("--runner-exit", default="0")
+    stage.add_argument("--gate-failure", default="")
 
-    done = sub.add_parser("finish")
-    done.add_argument(
-        "--public-checkpoint-completion",
-        choices=("true", "false"),
-        required=True,
-    )
-    done.add_argument("--failure-stage", default="")
-    done.add_argument("--failure-reason", default="")
-    done.add_argument("--source-basename", default="")
-
+    finish = sub.add_parser("finish")
+    finish.add_argument("--lineage-id", required=True)
+    finish.add_argument("--completed", choices=("true", "false"), required=True)
+    finish.add_argument("--final-source", default="")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-
-    if args.action == "init":
-        # A re-run of an existing lineage keeps its original started_at, so the
-        # record still says when the lineage first began.
-        record = init_record(args)
-        if args.path.is_file():
-            try:
-                previous = read_record(args.path)
-            except StateError:
-                previous = {}
-            if previous.get("started_at"):
-                record["started_at"] = previous["started_at"]
+    with locked(args.lock):
+        record = read_json(args.path)
+        if args.action == "run":
+            record = run_record(record, args)
+        elif args.action == "init":
+            entry = {"state": STATE_RUNNING, "started_at": now(), "finished_at": None}
+            if args.sampling_seed:
+                entry["sampling_seed"] = int(args.sampling_seed)
+            entry.update({"checkpoints_completed": 0, "failure_stage": None, "failure_reason": None,
+                          "final_source": None, "stages": []})
+            record.setdefault("lineages", {})[args.lineage_id] = entry
+        elif args.action == "stage":
+            entry = lineage_entry(record, args.lineage_id)
+            stage = stage_record(args)
+            entry["stages"] = [s for s in entry["stages"] if s["checkpoint_id"] != stage["checkpoint_id"]] + [stage]
+            entry["checkpoints_completed"] = sum(1 for s in entry["stages"] if s["success"])
+            if not stage["success"]:
+                entry["failure_stage"] = stage["checkpoint_id"]
+                entry["failure_reason"] = stage["stop_reason"]
+            # The controller reads this line to decide whether the lineage goes on.
+            print(stage["stop_reason"])
+        else:
+            entry = lineage_entry(record, args.lineage_id)
+            completed = args.completed == "true"
+            entry["state"] = STATE_COMPLETED if completed else STATE_STOPPED
+            entry["final_source"] = (args.final_source or None) if completed else None
+            entry["finished_at"] = now()
+        record["updated_at"] = now()
+        record["lineages"] = dict(sorted((record.get("lineages") or {}).items()))
         write_atomic(args.path, record)
-    elif args.action == "stage":
-        record = read_record(args.path)
-        try:
-            stage = json.loads(args.stage_json)
-        except json.JSONDecodeError as error:
-            raise StateError(f"--stage-json is not valid JSON: {error}") from error
-        write_atomic(args.path, apply_stage(record, stage, args.now))
-    else:
-        record = read_record(args.path)
-        write_atomic(args.path, finish_record(record, args))
     return 0
 
 

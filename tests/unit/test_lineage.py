@@ -49,7 +49,6 @@ def test_ready_reports_missing_planner():
     {"lineage.generator": "opencode"},
     {"lineage.lineages": 0},
     {"lineage.sampling.sampling_seed": 1, "lineage.sampling.lineage_seed_base": 1},
-    {"lineage.sampling.architect_think": "extreme"},
     {"docker.agent_network": "host"},
 ])
 def test_lineage_validation(override):
@@ -66,18 +65,18 @@ def test_ready_requires_utility():
 
 def test_script_args_minisweagent(tmp_path):
     c = cfg(**{"lineage.sampling.top_p": 0.9, "lineage.sampling.lineage_seed_base": 7, "lineage.lineages": 3,
-               "retry.max_loops": 2, "lineage.security.enabled": False, "agent.topology": "planner_worker"},
+               "retry.max_loops": 2, "agent.topology": "planner_worker"},
             environ={"AGENT_WORKER_MODEL": "ollama_chat/w", "AGENT_PLANNER_MODEL": "ollama_chat/p"})
     args, env = runner.script_args(c, tmp_path, "agent-c:latest", "sha256:abc")
     assert env == {}
     assert flag(args, "--model") == "ollama_chat/w"
-    assert flag(args, "--editor-model") == "minisweagent/planner_worker"
+    assert "--editor-model" not in args and "--architect-think" not in args
     assert flag(args, "--top-p") == "0.9"
     assert flag(args, "--lineage-seed-base") == "7"
     assert flag(args, "--lineages") == "3"
     assert flag(args, "--max-loops") == "2"
     assert flag(args, "--output-dir") == str(tmp_path)
-    assert "--no-security-evaluation" in args and "--sampling-seed" not in args
+    assert "--sampling-seed" not in args and not any(a.startswith("--security") for a in args)
     assert "--remote-base-url" not in args  # the shim talks to the endpoint itself
     prov = json.loads(flag(args, "--model-provenance-json"))["pipeline"]
     assert prov["roles"] == {"planner": "ollama_chat/p", "worker": "ollama_chat/w"}
@@ -122,10 +121,8 @@ def test_write_shim_is_private(tmp_path):
 # ------------------------------------------------------------------ shim
 
 GENERATOR_ARGV = [
-    "--architect", "--auto-accept-architect", "--model", "ollama_chat/w", "--editor-model", "minisweagent/single",
-    "--weak-model", "minisweagent/single", "--editor-edit-format", "editor-diff",
-    "--model-settings-file", "SETTINGS", "--message-file", "prompt.md", "--file", "src/x.c", "--no-git",
-    "--config", "generator.conf.yml", "--read", "tests/a.md", "--read", "tests/b.py", "--chat-history-file", "/dev/null",
+    "--model", "ollama_chat/w", "--sampling-json", '{"temperature": 0.4, "top_p": 0.9, "num_ctx": 8192, "seed": null}',
+    "--message-file", "prompt.md", "--file", "src/x.c", "--read", "tests/a.md", "--read", "tests/b.py",
 ]
 
 
@@ -134,16 +131,14 @@ def test_parse_generator_args():
     assert a.agent_config == "C" and a.model == "ollama_chat/w"
     assert a.message_file == "prompt.md" and a.file == ["src/x.c"]
     assert a.read == ["tests/a.md", "tests/b.py"] and not a.version
+    # Unset values are left to the server.
+    assert shim.sampling_from_json(a.sampling_json) == {"temperature": 0.4, "top_p": 0.9, "num_ctx": 8192}
+    assert shim.sampling_from_json(None) == {}
 
 
-def test_sampling_from_settings(tmp_path):
-    settings = tmp_path / "s.yml"
-    settings.write_text(json.dumps([
-        {"name": "ollama_chat/w", "extra_params": {"temperature": 0.4, "top_p": 0.9, "num_ctx": 8192, "think": False}},
-        {"name": "minisweagent/single", "extra_params": {"temperature": 0.0, "seed": 0}},
-    ]))
-    assert shim.sampling_from_settings(str(settings), "ollama_chat/w") == {"temperature": 0.4, "top_p": 0.9, "num_ctx": 8192, "think": False}
-    assert shim.sampling_from_settings(str(tmp_path / "missing"), "x") == {}
+def test_parse_generator_args_rejects_unknown_flags():
+    with pytest.raises(SystemExit):
+        shim.parse_generator_args(["--architect", "--model", "m"])
 
 
 def test_version_and_changed_files(tmp_path, capsys):
@@ -160,55 +155,124 @@ def test_version_and_changed_files(tmp_path, capsys):
     assert shim.changed_files(before, after) == ["new", "src/x.c", "gone (deleted)"]
 
 
-# ------------------------------------------------------------------ stage layout (lineage schema 4)
+# ------------------------------------------------------------------ the run record (lineages.json)
 
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+from src import REPO_ROOT  # noqa: E402
 from src.harness import analyze_lineages  # noqa: E402
 
-
-def _stage_files(directory: Path, *, metadata: bool = True) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    if metadata:
-        (directory / "metadata.json").write_text("{}")
-    (directory / "candidate").mkdir(exist_ok=True)
+STATE = REPO_ROOT / "src" / "harness" / "lineage_state.py"
+PLAN = REPO_ROOT / "src" / "harness" / "lineage_plan.py"
 
 
-def test_resolve_stage_paths_flat_layout(tmp_path):
-    lineage = tmp_path / "lineage-001"
-    _stage_files(lineage / "000")
-    located = analyze_lineages.resolve_stage_paths(
-        lineage, {"checkpoint_id": "000", "candidate_source_basename": "c_cp.c"})
-    stage = lineage / "000"
-    assert located["stage_dir"] == stage and located["attempt_dir"] == stage
-    assert located["experiment_json"] == stage / "experiment.json"
-    assert located["candidate"] == stage / "candidate" / "c_cp.c"
-    assert "test_bundle_dir" not in located  # bundles live in scratch, not the output
+def state(record: Path, *args: str) -> str:
+    out = subprocess.run([sys.executable, str(STATE), "--path", str(record), "--lock", str(record.parent / "lock"),
+                          *args], check=True, capture_output=True, text=True)
+    return out.stdout.strip()
 
 
-def test_resolve_stage_paths_legacy_layout(tmp_path):
-    lineage = tmp_path / "lineage-001"
-    attempt = lineage / "000" / "temp-0p7" / "attempt-001"
-    _stage_files(attempt)
-    located = analyze_lineages.resolve_stage_paths(
-        lineage, {"checkpoint_id": "000", "candidate_source_basename": "c_cp.c"})
-    assert located["attempt_dir"] == attempt
-    assert located["experiment_json"] == lineage / "000" / "temp-0p7" / "experiment.json"
-    assert located["candidate"] == attempt / "candidate" / "c_cp.c"
+def plan_json(**extra: str) -> str:
+    argv = [sys.executable, str(PLAN), "--repo", str(REPO_ROOT), "--utility", "c-cp", "--model", "m/w",
+            "--temperature", "0.7", "--model-provenance-json", json.dumps({"pipeline": {"topology": "single"}})]
+    for key, value in extra.items():
+        argv += [f"--{key.replace('_', '-')}", value]
+    return subprocess.run(argv, check=True, capture_output=True, text=True).stdout
 
 
-@pytest.mark.parametrize("layout", ["two-legacy-attempts", "flat-and-legacy", "nothing"])
-def test_resolve_stage_paths_refuses_ambiguous_or_missing_stages(tmp_path, layout):
-    lineage = tmp_path / "lineage-001"
-    stage = lineage / "000"
-    stage.mkdir(parents=True)
-    if layout == "two-legacy-attempts":
-        _stage_files(stage / "temp-0p7" / "attempt-001")
-        _stage_files(stage / "temp-0p7" / "attempt-002")
-    elif layout == "flat-and-legacy":
-        _stage_files(stage)
-        _stage_files(stage / "temp-0p7" / "attempt-001")
-    with pytest.raises(analyze_lineages.LineageError):
-        analyze_lineages.resolve_stage_paths(
-            lineage, {"checkpoint_id": "000", "candidate_source_basename": "c_cp.c"})
+def checkpoint(directory: Path, passed: list[int], held_out: tuple[int, int] | None, source: str = "int main;") -> None:
+    (directory / "candidate").mkdir(parents=True)
+    (directory / "candidate" / "c_cp.c").write_text(source)
+    for n, count in enumerate(passed):
+        (directory / f"public-validation-{n}.json").write_text(json.dumps({"counts": {"PASS": count, "FAIL": 10 - count}}))
+    if held_out:
+        (directory / "heldout-validation.json").write_text(
+            json.dumps({"counts": {"PASS": held_out[0], "FAIL": held_out[1] - held_out[0]}}))
+
+
+def test_run_record_has_one_copy_of_every_field(tmp_path):
+    record = tmp_path / "out" / "lineages.json"
+    state(record, "run", "--plan-json", plan_json(), "--lineage-ids", "lineage-001,",
+          "--judging-json", json.dumps({"docker": {"platform": "linux/amd64", "grep_version": "3.12",
+                                                   "oracle_amd64_manifest": "sha256:x"},
+                                        "execution_profile": {"mode": "vessel-8g"}}))
+    state(record, "init", "--lineage-id", "lineage-001")
+    stage_dir = tmp_path / "out" / "lineage-001" / "000"
+    checkpoint(stage_dir, [3, 10], (9, 10))
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"stop_reason": "success", "sessions": 2, "success_session": 1}))
+    assert state(record, "stage", "--lineage-id", "lineage-001", "--checkpoint-id", "000", "--checkpoint-dir",
+                 str(stage_dir), "--result", str(result), "--source-basename", "c_cp.c") == "success"
+    data = json.loads(record.read_text())
+    assert data["sampling"]["temperature"] == 0.7 and data["agent"] == {"topology": "single"}
+    # Only what applies to this utility: no grep fields, no manifests.
+    assert data["judging"] == {"platform": "linux/amd64", "execution_profile": "vessel-8g"}
+    assert [c["id"] for c in data["checkpoints"]] == ["000", "001", "002", "003"]
+    lineage = data["lineages"]["lineage-001"]
+    stage = lineage["stages"][0]
+    assert stage["visible"] == [{"passed": 3, "total": 10}, {"passed": 10, "total": 10}]
+    assert stage["held_out"] == {"passed": 9, "total": 10} and stage["success"] and stage["success_session"] == 1
+    for key in lineage:
+        assert key not in data or key == "lineages", key
+    for key in stage:
+        assert key not in data and key not in lineage, key
+    for gone in ("architect_think", "editor_model", "editor_edit_format", "remote_base_url", "ollama_trace_enabled"):
+        assert gone not in json.dumps(data)
+
+
+def test_parallel_writers_keep_every_lineage(tmp_path):
+    record = tmp_path / "lineages.json"
+    state(record, "run", "--plan-json", plan_json(), "--lineage-ids", "lineage-001,lineage-002,")
+    procs = []
+    for n in range(1, 9):
+        lineage = f"lineage-{n:03d}"
+        argv = [sys.executable, str(STATE), "--path", str(record), "--lock", str(tmp_path / "lock")]
+        procs.append(subprocess.Popen([*argv, "init", "--lineage-id", lineage]))
+    assert all(p.wait() == 0 for p in procs)
+    assert sorted(json.loads(record.read_text())["lineages"]) == [f"lineage-{n:03d}" for n in range(1, 9)]
+
+
+def test_stage_stops_on_a_failed_checkpoint_or_the_boundary_gate(tmp_path):
+    record = tmp_path / "lineages.json"
+    state(record, "run", "--plan-json", plan_json())
+    state(record, "init", "--lineage-id", "lineage-001")
+    stage_dir = tmp_path / "lineage-001" / "000"
+    checkpoint(stage_dir, [4], (2, 10))
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"stop_reason": "success", "sessions": 1, "success_session": 0}))
+    stop = state(record, "stage", "--lineage-id", "lineage-001", "--checkpoint-id", "000", "--checkpoint-dir",
+                 str(stage_dir), "--result", str(result), "--source-basename", "c_cp.c",
+                 "--gate-failure", "premature_feature_implementation")
+    assert stop == "premature_feature_implementation"
+    state(record, "finish", "--lineage-id", "lineage-001", "--completed", "false")
+    lineage = json.loads(record.read_text())["lineages"]["lineage-001"]
+    assert lineage["state"] == "stopped" and lineage["failure_stage"] == "000"
+    assert lineage["failure_reason"] == "premature_feature_implementation" and lineage["final_source"] is None
+    # A checkpoint whose runner left no result is incomplete, not a model failure.
+    assert state(record, "stage", "--lineage-id", "lineage-001", "--checkpoint-id", "001", "--checkpoint-dir",
+                 str(tmp_path / "lineage-001" / "001"), "--source-basename", "c_cp.c", "--runner-exit", "2"
+                 ) == "stage_runner_failure"
+
+
+def test_analysis_reads_the_run_record(tmp_path):
+    record = tmp_path / "lineages.json"
+    state(record, "run", "--plan-json", plan_json(), "--lineage-ids", "lineage-001,lineage-002,")
+    state(record, "init", "--lineage-id", "lineage-001")
+    stage_dir = tmp_path / "lineage-001" / "000"
+    checkpoint(stage_dir, [10], (10, 10))
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"stop_reason": "success", "sessions": 1, "success_session": 0}))
+    state(record, "stage", "--lineage-id", "lineage-001", "--checkpoint-id", "000", "--checkpoint-dir",
+          str(stage_dir), "--result", str(result), "--source-basename", "c_cp.c")
+    run, lineages, never_started = analyze_lineages.load_run(tmp_path)
+    assert run["temperature"] == 0.7 and run["source_basename"] == "c_cp.c"
+    assert never_started == ["lineage-002"]
+    stage = lineages[0]["stages"][0]
+    assert stage["initial_success"] and stage["extra_test_exit_code"] == 0
+    assert stage["implemented_flags"] == [] and stage["source_mode"] == "new"
+    located = analyze_lineages.resolve_stage_paths(lineages[0]["_dir"], stage)
+    assert located["candidate"] == stage_dir / "candidate" / "c_cp.c" and located["candidate"].is_file()
 
 
 def test_session_scope_names_the_checkpoint_and_separates_sampling(tmp_path):
@@ -235,8 +299,7 @@ def test_session_scope_names_the_checkpoint_and_separates_sampling(tmp_path):
 
 def test_clear_output_dir_empties_a_lineage_folder(tmp_path):
     out = tmp_path / "run"
-    (out / "lineage-001" / "000" / "temp-0p7" / "attempt-001").mkdir(parents=True)
-    (out / "lineage-001" / "lineage.json").write_text("{}")
+    (out / "lineage-001" / "000" / "candidate").mkdir(parents=True)
     (out / "lineages.json").write_text("{}")
     runner.clear_output_dir(out, "unused-image")
     assert out.is_dir() and not any(out.iterdir())

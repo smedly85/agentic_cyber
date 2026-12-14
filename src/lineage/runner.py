@@ -6,24 +6,20 @@ module only:
   * reads the utility manifest (to pick the agent image by source language),
   * maps config.toml [lineage]/[retry]/[agent]/[docker] and .env roles to the
     script's flags,
-  * writes a private (0600) shim config and a GENERATOR_BIN wrapper (the script
-    calls its generator "generator"; here it is always the containerized
-    mini-swe-agent shim), and records the generator in the script's
-    fingerprinted --model-provenance-json,
+  * writes a private (0600) shim config and a GENERATOR_BIN wrapper (the
+    containerized mini-swe-agent shim), and passes the agent settings as
+    --model-provenance-json, which the script records in lineages.json,
   * starts this run's LLM gateway and internal network (src/sandbox/llm_gateway.py)
     and removes them when the script exits,
-  * writes <output-dir>/pipeline/invocation-<stamp>.json (redacted),
   * runs the script in a scratch folder (src/output/scratch.py) that holds every
     working file -- test bundles, workdirs, logs, gateway traces -- and is
     removed when the run ends, so the output only ever receives what is kept,
-  * then optionally runs src/harness/analyze_lineages.py.
-
-The host-side generator generator was removed: it ran the LLM agent outside the sandbox.
+  * then prints each lineage's outcome and optionally runs
+    src/harness/analyze_lineages.py.
 """
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import re
@@ -34,10 +30,9 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
-from src import REPO_ROOT, __version__
+from src import REPO_ROOT
 from src.cache import cache_root
-from src.config import ConfigError, lineage_roles, redacted, required_roles
-from src.depth.runner import git_commit
+from src.config import ConfigError, required_roles
 from src.lineage.shim import version_string
 from src.output import scratch
 from src.sandbox import docker, llm_gateway
@@ -124,11 +119,9 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
     env: dict[str, str] = {}
     args = ["--utility", lin["utility"]]
 
-    worker = models["worker"]["model"]
-    # The script requires two distinct model names and fingerprints both.
-    # The architect slot carries the worker model; the editor slot names
-    # the generator. Every role's model is in --model-provenance-json.
-    args += ["--model", worker, "--editor-model", f"minisweagent/{config['agent']['topology']}"]
+    # The worker's model names the run; every role's model is in
+    # --model-provenance-json (agent.roles in lineages.json).
+    args += ["--model", models["worker"]["model"]]
 
     args += ["--temperature", str(sampling["temperature"])]
     flag_for = {
@@ -138,7 +131,6 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
         "lineage_seed_base": "--lineage-seed-base",
         "max_tokens": "--max-tokens",
         "num_ctx": "--num-ctx",
-        "architect_think": "--architect-think",
     }
     for key, flag in flag_for.items():
         value = sampling[key]
@@ -159,18 +151,6 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
         args.append("--allow-no-progress")
     if lin["repair_prompt"]:
         args += ["--repair-prompt", str(lin["repair_prompt"])]
-    if lin["force"]:
-        args.append("--force")
-    sec = lin["security"]
-    if sec["enabled"]:
-        args += [
-            "--security-fuzz-seconds", str(sec["fuzz_seconds"]),
-            "--security-seed", str(sec["seed"]),
-            "--security-timeout", str(sec["timeout"]),
-            "--security-max-inputs", str(sec["max_inputs"]),
-        ]
-    else:
-        args.append("--no-security-evaluation")
     return args, env
 
 
@@ -228,8 +208,8 @@ def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mappi
 def clear_output_dir(output_dir: Path, image: str) -> None:
     """Overwrite: empty an existing lineage output folder before a run starts.
 
-    Only a folder that looks like a lineage output (it holds lineages.json,
-    pipeline/ or lineage-*) is emptied; any other non-empty folder is refused,
+    Only a folder that looks like a lineage output (it holds lineages.json or
+    lineage-*) is emptied; any other non-empty folder is refused,
     so a mistyped --output-dir cannot wipe unrelated files. Files the Docker
     daemon's user wrote (the gateway's traces) cannot be deleted by the host
     user, so whatever is left is removed through a container.
@@ -239,8 +219,7 @@ def clear_output_dir(output_dir: Path, image: str) -> None:
     entries = list(output_dir.iterdir())
     if not entries:
         return
-    if not ((output_dir / "lineages.json").exists() or (output_dir / "pipeline").exists()
-            or any(output_dir.glob("lineage-*"))):
+    if not ((output_dir / "lineages.json").exists() or any(output_dir.glob("lineage-*"))):
         raise ConfigError(f"{output_dir} is not empty and is not a lineage output folder; "
                           "refusing to overwrite it")
     scratch.empty_dir(output_dir, image)
@@ -307,26 +286,6 @@ def _run_script(config: Mapping[str, Any], mode: str, args: list[str], env: dict
     env["GENERATOR_BIN"] = str(write_shim(private, config, mock_outputs, gateway))
     argv = ["bash", str(LINEAGE_SCRIPT), *args]
     if mode == "run":
-        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        record = {
-            "tool_version": __version__,
-            "mode": "lineage",
-            "started": dt.datetime.now().isoformat(timespec="seconds"),
-            "git_commit": git_commit(),
-            "argv": sys.argv,
-            "script_argv": argv,
-            "generator": lin["generator"],
-            "generator_bin": "src.lineage.shim",
-            "agent_network": config["docker"].get("agent_network", "isolated"),
-            "utility": lin["utility"],
-            "language": language,
-            "image": {"tag": image, "id": image_id},
-            "roles": list(lineage_roles(config)),
-            "config": redacted(config),
-        }
-        out = output_dir / "pipeline" / f"invocation-{stamp}.json"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(record, indent=2, default=str) + "\n")
         print(f"[pipeline] lineage {lin['utility']} ({language}) generator={lin['generator']} -> {output_dir}", flush=True)
 
     if mode == "run" and lin["parallel"] > 1 and lin["lineages"] > 1:
@@ -344,10 +303,8 @@ def with_lineages(argv: list[str], start: int, count: int) -> list[str]:
 def run_parallel(argv: list[str], env: Mapping[str, str], logs: Path, start: int, count: int, parallel: int) -> int:
     """One script process per lineage, at most `parallel` at once.
 
-    run_lineage_experiment.sh read-modify-writes <output-dir>/lineages.json once,
-    before its lineage loop prints `=== lineage-NNN ===`. Each process is
-    therefore started only after the previous one printed that marker (or
-    exited), so the shared run record is never written concurrently.
+    They share <output-dir>/lineages.json; src/harness/lineage_state.py locks
+    it for every update.
     """
     logs.mkdir(parents=True, exist_ok=True)  # raw console output: in the run's scratch folder
     queue = list(range(start, start + count))
@@ -374,32 +331,18 @@ def run_parallel(argv: list[str], env: Mapping[str, str], logs: Path, start: int
             proc = subprocess.Popen(with_lineages(argv, number, 1), cwd=REPO_ROOT, env=dict(env), stdout=fh, stderr=subprocess.STDOUT)
             running[number] = (proc, fh)
             print(f"[pipeline] lineage-{number:03d} started", flush=True)
-            marker = f"=== lineage-{number:03d} ==="
-            while proc.poll() is None and marker not in log_path.read_text(errors="replace"):
-                time.sleep(0.5)
             continue
         time.sleep(1)
     return status
 
 
 def summarize(output_dir: Path) -> None:
-    rows = []
-    for path in sorted(output_dir.glob("lineage-*/lineage.json")):
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        row = {
-            "lineage": path.parent.name,
-            "state": data.get("state"),
-            "checkpoints_completed": data.get("checkpoints_completed"),
-            "checkpoint_count": data.get("checkpoint_count"),
-            "failure_stage": data.get("failure_stage"),
-            "failure_reason": data.get("failure_reason"),
-            "final_source": data.get("final_source"),
-        }
-        rows.append(row)
-        detail = f" at {row['failure_stage']} ({row['failure_reason']})" if row["failure_stage"] else ""
-        print(f"[pipeline] {row['lineage']}: {row['state']} {row['checkpoints_completed']}/{row['checkpoint_count']}{detail}", flush=True)
-    if rows:
-        (output_dir / "pipeline" / "summary.json").write_text(json.dumps(rows, indent=2, default=str) + "\n")
+    """Print one line per lineage from lineages.json."""
+    try:
+        record = json.loads((output_dir / "lineages.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    count = len(record.get("checkpoints") or [])
+    for lineage, data in sorted((record.get("lineages") or {}).items()):
+        detail = f" at {data['failure_stage']} ({data['failure_reason']})" if data.get("failure_stage") else ""
+        print(f"[pipeline] {lineage}: {data.get('state')} {data.get('checkpoints_completed')}/{count}{detail}", flush=True)

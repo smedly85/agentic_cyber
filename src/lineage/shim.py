@@ -1,33 +1,30 @@
-"""Generator executable: speaks the lineage script's architect/editor CLI but runs a pipeline mini-swe-agent session.
+"""Generator executable: runs one pipeline mini-swe-agent session for run_experiment.sh.
 
 src/harness/run_experiment.sh runs its generator as
 
-    cd <checkpoint>/workdir && env -i HOME=.. PATH=.. TMPDIR=.. GIT_CEILING_DIRECTORIES=.. \\
+    cd <scratch>/workdir && env -i HOME=.. PATH=.. TMPDIR=.. LINEAGE_AGENT_DIR=.. \\
         timeout --signal=TERM --kill-after=30 SECONDS \\
-        "$GENERATOR_BIN" --architect ... --model M --editor-model E \\
-        --model-settings-file <checkpoint>/generator-model-settings.yml \\
+        "$GENERATOR_BIN" --model M --sampling-json '{"temperature": 0.7, ...}' \\
         --message-file <prompt> --file <SOURCE_PATH> [--read <file>]... </dev/null
 
 `python -m src lineage` points GENERATOR_BIN at a generated wrapper that runs
 
     python -m src.lineage.shim --agent-config <private json> <the same arguments>
 
-so the script's whole controller (prompts, repair continuations, validation,
-capture, fingerprints) is unchanged. One invocation of this shim:
+One invocation of this shim:
 
 1. copies the workdir into a private session directory,
 2. runs `src.incontainer.agent_session run` (single / planner_worker /
    orchestrator) in a hardened language container with that copy at /work,
 3. copies back ONLY the editable source (--file); every other change is
-   discarded, which matches generator's structural boundary,
-4. prints a log for generator.log (including generator's "Applied edit to <file>" line
-   when the source changed) and exits 0, or 1 when the agent container
-   produced no session record (an infrastructure failure).
+   discarded,
+4. prints a log (including "Applied edit to <file>" when the source changed)
+   and exits 0, or 1 when the agent container produced no session record (an
+   infrastructure failure).
 
-Sampling comes from the architect entry (`name == --model`) of the
-checkpoint's model settings file, so the values the script fingerprints are the
-values every agent role uses. Session artifacts (task, trajectories,
-agents.jsonl, container log) are kept under <checkpoint>/agent/session-NN/.
+Sampling comes from --sampling-json and is used by every agent role. The
+conversation (task, plan, trajectories, agents.jsonl) is kept under
+<checkpoint>/agent/session-NN/.
 """
 
 from __future__ import annotations
@@ -51,7 +48,7 @@ from src.output import scratch
 from src.sandbox import docker
 
 MSWEA_VERSION = "2.4.6"
-SAMPLING_KEYS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "num_ctx", "think")
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "num_ctx")
 AGENT_BUILD = """#!/bin/sh
 exec python3 -m src.incontainer.lineage_build "$@"
 """
@@ -71,25 +68,17 @@ def parse_generator_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--agent-config")
     parser.add_argument("--version", action="store_true")
     parser.add_argument("--model")
-    parser.add_argument("--editor-model")
-    parser.add_argument("--model-settings-file")
+    parser.add_argument("--sampling-json", default="{}")
     parser.add_argument("--message-file")
     parser.add_argument("--file", action="append", default=[])
     parser.add_argument("--read", action="append", default=[])
-    args, _unknown = parser.parse_known_args(argv)  # every other generator flag is irrelevant here
-    return args
+    return parser.parse_args(argv)
 
 
-def sampling_from_settings(path: str | None, model: str | None) -> dict[str, Any]:
-    """Architect extra_params from the script's settings file (JSON is valid YAML)."""
-    if not path or not Path(path).is_file():
-        return {}
-    entries = json.loads(Path(path).read_text())
-    for entry in entries:
-        if entry.get("name") == model:
-            params = entry.get("extra_params", {})
-            return {k: params[k] for k in SAMPLING_KEYS if k in params}
-    return {}
+def sampling_from_json(text: str | None) -> dict[str, Any]:
+    """The sampling values that are set; an unset one is left to the server."""
+    params = json.loads(text or "{}")
+    return {k: params[k] for k in SAMPLING_KEYS if params.get(k) is not None}
 
 
 def image_for(source: str, config: dict[str, Any]) -> str:
@@ -149,7 +138,7 @@ def build_session(config: dict[str, Any], args: argparse.Namespace, workdir: Pat
     source = args.file[0]
     topology = config["topology"]
     roles = required_roles(topology)
-    sampling = sampling_from_settings(args.model_settings_file, args.model)
+    sampling = sampling_from_json(args.sampling_json)
     session: dict[str, Any] = {
         "kind": "lineage",
         "cwd": "/work",

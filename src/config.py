@@ -29,7 +29,6 @@ LLM_MATCH = ("exact", "sequence")
 ROLES = ("worker", "planner", "orchestrator")  # mini-swe-agent roles (have per-role sampling)
 MODEL_ROLES = ROLES
 LINEAGE_GENERATORS = ("minisweagent",)
-ARCHITECT_THINK = ("false", "low", "medium", "high")
 AGENT_NETWORKS = ("isolated", "auto", "bridge")  # auto = isolated
 DEPTH_RULES = ("eq", "le", "ge")
 ORDERS = ("shallow_first", "deep_first", "source", "random")
@@ -95,23 +94,20 @@ DEFAULTS: dict[str, Any] = {
     },
     "lineage": {
         # Drives src/harness/run_lineage_experiment.sh -> src/harness/run_experiment.sh
-        # (stage plan, test bundles, controller repair loop, Docker build/judge,
-        # held-out judge, security evaluation, fingerprints) unchanged.
+        # (stage plan, test bundles, repair loop, Docker build/judge, held-out judge).
         "utility": None,  # selector <language>-<utility> (coreutils/<utility>/lineage/manifests/<language>.json); required
         "generator": "minisweagent",  # the shim runs mini-swe-agent in Docker
         "lineages": 1,
         "lineage_start": 1,
         "parallel": 1,  # lineages run concurrently (one script process each)
         "output_root": "runs/lineage",  # used when output_dir is unset
-        "output_dir": None,  # explicit lineage root (resume target)
-        "force": False,
+        "output_dir": None,  # explicit lineage root; reusing one overwrites it
         "allow_no_progress": False,
         "repair_prompt": None,  # continuation template; None -> the script's default
         "analyze": False,  # run src/harness/analyze_lineages.py afterwards
         "check_cmd": None,  # agent-side compile check (agent-build); None -> by source language
         "sampling": {
-            # Forwarded to the scripts and fingerprinted. With the minisweagent
-            # generator they apply to every agent role.
+            # Sent with every agent role's requests; None leaves the server default.
             "temperature": 0.0,
             "top_p": None,
             "top_k": None,
@@ -119,16 +115,8 @@ DEFAULTS: dict[str, Any] = {
             "lineage_seed_base": None,
             "max_tokens": None,
             "num_ctx": None,
-            "architect_think": None,
         },
-        "security": {
-            "enabled": True,
-            "fuzz_seconds": 10,
-            "seed": 1,
-            "timeout": 2,
-            "max_inputs": 100,
-        },
-        "model_provenance": {},  # extra metadata-only JSON (fingerprinted, never sent)
+        "model_provenance": {},  # extra metadata recorded in lineages.json, never sent
     },
     "cache": {
         "enabled": True,
@@ -309,9 +297,6 @@ def validate_lineage(lineage: Mapping[str, Any]) -> None:
     sampling = lineage["sampling"]
     if sampling["sampling_seed"] is not None and sampling["lineage_seed_base"] is not None:
         raise ConfigError("lineage.sampling.sampling_seed and lineage_seed_base are mutually exclusive")
-    think = sampling["architect_think"]
-    if think is not None and str(think).lower() not in ARCHITECT_THINK:
-        raise ConfigError(f"lineage.sampling.architect_think must be one of {ARCHITECT_THINK}")
     if not isinstance(lineage["model_provenance"], Mapping):
         raise ConfigError("lineage.model_provenance must be a table")
 
