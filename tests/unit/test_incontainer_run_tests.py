@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -289,8 +290,16 @@ def test_python_launcher_refuses_a_directory_with_its_name(tmp_path):
 
 
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="the toy suites need python3 >= 3.10 on PATH")
+def _use_pytest_python(monkeypatch):
+    """The toy suite (`#!/usr/bin/env python3`) and the Python launcher (`exec python3`)
+    run whatever `python3` is first on PATH; make that the interpreter running pytest."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
+
+
 def test_real_py_toy_pass_and_fail(tmp_path, monkeypatch):
     import tempfile
+
+    _use_pytest_python(monkeypatch)
 
     real_mkdtemp = tempfile.mkdtemp
     monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": real_mkdtemp(prefix=prefix, dir=tmp_path))
@@ -315,6 +324,8 @@ def test_real_py_toy_pass_and_fail(tmp_path, monkeypatch):
 @pytest.mark.skipif(shutil.which("clang") is None or shutil.which("make") is None, reason="clang/make not installed")
 def test_real_c_toy_pass_and_fail(tmp_path, monkeypatch):
     import tempfile
+
+    _use_pytest_python(monkeypatch)
 
     real_mkdtemp = tempfile.mkdtemp
     monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": real_mkdtemp(prefix=prefix, dir=tmp_path))

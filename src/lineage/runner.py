@@ -13,8 +13,10 @@ module only:
   * starts this run's LLM gateway and internal network (src/sandbox/llm_gateway.py)
     and removes them when the script exits,
   * writes <output-dir>/pipeline/invocation-<stamp>.json (redacted),
-  * runs the script, then optionally src/harness/analyze_lineages.py, then
-    (output.keep = "lean") prunes the finished output (src/output/lean.py).
+  * runs the script in a scratch folder (src/output/scratch.py) that holds every
+    working file -- test bundles, workdirs, logs, gateway traces -- and is
+    removed when the run ends, so the output only ever receives what is kept,
+  * then optionally runs src/harness/analyze_lineages.py.
 
 The host-side generator generator was removed: it ran the LLM agent outside the sandbox.
 """
@@ -26,10 +28,8 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -39,7 +39,7 @@ from src.cache import cache_root
 from src.config import ConfigError, lineage_roles, redacted, required_roles
 from src.depth.runner import git_commit
 from src.lineage.shim import version_string
-from src.output import lean
+from src.output import scratch
 from src.sandbox import docker, llm_gateway
 
 LINEAGE_SCRIPT = REPO_ROOT / "src" / "harness" / "run_lineage_experiment.sh"
@@ -159,8 +159,6 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
         args.append("--allow-no-progress")
     if lin["repair_prompt"]:
         args += ["--repair-prompt", str(lin["repair_prompt"])]
-    if lin["keep_workdir"]:
-        args.append("--keep-workdir")
     if lin["force"]:
         args.append("--force")
     sec = lin["security"]
@@ -227,21 +225,28 @@ def write_shim(private_dir: Path, config: Mapping[str, Any], mock_outputs: Mappi
     return wrapper
 
 
-def refuse_old_stage_layout(output_dir: Path) -> None:
-    """Refuse to resume a run whose stages use the pre-2026-12-11 layout.
+def clear_output_dir(output_dir: Path, image: str) -> None:
+    """Overwrite: empty an existing lineage output folder before a run starts.
 
-    Those stages keep their files in <checkpoint>/temp-<slug>/attempt-NNN/;
-    resuming would mix layouts within a lineage. Checked here, before the
-    gateway, invocation record or summary touch the directory, as well as in
-    run_lineage_experiment.sh for direct script use. Analysis reads such runs
-    unchanged.
+    Only a folder that looks like a lineage output (it holds lineages.json,
+    pipeline/ or lineage-*) is emptied; any other non-empty folder is refused,
+    so a mistyped --output-dir cannot wipe unrelated files. Files the Docker
+    daemon's user wrote (the gateway's traces) cannot be deleted by the host
+    user, so whatever is left is removed through a container.
     """
-    old = sorted(output_dir.glob("lineage-*/*/temp-*"))
-    if old:
-        raise ConfigError(
-            f"{output_dir} holds stages in the old temp-*/attempt-* layout (e.g. "
-            f"{old[0].relative_to(output_dir)}); start a new --output-dir rather than "
-            "resuming it with the current pipeline")
+    if not output_dir.is_dir():
+        return
+    entries = list(output_dir.iterdir())
+    if not entries:
+        return
+    if not ((output_dir / "lineages.json").exists() or (output_dir / "pipeline").exists()
+            or any(output_dir.glob("lineage-*"))):
+        raise ConfigError(f"{output_dir} is not empty and is not a lineage output folder; "
+                          "refusing to overwrite it")
+    scratch.empty_dir(output_dir, image)
+    left = sorted(output_dir.iterdir())
+    if left:
+        raise ConfigError(f"could not empty {output_dir} for the new run: {left[0]} remains")
 
 
 def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping[str, Any] | None = None) -> int:
@@ -251,49 +256,47 @@ def run_lineage(config: dict[str, Any], mode: str = "run", mock_outputs: Mapping
     language = source_language(manifest)
     output_dir = Path(lin["output_dir"]) if lin["output_dir"] else default_output_dir(config)
     output_dir = output_dir if output_dir.is_absolute() else (Path.cwd() / output_dir)
-    refuse_old_stage_layout(output_dir)
-
-    image = config["docker"][f"{image_language(language)}_image"]
     if mode == "run":
-        image_id = docker.resolve_image(image, bool(config["docker"].get("auto_build", False)),
-                                        log_path=output_dir / "pipeline" / f"docker-build-{image.split(':')[0]}.log")
-    else:
-        image_id = docker.image_id(image)  # dry-run / print-plan never build
-        if image_id is None:
-            print(f"[pipeline] image {image} not found (not built in {mode} mode): "
-                  + " ".join(docker.build_command(image)), file=sys.stderr, flush=True)
+        # A run always starts from an empty folder: reusing a folder overwrites it.
+        clear_output_dir(output_dir, config["docker"].get("gateway_image", "agent-base:latest"))
 
-    args, extra_env = script_args(config, output_dir, image, image_id)
-    if mode == "dry-run":
-        args.append("--dry-run")
-    elif mode == "print-plan":
-        args.append("--print-plan")
+    gateway_image = config["docker"].get("gateway_image", "agent-base:latest")
+    with scratch.run_scratch("lineage", gateway_image) as work:
+        image = config["docker"][f"{image_language(language)}_image"]
+        if mode == "run":
+            image_id = docker.resolve_image(image, bool(config["docker"].get("auto_build", False)),
+                                            log_path=work / f"docker-build-{image.split(':')[0]}.log")
+        else:
+            image_id = docker.image_id(image)  # dry-run / print-plan never build
+            if image_id is None:
+                print(f"[pipeline] image {image} not found (not built in {mode} mode): "
+                      + " ".join(docker.build_command(image)), file=sys.stderr, flush=True)
 
-    env = dict(os.environ)
-    env.update(extra_env)
-    # The script and the judges it starts make bind-mounted scratch dirs
-    # (mktemp -d, tempfile): point them at the same Docker-readable base.
-    tmp_base = docker.temp_base()
-    env["TMPDIR"] = str(tmp_base)
-    private = Path(tempfile.mkdtemp(prefix="agent-lineage-", dir=tmp_base))
-    trace_dir = output_dir / "pipeline" / "llm-trace"
-    try:
-        with llm_gateway.gateway_for_run(config, trace_dir, mock=mock_outputs is not None, dry_run=mode != "run") as gateway:
-            status = _run_script(config, mode, args, env, private, output_dir, language, image, image_id, mock_outputs,
-                                 gateway.for_agents() if gateway else None)
-    finally:
-        shutil.rmtree(private, ignore_errors=True)
+        args, extra_env = script_args(config, output_dir, image, image_id)
+        if mode == "run":
+            args += ["--scratch-dir", str(work / "stages")]
+        elif mode == "dry-run":
+            args.append("--dry-run")
+        elif mode == "print-plan":
+            args.append("--print-plan")
+
+        env = dict(os.environ)
+        env.update(extra_env)
+        # The script and the judges it starts make bind-mounted temp dirs
+        # (mktemp -d, tempfile): keep them inside this run's scratch folder.
+        (work / "tmp").mkdir()
+        env["TMPDIR"] = str(work / "tmp")
+        private = work / "private"
+        private.mkdir(mode=0o700)
+        with llm_gateway.gateway_for_run(config, work / "llm-trace", mock=mock_outputs is not None,
+                                         dry_run=mode != "run") as gateway:
+            status = _run_script(config, mode, args, env, private, output_dir, language, image, image_id,
+                                 mock_outputs, gateway.for_agents() if gateway else None)
 
     if mode == "run":
         summarize(output_dir)
         if lin["analyze"] and status == 0:
             status = subprocess.run([sys.executable, str(ANALYZE_SCRIPT), "--lineage-root", str(output_dir)], cwd=REPO_ROOT).returncode
-        # Reached only when the script returned (an interrupted run raises past
-        # this point). Only a clean exit is pruned: 2 is a usage/config error,
-        # 4 an infrastructure failure, and any other non-zero status keeps its
-        # diagnostics. A lineage that stopped on a failed checkpoint still exits 0.
-        if config["output"]["keep"] == "lean" and status == 0:
-            lean.report(output_dir, lean.prune_lineage_output(output_dir))
     return status
 
 
@@ -327,7 +330,7 @@ def _run_script(config: Mapping[str, Any], mode: str, args: list[str], env: dict
         print(f"[pipeline] lineage {lin['utility']} ({language}) generator={lin['generator']} -> {output_dir}", flush=True)
 
     if mode == "run" and lin["parallel"] > 1 and lin["lineages"] > 1:
-        return run_parallel(argv, env, output_dir, lin["lineage_start"], lin["lineages"], lin["parallel"])
+        return run_parallel(argv, env, private.parent / "logs", lin["lineage_start"], lin["lineages"], lin["parallel"])
     return subprocess.run(argv, cwd=REPO_ROOT, env=env).returncode
 
 
@@ -338,7 +341,7 @@ def with_lineages(argv: list[str], start: int, count: int) -> list[str]:
     return out
 
 
-def run_parallel(argv: list[str], env: Mapping[str, str], output_dir: Path, start: int, count: int, parallel: int) -> int:
+def run_parallel(argv: list[str], env: Mapping[str, str], logs: Path, start: int, count: int, parallel: int) -> int:
     """One script process per lineage, at most `parallel` at once.
 
     run_lineage_experiment.sh read-modify-writes <output-dir>/lineages.json once,
@@ -346,8 +349,7 @@ def run_parallel(argv: list[str], env: Mapping[str, str], output_dir: Path, star
     therefore started only after the previous one printed that marker (or
     exited), so the shared run record is never written concurrently.
     """
-    logs = output_dir / "pipeline" / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)  # raw console output: in the run's scratch folder
     queue = list(range(start, start + count))
     running: dict[int, tuple[subprocess.Popen, Any]] = {}
     status = 0

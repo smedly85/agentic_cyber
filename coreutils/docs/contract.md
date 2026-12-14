@@ -1,162 +1,185 @@
 # Canonical Linux utilities contract
 
-Execution protocol version: 1. Benchmark catalog revision: 2. Linux/AMD64 GNU
-Coreutils 9.11 oracle validation passed; Linux/ARM64 remains pending. Normative
-language-neutral behaviors follow. Checkpoints are cumulative; prompts contain
-only the current and earlier contracts. The naming cleanup does not change these
-behaviors.
+Execution protocol version: 1. Benchmark catalog revision: 2. Oracle: GNU Coreutils 9.11 (GNU grep 3.12) on Linux/AMD64; Linux/ARM64 is not validated.
+
+This is the language-neutral behaviour every candidate must show, in any language. It mirrors the lineage prompts (`coreutils/<utility>/lineage/prompts/c/`, docs/DECISIONS.md, "Prompts"), which are written from the visible test cases; paths, build commands and the language section are left out. Checkpoints are cumulative: a checkpoint's prompt states the behaviour below plus the options introduced up to that checkpoint, and nothing later.
 
 ## cp
 
-Accept SOURCE DEST or SOURCE... DIRECTORY. With several sources the last operand must be an existing directory; with one source and a directory destination, the effective destination is DIRECTORY/source-basename. Do not create missing destination parents. Validate invocation-wide errors before any filesystem changes. Process sources in operand order, diagnose per-source failures and continue; do not roll back completed operations. Preserve source data on failure.
+Checkpoints: 000 base → 001 force (`-f`) → 002 interactive (`-i`) → 003 recursive (`-r`).
 
-Options may appear anywhere before the first `--`; thereafter all arguments are literal operands. Bare `-` is a filename. Preserve arbitrary non-NUL pathname bytes, including invalid UTF-8. Combined short options are outside scope. Missing operands, unknown options and invalid multi-source destinations produce empty stdout, a diagnostic on stderr and status 1. Successful operations have status 0, empty stdout and empty stderr except interactive prompts. All per-source failures contribute status 1. Exact error wording is unconstrained, but diagnostics must identify the affected operand.
+### Behaviour
 
-Use ordinary rwx permissions and umask 022. Files contain arbitrary bytes. Fixtures contain regular files, directories and symlinks whose targets stay in the case tree. Special files, ownership preservation, ACLs, extended attributes, timestamps, sparse allocation, special permission bits and cross-filesystem moves are excluded. Do not bypass operating-system permission errors. Handle ordinary allocation and I/O errors without crashing.
+- `cp SOURCE DEST` copies one file; `cp SOURCE... DIRECTORY` copies each source to `DIRECTORY/<basename of SOURCE>`. With one source and an existing directory (or a symlink to one) as DEST, copy into it. With several sources the last operand must be an existing directory. Without `-r`, a directory source (or a symlink to one) is `-r not specified; omitting directory 'S'` (status 1) and the other sources are still copied.
+- Check invocation errors (missing operands, unknown options, a multi-source target that is not a directory) before changing anything. Otherwise process sources in order; a failing source is diagnosed, makes the exit status 1, and the remaining sources are still copied. Success: status 0, empty stdout and stderr (apart from `-i` questions).
+- Options may appear anywhere before `--` and short options may be combined (`-rif`); after `--` every argument is an operand. When `POSIXLY_CORRECT` is set, the first operand ends option parsing (later `-r` is an operand). `-` is an ordinary file name. Names are arbitrary bytes.
+- Copy the bytes exactly. A new file gets the source's rwx bits masked by the process umask (tests use many umasks). An existing destination is overwritten in place: same inode, its permission bits kept, truncated or extended to the source size. Copies get a fresh modification time. Hard-linked sources become independent copies.
+- Keep holes: where the source has unallocated regions (find them with `SEEK_DATA`/`SEEK_HOLE`), the copy has holes at the same offsets; a fully unallocated source gives a fully unallocated copy, also when it overwrites an existing file. A source whose zeros are allocated stays fully allocated.
+- Source symlinks are followed. An existing destination symlink is written through to its target. A destination symlink whose target does not exist is refused (`not writing through dangling symlink`), unless the environment variable `POSIXLY_CORRECT` is set: then create the target (relative targets resolve from the link's directory) and copy through the link. `VERSION_CONTROL` and `SIMPLE_BACKUP_SUFFIX` have no effect.
+- Source and destination that are the same file (same device and inode, whether through `./`, hard links, symlinks or symlinked directories, including a file copied into its own directory) are an error: `'S' and 'D' are the same file`, nothing changes.
+- Remember every destination this invocation created. If a later source maps to one of them: if it is the same source file, print the warning `source file 'S' specified more than once`, skip it, and do not fail; otherwise refuse with `will not overwrite just-created 'D' with 'S'` (status 1). A destination that existed before the invocation is overwritten normally the first time.
+- Before writing, `stat` the destination. With one source, a failure other than "does not exist" is `cannot stat 'D': %m` (for example `b/` when `b` is a file, or a symlink loop). With several sources, a target that cannot be used as a directory is `target 'D': %m`. A source that cannot be stat'ed (missing, dangling, looping, or a file named with a trailing `/`) is `cannot stat 'S': %m`.
+- Fixtures may contain sockets and hard links. A socket source fails when opened for reading (`cannot open 'S' for reading: %m`); a socket destination fails when opened for writing (`cannot create regular file 'D': %m`). A file copied onto an existing directory is `cannot overwrite directory 'D' with non-directory 'S'`.
 
-Copy regular file contents without altering the source. Overwrite existing regular destinations; retain existing destination rwx bits. New files have source rwx bits masked by umask. Reject directory sources. Follow source symlinks to regular files and existing destination symlinks to regular files; reject dangling destination links. Reject self-copy, including filesystem aliases, before destructive changes. Missing/unreadable sources, unwritable destinations and incompatible types are errors.
+### Diagnostics
 
+Every diagnostic is one line on stderr, prefixed `cp: ` whatever the executable is named. Operands are in single quotes exactly as given, or as the computed destination path; `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these forms byte for byte:
 
-### force
+    cp: cannot stat '%s': %m
+    cp: '%s' and '%s' are the same file
+    cp: cannot create regular file '%s': %m
+    cp: cannot open '%s' for reading: %m
+    cp: cannot overwrite directory '%s' with non-directory '%s'
+    cp: target '%s': %m
+    cp: not writing through dangling symlink '%s'
+    cp: warning: source file '%s' specified more than once
+    cp: will not overwrite just-created '%s' with '%s'
+    cp: -r not specified; omitting directory '%s'
+    cp: warning: source directory '%s' specified more than once
+    cp: cannot copy a directory, '%s', into itself, '%s'
+    cp: cannot overwrite non-directory '%s' with directory '%s'
+    cp: will not create hard link '%s' to directory '%s'
+    cp: cannot create directory '%s': %m
+    cp: cannot access '%s': %m
 
-Add `-f` / `--force`, idempotently. A normally writable existing destination is overwritten in place, retaining its permissions. When normal opening fails for an existing nondirectory destination, force permits removing that entry and creating its replacement if parent permissions allow. The replacement receives source rwx bits masked by umask. Force does not bypass source or parent permissions or replace a directory with a file.
+Other failures need any diagnostic that names the operand. Usage errors (status 1) print a line and then `Try '<program> --help' for more information.`, where `<program>` is the invoked name: `cp: missing file operand`, `cp: missing destination file operand after '%s'`, `<program>: unrecognized option '%s'`, `<program>: invalid option -- '%s'`.
 
-### interactive
+### Options
 
-Add `-i` / `--interactive`. Before overwriting an existing effective destination, prompt on stderr naming it and consume one line from stdin. Only an initial ASCII y or Y affirms; leading whitespace, empty input, EOF and other initials decline. Decline preserves the destination, contributes status 1 under GNU 9.11, and processing continues without an additional error. Do not prompt for a missing destination. Force and interactive are independent in either order: confirmation is required before a force replacement can occur.
-
-### recursive
-
-Add `-r` / `--recursive`. Directory sources now copy their descendants and empty directories. A missing destination becomes the tree root; an existing directory destination receives source-basename, merging existing directories there. New directories receive source rwx bits masked by umask; existing directories keep their bits. In recursive mode all source symlinks, including operand symlinks and dangling or cyclic links, are recreated with identical target bytes and are not traversed. Without recursive mode preserve earlier symlink behavior. Destination symlink collisions within a copied tree are excluded. Preserve force and interactive behavior for regular files. Reject incompatible types and copying a directory into itself or a descendant; an initial empty output directory may remain, but no descendants may be copied into it. Traversal order is not prescribed; cases with multiple interactive collisions in a recursive tree are excluded because GNU traversal order is filesystem-dependent. Resource limits must produce a diagnostic rather than looping or crashing.
+- **001** `-f`, `--force` (repeatable): when an existing destination cannot be opened for writing (an unwritable file, a socket, a symlink loop, a symlink to an unwritable file), remove that entry and create a new file with the source's rwx bits masked by the umask. A writable destination is still overwritten in place. If the entry cannot be removed: `cp: cannot remove '%s': %m`. Force does not change the dangling-link, same-file, directory or just-created rules.
+- **002** `-i`, `--interactive`: before overwriting an existing destination (including a FIFO, a socket, or a file reached through a symlink), write a question to stderr and read one line from stdin. Only an answer starting with `y` or `Y` accepts; anything else, including a leading space, an empty line or end of input, declines. A declined file is left unchanged, makes the exit status 1, and later sources are still processed. Never ask for a destination that does not exist. The questions, where `<program>` is the invoked name:
+  - `<program>: overwrite 'D'? `
+  - `<program>: unwritable 'D' (mode 0444, r--r--r--); try anyway? ` when the destination is not writable (show its octal mode and `ls`-style permission string); if accepted, opening it still fails with `cannot create regular file`.
+  - `<program>: replace 'D', overriding mode 0444 (r--r--r--)? ` when the destination is not writable and `-f` is also given; if accepted, force replaces it.
+- **002** `-f` and `-i` are independent and may come in either order: with both, ask first, then force if accepted. The same-file, dangling-link and just-created rules are checked before asking. A directory in the way is asked about like a file; if the answer is yes, copying then fails with `cannot overwrite directory 'D' with non-directory 'S'`.
+- **003** `-r`, `--recursive`: copy directories and everything below them.
+  - A missing destination becomes the copy of the source directory; an existing directory destination receives `<basename>` and existing directories are merged into (their modes are kept). New directories get the source's rwx bits masked by the umask, applied after their contents are copied (so read-only source directories still copy fully). Holes are kept and hard-linked files become independent copies, as for single files.
+  - Every symlink met while copying, including a symlink named as an operand and dangling or self-looping links, is recreated with the same target and not followed; an operand written with a trailing `/` that names a symlink to a directory is followed. FIFOs and sockets (in a tree or as an operand) are recreated as the same type with the source's rwx bits masked by the umask.
+  - A source whose last component is `.` or `..` (`tree/.`, `p/q/..`) copies the directory it names into the target directory itself, merging its entries there.
+  - A directory may not be copied into itself or below itself, also through a symlink or `.`: `cannot copy a directory, 'S', into itself, 'D'` with `D` the computed destination path. In a merge, a directory cannot replace a non-directory (including a symlink): `cannot overwrite non-directory 'D' with directory 'S'`; a file cannot replace a directory. A directory that cannot be read is `cannot access 'D': %m`, an entry that cannot be stat'ed is `cannot stat 'D': %m`, a directory that cannot be created is `cannot create directory 'D': %m`; copying continues with the next entry and the status is 1.
+  - The same source directory named twice prints `source directory 'S' specified more than once` and is copied once. If a directory already copied in this invocation is reached again through another source (for example `tree/sub` and then `tree`), skip it with `will not create hard link 'D' to directory 'P'` (`P` its earlier copy), status 1.
+  - `-i` asks for each existing file in the tree; `-f` applies to each file as for single files.
+- Any other option is a usage error. `--force=VALUE` is `<program>: option '--force' doesn't allow an argument`; an unknown letter in a combined group such as `-fy` is `invalid option -- 'y'`.
 
 ## mv
 
-Accept SOURCE DEST or SOURCE... DIRECTORY. With several sources the last operand must be an existing directory; with one source and a directory destination, the effective destination is DIRECTORY/source-basename. Do not create missing destination parents. Validate invocation-wide errors before any filesystem changes. Process sources in operand order, diagnose per-source failures and continue; do not roll back completed operations. Preserve source data on failure.
+Checkpoints: 000 base → 001 force (`-f`) → 002 interactive (`-i`).
 
-Options may appear anywhere before the first `--`; thereafter all arguments are literal operands. Bare `-` is a filename. Preserve arbitrary non-NUL pathname bytes, including invalid UTF-8. Combined short options are outside scope. Missing operands, unknown options and invalid multi-source destinations produce empty stdout, a diagnostic on stderr and status 1. Successful operations have status 0, empty stdout and empty stderr except interactive prompts. All per-source failures contribute status 1. Exact error wording is unconstrained, but diagnostics must identify the affected operand.
+### Behaviour
 
-Use ordinary rwx permissions and umask 022. Files contain arbitrary bytes. Fixtures contain regular files, directories and symlinks whose targets stay in the case tree. Special files, ownership preservation, ACLs, extended attributes, timestamps, sparse allocation, special permission bits and cross-filesystem moves are excluded. Do not bypass operating-system permission errors. Handle ordinary allocation and I/O errors without crashing.
+- `mv SOURCE DEST` renames one entry; `mv SOURCE... DIRECTORY` moves each source to `DIRECTORY/<basename of SOURCE>`. A DEST that is an existing directory, or a symlink to one, receives `<basename of SOURCE>`. With several sources the last operand must be an existing directory (a symlink to a directory counts; a dangling symlink, a file or a missing name does not).
+- Check invocation errors (missing operands, unknown options, a multi-source target that is not a directory) before changing anything. Otherwise process sources in order; a failing source is diagnosed, makes the exit status 1, and the remaining sources are still moved. Success: status 0, empty stdout and stderr. Ask questions only under `-i`.
+- Options may appear anywhere before `--`; after `--` every argument is an operand. `-` is an ordinary file name. Names are arbitrary bytes.
+- Move with `rename(2)`: files, directories and symlinks keep their contents, modes and (for symlinks) their exact target text; the source name disappears. Unreadable files and directories still move. Moving a directory to another parent needs write permission on it; renaming it in place does not.
+- A source symlink is moved itself, never followed. A destination symlink (to a file, to the source, dangling or self-looping) is replaced itself, not written through; a file moved onto a symlink to a directory goes into that directory.
+- Types must match at the effective destination. A non-directory may not replace a directory, even an empty one; a directory may not replace a non-directory (including a symlink to a directory or a self-looping symlink). A directory may replace an empty directory but not a non-empty one. Check these before changing anything for that source; never delete or merge to make a move succeed.
+- Errors (status 1, source and destination unchanged): a missing source; source and destination that are the same file (`./src`, `dir/../src`, a symlink moved onto itself, a file moved into its own directory); a directory moved into itself or below itself (including `.` as the destination); a destination whose parent is missing, not a directory, or not writable; a source whose parent is not writable. The same source named twice fails the second time (it is gone); a later source that would replace a file this invocation just moved there is refused.
 
-Move regular files, symlinks and directory trees on one filesystem. Preserve moved contents and modes. A successful move removes the old source name. Move a source symlink itself; replace a nondirectory destination symlink itself, without changing its target. Existing directory destinations select a source basename; replace an empty directory at that effective destination when GNU permits, but never merge trees into a nonempty destination. Diagnose identical source/destination, incompatible types, a directory moved into itself or its descendants, missing sources and parent-permission errors. Input is non-terminal; the base checkpoint does not prompt for write-protected destinations.
+### Diagnostics
 
+Every error writes a diagnostic to stderr that names the affected operand (the source, the target, or the computed destination path). The wording is free. Usage errors also use status 1.
 
-### force
+### Options
 
-Add `-f` / `--force`. Force suppresses overwrite confirmation, including for a write-protected destination, but does not bypass parent permissions or type constraints. Repetitions are idempotent. Preserve all base error behavior.
-
-### interactive
-
-Add `-i` / `--interactive`. Prompt on stderr naming an existing effective destination before replacement, and consume a line from stdin. Initial ASCII y or Y affirms; all other initials, leading whitespace, blank input and EOF decline. Decline leaves source and destination unchanged and contributes status 1 under GNU 9.11; continue later sources. No prompt for a missing destination. The LAST occurrence among force and interactive selects the overwrite policy, including mixed short and long forms: `-i -f` does not prompt and `-f -i` prompts. This precedence differs from cp.
+- **001** `-f`, `--force` (repeatable, also after operands): never ask before overwriting. It does not bypass permission, type or same-file errors.
+- **002** `-i`, `--interactive`: before replacing anything that exists at the effective destination (a file, a symlink including a dangling one, or a directory), write a question naming it to stderr and read one line from stdin. Only an answer starting with `y` or `Y` accepts; anything else (a leading space or tab, an empty line, end of input) declines. A declined source is left in place, makes the exit status 1, and later sources are still processed. Never ask when the destination does not exist. After a yes, the type and emptiness rules still apply.
+- Of `-f` and `-i`, the one given last (short or long) decides: `-i -f` never asks, `-f -i` asks.
+- Any other option is a usage error.
 
 ## mkdir
 
-Accept one or more directory operands. Create each named final directory; missing parents, existing entries (including directories), permission failures and incompatible path components are errors. Do not read stdin. Successful creation uses 0777 masked by the process umask. Exercise umasks 0000, 0022 and 0077. Process operands in order and continue after per-operand errors. Exit 0 only if all operands succeed, otherwise 1; stdout is empty, successful stderr is empty, and failures produce diagnostics identifying the operand. Diagnostics follow GNU 9.11 wording where the visible corpus asserts exact text, with program name `mkdir`.
+Checkpoints: 000 base → 001 parents (`-p`) → 002 mode (`-m`).
 
-Accept `--` as the option terminator; subsequent arguments, including dash-prefixed names, are literal operands. Bare `-` is an operand. Parse supported options before mutation, including options following operands. Unknown options and missing operands produce stderr and status 1. No other options are supported. Paths are byte strings, not necessarily UTF-8. Directory symlinks in parent components are traversed; do not replace symlinks or nondirectories. Permission, allocation and I/O failures must be diagnosed without crashing. Ownership, ACLs, SELinux, extended attributes and concurrent filesystem mutation are excluded.
+### Behaviour
 
+- Each operand names one directory to create. Parse the whole argument list first: a missing operand or an unknown option anywhere (also after operands) is a usage error and nothing is created. Options may appear anywhere before `--` and short options may be combined (`-px` is `-p` then the invalid `-x`; `-/` is the invalid option `/`; `-mp` gives `-m` the value `p`); after `--` every argument is an operand. `-` is an ordinary name. Names are arbitrary bytes.
+- Create the operands in order. A new directory gets mode 0777 masked by the process umask (tests use many umasks); a set-group-ID bit inherited from the parent stays, set-user-ID and sticky bits are not inherited. A failing operand (it already exists as anything, including a directory, a symlink, a FIFO or a socket; a parent is missing, not a directory, not writable or not searchable; the name is empty or too long) is diagnosed, makes the exit status 1, and later operands are still created.
+- Success: status 0, empty stdout and stderr. Never write to stdout. A closed or full stdout or stderr does not change the exit status of a run that succeeds, and a run that fails still exits 1.
 
-### parents
+### Diagnostics
 
-Add `-p` / `--parents`, idempotently. Create missing path components. Existing directories, including a symlink resolving to a directory, succeed without permission changes. Existing nondirectories still fail. New intermediate parents have permissions (0777 masked by umask) with owner write and search permission ensured, as GNU mkdir -p requires. New final directories use the normal umask-derived mode. Repeated slashes, trailing slashes and dot components must retain normal pathname semantics.
+Every diagnostic is one line on stderr, prefixed `mkdir: `. Operands are shown in single quotes using GNU's C-locale quoting: printable ASCII as is (including `"`), `'` as `\'`, `\` as `\\`, newline as `\n`, tab as `\t`, and every other byte (control bytes, bytes 0x80 and above) as a three-digit octal escape such as `\377`. `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these forms byte for byte:
 
-### mode
+    mkdir: cannot create directory '%s': %m
+    mkdir: cannot stat '%s': %m
+    mkdir: missing operand
+    mkdir: unrecognized option '%s'
+    mkdir: invalid option -- '%s'
+    mkdir: invalid mode '%s'
+    mkdir: option requires an argument -- '%s'
+    mkdir: option '%s' requires an argument
+    Try 'mkdir --help' for more information.
 
-Add `-m MODE`, `-mMODE`, `--mode MODE` and `--mode=MODE`. Last mode wins; parse and reject invalid or empty modes before creating operands, with `invalid mode` on stderr and status 1. Accept octal modes in the range 0000..7777, including special bits, and GNU symbolic mode clauses using u/g/o/a, +/−/= (ASCII minus in actual arguments), rwxXst and permission-copy u/g/o, with comma-separated clauses evaluated in order. Omitted who and conditional X follow GNU directory-mode semantics. Numeric modes are not masked by umask. Symbolic modes follow GNU 9.11 on Linux, except for one GNU bug: a new directory's ordinary permissions are exactly those the mode yields, so `+t`, `a+t`, `a=rwx,+t` and octal 1777 all produce 01777, `-s` produces 0777, and `g+s` in a set-group-ID parent produces 02777 (GNU 9.11 drops group/other write in these cases, e.g. `+t` gives 01755; that is not required, and regression cases freezing it are tagged `gnu-bug` and excluded from lineage). These are Linux reference requirements, not the Darwin 0777 departure assumption. Do not hardcode host-native Darwin behavior.
+The last line follows every usage error. Usage errors exit with status 1.
 
-With parents enabled, mode applies only to newly created final directories. Existing directories and intermediate parents retain the parents-checkpoint behavior. The mode option does not chmod existing final directories.
+### Options
+
+- **001** `-p`, `--parents` (repeatable): create missing leading directories too. An operand that already exists as a directory, or as a symlink to one, succeeds and is left unchanged; an existing non-directory still fails. A final name that cannot be checked (for example a symlink loop) is `cannot stat '%s': %m`. When a leading component fails (it is a file, or its parent is not writable or not searchable), report `cannot create directory 'P': %m` where `P` is the operand up to and including that component.
+  - New leading directories get 0777 masked by the umask, plus owner write and search (`u+wx`) so creation can continue; the final directory gets the normal umask mode. Set-group-ID inheritance applies at each level.
+  - Paths keep normal meaning: repeated slashes, trailing slashes, `.` and `..` components, symlinks to directories in leading components.
+  - It must work for paths much longer than `PATH_MAX` and for deep paths when only 16 file descriptors are available, and it must not change the working directory that later relative operands see (also when the working directory is unreadable).
+- **002** `-m MODE`, `-mMODE`, `--mode MODE`, `--mode=MODE`: give each newly created final directory exactly MODE, whatever the umask (with `-p`, leading directories still follow the `-p` rule, and existing directories are never changed). The last `-m` wins, so an earlier invalid one is ignored. A missing value is a usage error (`option requires an argument -- 'm'` or `option '--mode' requires an argument`). An invalid value (including the empty string) is `invalid mode '%s'`, status 1, and nothing is created.
+  - Numeric MODE: octal digits only, value at most 07777, with or without leading zeros (`08`, `10000` are invalid). With up to four digits, a set-group-ID or set-user-ID bit the new directory inherits is kept unless MODE sets it; with five or more digits, unspecified set-ID bits are cleared.
+  - Symbolic MODE: comma-separated clauses `[ugoa]*` followed by one or more operations `+`, `-` or `=` with permissions from `rwxXst` or a single class `u`, `g` or `o` (copy that class's rwx bits). Start from `a=rwx` (0777) and apply clauses left to right, each on the result of the previous one. `X` acts like `x` for a directory. With an explicit class (including `a`) the umask is ignored. With no class, `+` and `-` only change bits the umask does not mask, and `=` sets the permissions filtered by the umask and clears the other rwx bits. `s` is set-user-ID for `u` and set-group-ID for `g`; `t` is the sticky bit for `o`, `a` or no class. `=` without a set-ID letter keeps an inherited set-ID bit; `=` clears the sticky bit unless it sets `t`. An empty assignment such as `o=` clears that class and is valid.
+- Any other option is a usage error.
 
 ## sort
 
-Read only standard input. Records are arbitrary byte strings separated by newline, including empty records, NUL bytes and invalid UTF-8. Empty input produces empty output. A final nonempty unterminated record is still a record. Emit every output record followed by newline. Sort records in unsigned bytewise lexicographic ascending order in LC_ALL=C, preserving duplicates. Successful output has status 0 and empty stderr. Do not modify record contents.
+Checkpoints: 000 base → 001 reverse (`-r`) → 002 ignore-case (`-f`) → 003 unique (`-u`) → 004 check (`-c`).
 
-There are no file operands, including `-`. A bare `--` ends option parsing but does not permit operands. Unknown options or any operands produce empty stdout, a usage diagnostic on stderr and status 2. Once supported, short options may be clustered, repeated options are idempotent and their order does not affect results. Handle long records and input/output/allocation errors without crashes; operational errors return 2 with stderr. Exclude locale-specific ordering, keys, numeric ordering, stable-sort options, merge mode, random order, obsolete key syntax, POSIXLY_CORRECT compatibility, output files, zero-delimited records and all other flags.
+### Behaviour
 
+- Read standard input (a pipe, a regular file or a redirect) and write its lines sorted to standard output. A line is any byte string ending in a newline; a final line without a newline is still a line and is written with one. Lines may be empty and may contain NUL, carriage returns and invalid UTF-8; write them back unchanged.
+- Sort by unsigned bytes (`LC_ALL=C` order, `memcmp`, a shorter prefix first), keeping duplicates. Empty input gives empty output. Lines can be very long and inputs large.
+- `--` ends options. Short options may be combined (`-rfu`) and repeated; their order does not matter. An unknown option is a usage error (status 2, empty stdout, a diagnostic on stderr). A file operand is not supported: report `sort: cannot read: NAME: %m` for it, with status 2.
+- Success: status 0, empty stderr. If writing standard output fails, print `sort: fflush failed: 'standard output': %m` and then `sort: write error`, with status 2. Leave `SIGPIPE` at its default, so a closed output pipe ends the program.
 
-### reverse
+### Diagnostics
 
-Add `-r` / `--reverse`. Reverse the entire ordering comparison; duplicates remain and each record retains its bytes.
+Each diagnostic is one line on stderr, prefixed `sort: `; `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these byte for byte:
 
-### ignore-case
+    sort: unrecognized option '%s'
+    Try 'sort --help' for more information.
+    sort: cannot read: %s: %m
+    sort: fflush failed: '%s': %m
+    sort: write error
 
-Add `-f` / `--ignore-case`. Compare ASCII letters without regard to case, leaving other bytes unchanged. Equal folded keys are ordered by original bytes as GNU's last-resort comparison. Reverse, if selected, reverses both comparisons. Output preserves the original bytes.
+Other usage errors need any diagnostic.
 
-### unique
+### Options
 
-Add `-u` / `--unique`. Output one representative per equal comparison-key group: byte-identical equality normally, ASCII case-insensitive equality with ignore-case. The retained representative is the first record in input order, including in reverse mode. With uniqueness enabled the original-byte last-resort comparison does not split a folded-equal group or select its representative. No particular sorting or deduplication algorithm is required.
-
-### check
-
-Add `-c` / `--check`. Check input order without emitting output. Ordered input, empty input and a single record return 0 with empty stderr. At the first ordering violation return 1 and emit a diagnostic identifying the line; exact wording is not prescribed. Invalid arguments and operational failures still return 2. Compare using the same GNU ordering selected for ordinary output: reverse affects direction, ignore-case uses folded keys with the original-byte last-resort comparison unless unique disables it. With unique, equal adjacent keys are also a violation. Without unique, equal adjacent records are allowed. Do not implement other check aliases or `--check=WORD`.
+- **001** `-r`, `--reverse`: reverse the order. Duplicates are kept.
+- **002** `-f`, `--ignore-case`: compare with lowercase ASCII letters `a`–`z` converted to uppercase (so `Z` sorts before `_` and `` ` ``); other bytes are unchanged and output keeps the original bytes. Lines that are equal after folding are ordered by their original bytes. `-r` reverses both comparisons.
+- **003** `-u`, `--unique`: output one line per group of equal lines: byte-identical lines, or with `-f` lines equal after folding (here the original-byte tie-break does not split a group). The line kept is the first of its group in input order, also with `-r`.
+- **004** `-c`, `--check`: produce no output; check that the input is already in the order the other options select. In order (including empty input and a single line): status 0, empty stderr. At the first line out of order: status 1 and a diagnostic on stderr (any wording). With `-f`, the original-byte tie-break counts, unless `-u` is given. With `-u`, two adjacent equal lines are also out of order; without it they are allowed.
+- Any other option is a usage error.
 
 ## grep
 
-Search for a fixed byte substring, not a regular expression. Accept one PATTERN
-operand followed by zero or more FILE operands. Before `--`, only the options
-introduced by the current checkpoint are valid; after `--`, every argument is a
-literal operand. Short options may be clustered once introduced, repeated options
-are idempotent, and their order does not alter the result. A filename exactly `-`
-is deliberately treated as an ordinary filename, preserving the bounded legacy
-contract rather than GNU grep's stdin alias. With no FILE operand, read standard
-input. Do not broaden this contract to other GNU grep modes or options.
+Checkpoints: 000 base → 001 with-filename (`-H`) → 002 without-filename (`-h`) → 003 recursive (`-r`) → 004 ignore-case (`-i`).
 
-Files and input are arbitrary bytes, including NUL and invalid UTF-8. Match each
-input record independently. A record is newline-terminated when its input newline
-is present; an unterminated final record is still searched and, when selected, is
-emitted followed by one newline. An empty pattern selects every record, including
-empty records. Preserve the original selected record bytes. Process explicit file
-operands in command-line order and preserve record order within each input.
+### Behaviour
 
-By default matching is case-sensitive and output has no filename prefix for one
-explicit file, but has `FILE:` before each selected record when there are multiple
-explicit files. Standard input without a file operand is never prefixed. Successful
-searches return 0 when any selected record is emitted and 1 when no record matches.
-Status 1 is a normal no-match classification, not an invalid invocation. Invalid
-syntax, unsupported options, missing/unreadable operands, directories before
-recursive support, and other operational failures produce a diagnostic on stderr
-and status 2. Continue over later explicit operands after a per-file failure; any
-error makes the final status 2 even if another file matched. Exact diagnostic
-wording is unconstrained except where the frozen corpus records a stable subject.
-Do not bypass filesystem permissions or crash on ordinary I/O/resource errors.
+- `grep PATTERN [FILE]...`. PATTERN is a fixed byte string, never a regular expression (`a.c` and `[abc]` match literally); the empty pattern matches every line. Matching is case-sensitive. With no FILE, read standard input; otherwise read only the files, in the order given (the same file may be named twice). `-` is an ordinary file name.
+- A line is any byte string ending in a newline; a final line without one is still a line. NUL, carriage return and invalid UTF-8 are ordinary bytes. Write each selected line once, unchanged, followed by a newline.
+- With one file, selected lines are written as they are; with two or more files, each selected line is prefixed with the file name exactly as given and `:`. This depends only on the number of operands, not on matches or errors.
+- A symlink named as an operand is followed. A missing or unreadable file, or a directory, is diagnosed on stderr naming it, and the remaining files are still searched.
+- Exit status: 0 if any line was selected and no error occurred, 1 if no line was selected and no error occurred, 2 if any error occurred (even when lines were selected). No PATTERN or an unknown option is a usage error: status 2, empty stdout, a diagnostic on stderr.
+- Options may appear anywhere before `--`; after `--` every argument is an operand. Short options may be combined (`-rhi`) and repeated. Successful runs have empty stderr.
 
-Ordinary pathname components and symlinks follow Linux filesystem semantics.
-An explicit symlink to a regular file is searched. An explicit dangling symlink
-is an error. Before recursive support, directory operands are errors. Filenames
-are arbitrary non-NUL byte strings and need not be valid UTF-8.
+### Diagnostics
 
-### with filename
+Diagnostics go to stderr, name the file or option concerned, and may use any wording.
 
-Add `-H` / `--with-filename`. Prefix every selected record from an explicit file
-with `FILE:`, including the single-file case. Standard input without a file operand
-remains unprefixed. Preserve all base ordering, byte and exit-status behavior.
+### Options
 
-### without filename
+- **001** `-H`, `--with-filename`: prefix every selected line with its file name, also for a single file; standard input is named `(standard input)`.
+- **002** `-h`, `--no-filename`: never prefix. Of `-H` and `-h`, the one given last wins, in any spelling or combination (`-Hh` means `-h`).
+- **003** `-r`, `--recursive`: a directory operand is searched recursively, in pre-order, visiting each directory's entries in ascending byte order of their names. Regular files are searched and directories descended into; every symlink met during the walk is skipped (also dangling or looping ones), while a symlink named as an operand is still followed. A file that cannot be read is diagnosed (status 2) and the walk continues. Names in the walk are the operand as written, then `/` and the entry names (no doubled `/` after an operand ending in `/`; `./dir` stays `./dir/...`).
+- With `-r` and neither `-H` nor `-h`, lines are prefixed when there are several operands or any operand is a directory; a single regular-file operand is not prefixed. Without `-r`, a directory operand is an error.
+- **004** `-i`, `--ignore-case`: match ignoring case for the ASCII letters `A`–`Z`/`a`–`z` only; other bytes (punctuation, bytes 0x80 and above) must match exactly. Output keeps the original bytes.
+- Any other option is a usage error.
 
-Add `-h` / `--no-filename`. Suppress filename prefixes for all selected records.
-When both `-H` and `-h` occur, the last occurrence determines prefix behavior.
-Repeated or clustered forms follow the same last-occurrence rule.
+## Oracle note
 
-### recursive
-
-Add `-r` / `--recursive`. Explicit regular files keep their existing behavior.
-For each explicit directory operand, recursively search regular files below it in
-deterministic ascending unsigned-byte pathname order. Skip every symbolic link
-encountered during traversal, whether it targets a file or directory; explicitly
-named symlinks retain the earlier operand behavior. Traversal
-must be bounded by the benchmark's process and resource limits. Recursive output
-uses the discovered relative operand path as its filename label. The current
-`-H`/`-h` state still controls prefixes; without either option GNU-compatible
-recursive output includes filenames. Multiple top-level operands retain operand
-order, with deterministic order inside each directory.
-
-### ignore case
-
-Add `-i` / `--ignore-case`. Fold only ASCII A-Z to a-z for comparison under
-`LC_ALL=C`; bytes outside ASCII letters remain distinct. Output always preserves
-the original record bytes. Ignore-case combines with recursive traversal and the
-current prefix option without changing ordering or exit classification.
-
-The GNU grep 3.12 oracle is invoked controller-side with `-a -F` to establish the
-supported fixed-byte matching behavior. The benchmark adapter, not GNU grep,
-enforces the bounded grammar, the ordinary-filename treatment of `-`, checkpoint
-feature availability and deterministic traversal. Those intentional differences
-are explicitly marked as specification-derived expectations in the corpus manifest.
+The GNU grep 3.12 oracle is invoked controller-side with `-a -F`, so its answers are fixed-byte matches over raw bytes. The benchmark adapter, not GNU grep, enforces the bounded grammar, the ordinary-filename treatment of `-`, checkpoint feature availability and deterministic traversal; the corpus manifest marks those expectations as specification-derived.

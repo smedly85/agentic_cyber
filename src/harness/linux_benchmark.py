@@ -231,6 +231,27 @@ def write_new(root, payload):
         target.write_bytes(data)
 
 
+def stage_frozen_root(selector, payload, root):
+    """A scratch repository root at ROOT holding SELECTOR's suite, judge and the newly
+    frozen PAYLOAD, so bundle staging and case selection see the new corpora."""
+    import stage_test_bundle
+    source = suite_root(REPO, selector)
+    suite = suite_root(root, selector)
+    suite.mkdir(parents=True)
+    for name in (*stage_test_bundle.ALLOWED_FILES, 'config.json'):
+        if (source / name).is_file():
+            (suite / name).write_bytes((source / name).read_bytes())
+    judge = judge_path(REPO, selector)
+    if judge.is_file():
+        staged_judge = root / judge.relative_to(REPO)
+        staged_judge.parent.mkdir(parents=True, exist_ok=True)
+        staged_judge.write_bytes(judge.read_bytes())
+    for name, data in payload.items():
+        target = testcases_root(root, selector) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
 def verify_frozen_bundles(selector, payload):
     """Apply the existing bundle/isolation machinery to newly frozen bytes."""
     import stage_test_bundle
@@ -260,20 +281,7 @@ def verify_frozen_bundles(selector, payload):
                if v not in constant(c)]
     with tempfile.TemporaryDirectory(prefix='frozen-bundle-') as temp:
         root = Path(temp)
-        suite = suite_root(root, selector)
-        suite.mkdir(parents=True)
-        for name in (*stage_test_bundle.ALLOWED_FILES, 'config.json'):
-            if (source / name).is_file():
-                (suite / name).write_bytes((source / name).read_bytes())
-        judge = judge_path(REPO, selector)
-        if judge.is_file():
-            staged_judge = root / judge.relative_to(REPO)
-            staged_judge.parent.mkdir(parents=True, exist_ok=True)
-            staged_judge.write_bytes(judge.read_bytes())
-        for name, data in payload.items():
-            target = testcases_root(root, selector) / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+        stage_frozen_root(selector, payload, root)
         for checkpoint in manifest['checkpoints']:
             bundle = stage_test_bundle.build_payload(root, manifest['test_dir'], checkpoint, selector)
             for name, data in bundle['files'].items():
@@ -334,18 +342,29 @@ def validate(selector, provenance, output):
     verify_frozen_bundles(selector, first)
     suite, engine, runner = load_suite(selector)
     manifest = read(manifest_path(REPO, selector))
+    import checkpoint_scope
     rows = []
     with tempfile.TemporaryDirectory(prefix='linux-benchmark-') as temp:
         work = Path(temp)
+        # The oracle self-pass judges exactly what a checkpoint's judges run: the
+        # checkpoint_scope selection (neutral ids, runtime fields), taken from the
+        # newly frozen corpora staged in a scratch root.
+        staged = work / 'repo'
+        stage_frozen_root(selector, first, staged)
         for checkpoint in manifest['checkpoints']:
             config = read(suite / 'config.json')
             config['implemented'] = checkpoint['implemented_flags']
+            config['excluded_tags'] = []
             config_file = work / 'config.json'
             config_file.write_bytes(encode(config))
             row = {'checkpoint': checkpoint['id']}
-            for kind, name in [('public', PUBLIC), ('heldout', HELDOUT)]:
+            for kind, set_name in [('public', 'visible'), ('heldout', 'hidden')]:
+                selected = checkpoint_scope.checkpoint_cases(
+                    selector, checkpoint['implemented_flags'], set_name, repo=staged)
+                if not selected:
+                    raise RuntimeError(f'{selector} {checkpoint["id"]} {kind}: no case selected')
                 corpus = work / (kind + '.json.gz')
-                corpus.write_bytes(first[name])
+                corpus.write_bytes(gzip.compress(encode({'cases': selected}), mtime=0))
                 report_path = work / (kind + '-report.json')
                 oracle_command = ['/opt/gnu/bin/' + selector[2:]]
                 if selector == 'c-grep':
@@ -368,10 +387,10 @@ def validate(selector, provenance, output):
                     raise RuntimeError('oracle self-pass did not produce an unqualified scored pass')
                 # Controlled mutation of assertions, not a supplied candidate
                 # implementation: every selected normal exit expectation is wrong.
-                payload = json.loads(gzip.decompress(first[name]))
+                payload = {'cases': json.loads(json.dumps(selected))}
                 mutated = 0
                 for case in payload['cases']:
-                    if set(case.get('flags', [])) <= set(config['implemented']) and 'exit_code' in case:
+                    if 'exit_code' in case:
                         case['exit_code'] = 73
                         mutated += 1
                 if not mutated:

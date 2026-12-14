@@ -11,12 +11,10 @@ checks all of it:
     .judge sends) with every execution answered by a failing result -- the
     request/response path of docker_benchmark_worker's `judge` action, minus
     Docker -- so every case appears in the output with its argv and expected
-    values; for c-mkdir the visible contract tests are rendered as failures by
-    contract_tests.feedback; and repair_prompt.py renders the continuation
-    prompt from that log and report;
+    values; and repair_prompt.py renders the continuation prompt from that
+    log and report;
   * findings: an option spelling the checkpoint does not implement (a later
-    checkpoint's or one outside the ladder; checkpoint_scope), a later
-    contract name or other exposure term (c-mkdir; contract_header), a GNU
+    checkpoint's or one outside the ladder; checkpoint_scope), a GNU
     source path, a corpus case name, or a shipped case carrying descriptive
     metadata (tags, flags, dual links) or a non-neutral id.
 
@@ -37,7 +35,6 @@ from typing import Any, Iterable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import checkpoint_scope  # noqa: E402
-import contract_tests  # noqa: E402
 import prompt_render  # noqa: E402
 import stage_test_bundle  # noqa: E402
 from linux_utilities_catalog import (  # noqa: E402
@@ -114,17 +111,6 @@ def feedback_sample(selector: str, checkpoint: dict[str, Any], repo: Path,
                            + result.stderr[-2000:])
     output = result.stdout
     data = json.loads(report.read_text())
-    if contract_tests.enabled(repo, selector):
-        paths = contract_tests.config(repo, selector)
-        cmap = contract_tests.load_map(paths)
-        tests = [{"set": "visible", "file": file, "test": name, "status": "fail",
-                  "contracts": cmap["tests"][f"visible/{file}::{name}"]["contracts"],
-                  "message": f"{file}:1: CHECK failed in {name}"}
-                 for file, names in contract_tests.selection(paths, cmap, checkpoint["id"], "visible")
-                 for name in names]
-        results = contract_tests.summary(tests, checkpoint["id"], "visible")
-        output += contract_tests.feedback(results)
-        data["contract_tests"] = results
     report.write_text(json.dumps(data))
     return output, report
 
@@ -223,11 +209,6 @@ def checkpoint_findings(selector: str, checkpoint: dict[str, Any], repo: Path = 
                 break
         if name_rx and (m := name_rx.search(text)):
             found.append(f"{where}: {label}: corpus case name {m.group(0)}")
-    if contract_tests.enabled(repo, selector):
-        paths = contract_tests.config(repo, selector)
-        cmap = contract_tests.load_map(paths)
-        header = contract_tests._header_module(paths)
-        found += [f"{where}: {p}" for p in header.exposure_problems(cmap, cid, texts)]
     return found
 
 

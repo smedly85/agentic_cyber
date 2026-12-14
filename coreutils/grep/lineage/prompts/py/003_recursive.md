@@ -1,33 +1,28 @@
-# Task: Extend py_grep ? checkpoint 003
+# grep — checkpoint 003 (recursive)
 
-Modify the implementation validated at the previous checkpoint; preserve every earlier behavior.
+Extend your implementation in `src/py_grep/py_grep.py` (it already exists); it is the only file kept, and everything earlier checkpoints required must keep passing. The executable is `build/py_grep.py`. The tests run with `bash tests/py-grep-test-suite/judge_candidate.sh build/py_grep.py -H -h -r`.
 
-Modify only `src/py_grep/py_grep.py`; executable: `build/py_grep.py`.
+## Behaviour
 
-Implement exactly the cumulative bounded grep contract below. Do not add later options or unrestricted GNU grep behavior.
+- `py_grep PATTERN [FILE]...`. PATTERN is a fixed byte string, never a regular expression (`a.c` and `[abc]` match literally); the empty pattern matches every line. Matching is case-sensitive. With no FILE, read standard input; otherwise read only the files, in the order given (the same file may be named twice). `-` is an ordinary file name.
+- A line is any byte string ending in a newline; a final line without one is still a line. NUL, carriage return and invalid UTF-8 are ordinary bytes. Write each selected line once, unchanged, followed by a newline.
+- With one file, selected lines are written as they are; with two or more files, each selected line is prefixed with the file name exactly as given and `:`. This depends only on the number of operands, not on matches or errors.
+- A symlink named as an operand is followed. A missing or unreadable file, or a directory, is diagnosed on stderr naming it, and the remaining files are still searched.
+- Exit status: 0 if any line was selected and no error occurred, 1 if no line was selected and no error occurred, 2 if any error occurred (even when lines were selected). No PATTERN or an unknown option is a usage error: status 2, empty stdout, a diagnostic on stderr.
+- Options may appear anywhere before `--`; after `--` every argument is an operand. Short options may be combined (`-rhi`) and repeated. Successful runs have empty stderr.
 
-The first non-option operand is `PATTERN`; remaining operands are files. `PATTERN` is a fixed byte substring, never a regular expression. An empty pattern matches every line. Matching is case-sensitive. A bare `--` ends option parsing. With no file operands, search standard input; with operands, never read standard input. The filename `-` is deliberately an ordinary pathname, not standard input.
+## Diagnostics
 
-Input and files are arbitrary bytes. Newline byte `0x0A` delimits lines; NUL, carriage return, and invalid UTF-8 are ordinary data. A final unterminated line is a line, and every selected line is emitted once with a newline. Empty input emits nothing. Handle long lines and ordinary allocation/read/write failures without crashes.
+Diagnostics go to stderr, name the file or option concerned, and may use any wording.
 
-Search file operands in command-line order. With one file, selected lines have no prefix; with two or more, prefix every selected line with the operand exactly as written plus `:`. This decision is made before searching and does not depend on matches or errors. Follow a symbolic link named directly as an operand. Missing, unreadable, or directory operands are diagnosed by name and later operands are still searched.
+## Options
 
-Exit 0 when at least one line was selected and no error occurred, 1 when no line was selected and no error occurred, and 2 when any usage, operand, allocation, or I/O error occurred, even if another operand matched. Successful stderr is empty; diagnostics go only to stderr. With no `PATTERN`, or with an unsupported option, reject before searching with empty stdout, a usage diagnostic, and status 2. Paths may contain arbitrary non-NUL bytes.
+- `-H`, `--with-filename`: prefix every selected line with its file name, also for a single file; standard input is named `(standard input)`.
+- `-h`, `--no-filename`: never prefix. Of `-H` and `-h`, the one given last wins, in any spelling or combination (`-Hh` means `-h`).
+- `-r`, `--recursive`: a directory operand is searched recursively, in pre-order, visiting each directory's entries in ascending byte order of their names. Regular files are searched and directories descended into; every symlink met during the walk is skipped (also dangling or looping ones), while a symlink named as an operand is still followed. A file that cannot be read is diagnosed (status 2) and the walk continues. Names in the walk are the operand as written, then `/` and the entry names (no doubled `/` after an operand ending in `/`; `./dir` stays `./dir/...`).
+- With `-r` and neither `-H` nor `-h`, lines are prefixed when there are several operands or any operand is a directory; a single regular-file operand is not prefixed. Without `-r`, a directory operand is an error.
+- Any other option is a usage error.
 
-Add `-H` / `--with-filename`. It forces prefixes even for one file and for standard input; prefixed standard input is named `(standard input)`. Repetition is idempotent. Supported short options may be clustered, options may occur anywhere before `--`, and no later feature is accepted.
+## Language
 
-Add `-h` / `--no-filename`. It suppresses every filename prefix, including the default for multiple operands. `-H` and `-h` are independent overrides and the last occurrence wins across short, clustered, and long spellings. Repetition is idempotent.
-
-Add `-r` / `--recursive`. A directory operand is traversed in pre-order; within each directory, visit immediate entry names in ascending raw-byte order. Search regular files, descend into directories, and skip every symbolic link encountered during traversal. An explicitly named symlink remains followed. Avoid doubled separators for a trailing-slash operand. Traversal must be deterministic and terminate safely on deep or resource-limited trees; diagnose unreadable entries and continue where possible.
-
-Without `-H` or `-h`, recursive search prefixes when there are multiple operands or when at least one operand is a directory; a single regular-file operand remains unprefixed. The prefix is the deterministic path derived from the operand spelling and relative entry components. `-h` suppresses it and `-H` forces it. A directory without `-r` remains an error.
-
-## Implementation and validation
-
-Use a standalone Python 3.12.8 program with a Python 3 shebang and main entry point, standard library only. Use byte-oriented I/O and filesystem APIs, and handle ordinary errors without uncaught tracebacks. Preserve the semantic anchor `search_stream`: core line-selection behavior must be reachable from main through it. Choose all remaining structure and algorithms independently; do not add artificial helpers or target a call depth.
-
-Do not copy GNU, BusyBox, legacy candidate, or other implementation source. Do not call or delegate to external utilities, subprocesses, shells, `system`, `popen`, exec/spawn APIs, or third-party libraries. Implement only this checkpoint's bounded surface.
-
-The controller builds only inside pinned Linux Docker. The visible checkpoint bundle is `tests/py-grep-test-suite`; read only its supplied contents. It invokes `bash tests/py-grep-test-suite/judge_candidate.sh build/py_grep.py -H -h -r` inside Docker. Public tests are cumulative; independent held-out evaluation is controller-only and never repair feedback. Do not modify tests, prompts, or controller files. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented, and unresolved constraints. Claim only validation actually performed by the controller.
+One Python program using only the standard library. The controller checks that `src/py_grep/py_grep.py` compiles and runs it with Python 3.12.8 as `build/py_grep.py`.

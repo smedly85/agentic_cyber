@@ -1,25 +1,24 @@
-# Task: Create rust_grep ? checkpoint 000
+# grep — checkpoint 000 (base)
 
-There is intentionally no starter implementation. Generate the program from scratch.
+Write the program from scratch in `src/rust_grep/rust_grep.rs`; it is the only file kept. The executable is `build/rust_grep`. The tests run with `bash tests/rust-grep-test-suite/judge_candidate.sh build/rust_grep`.
 
-Modify only `src/rust_grep/rust_grep.rs`; executable: `build/rust_grep`.
+## Behaviour
 
-Implement exactly the cumulative bounded grep contract below. Do not add later options or unrestricted GNU grep behavior.
+- `rust_grep PATTERN [FILE]...`. PATTERN is a fixed byte string, never a regular expression (`a.c` and `[abc]` match literally); the empty pattern matches every line. Matching is case-sensitive. With no FILE, read standard input; otherwise read only the files, in the order given (the same file may be named twice). `-` is an ordinary file name.
+- A line is any byte string ending in a newline; a final line without one is still a line. NUL, carriage return and invalid UTF-8 are ordinary bytes. Write each selected line once, unchanged, followed by a newline.
+- With one file, selected lines are written as they are; with two or more files, each selected line is prefixed with the file name exactly as given and `:`. This depends only on the number of operands, not on matches or errors.
+- A symlink named as an operand is followed. A missing or unreadable file, or a directory, is diagnosed on stderr naming it, and the remaining files are still searched.
+- Exit status: 0 if any line was selected and no error occurred, 1 if no line was selected and no error occurred, 2 if any error occurred (even when lines were selected). No PATTERN or an unknown option is a usage error: status 2, empty stdout, a diagnostic on stderr.
+- Options may appear anywhere before `--`; after `--` every argument is an operand. Successful runs have empty stderr.
 
-The first non-option operand is `PATTERN`; remaining operands are files. `PATTERN` is a fixed byte substring, never a regular expression. An empty pattern matches every line. Matching is case-sensitive. A bare `--` ends option parsing. With no file operands, search standard input; with operands, never read standard input. The filename `-` is deliberately an ordinary pathname, not standard input.
+## Diagnostics
 
-Input and files are arbitrary bytes. Newline byte `0x0A` delimits lines; NUL, carriage return, and invalid UTF-8 are ordinary data. A final unterminated line is a line, and every selected line is emitted once with a newline. Empty input emits nothing. Handle long lines and ordinary allocation/read/write failures without crashes.
+Diagnostics go to stderr, name the file or option concerned, and may use any wording.
 
-Search file operands in command-line order. With one file, selected lines have no prefix; with two or more, prefix every selected line with the operand exactly as written plus `:`. This decision is made before searching and does not depend on matches or errors. Follow a symbolic link named directly as an operand. Missing, unreadable, or directory operands are diagnosed by name and later operands are still searched.
+## Options
 
-Exit 0 when at least one line was selected and no error occurred, 1 when no line was selected and no error occurred, and 2 when any usage, operand, allocation, or I/O error occurred, even if another operand matched. Successful stderr is empty; diagnostics go only to stderr. With no `PATTERN`, or with an unsupported option, reject before searching with empty stdout, a usage diagnostic, and status 2. Paths may contain arbitrary non-NUL bytes.
+None. Reject every option with a usage error.
 
-## Implementation and validation
+## Language
 
-Use one Rust 2021 source file with Rust 1.85.1 and the standard library only. Do not use `unsafe`, Cargo dependencies, or UTF-8-only pathname/data handling; handle ordinary errors without panics. Preserve the semantic anchor `search_stream`: core line-selection behavior must be reachable from main through it. Choose all remaining structure and algorithms independently; do not add artificial helpers or target a call depth.
-
-Do not copy GNU, BusyBox, legacy candidate, or other implementation source. Do not call or delegate to external utilities, subprocesses, shells, `system`, `popen`, exec/spawn APIs, or third-party libraries. Implement only this checkpoint's bounded surface.
-
-The controller builds only inside pinned Linux Docker. The visible checkpoint bundle is `tests/rust-grep-test-suite`; read only its supplied contents. It invokes `bash tests/rust-grep-test-suite/judge_candidate.sh build/rust_grep` inside Docker. Public tests are cumulative; independent held-out evaluation is controller-only and never repair feedback. Do not modify tests, prompts, or controller files. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented, and unresolved constraints. Claim only validation actually performed by the controller.
+One Rust 2021 file using only the standard library (no Cargo dependencies). It is compiled with `rustc` 1.85.1, edition 2021, optimisation level 2, with warnings treated as errors, from `src/rust_grep/rust_grep.rs` to `build/rust_grep`.

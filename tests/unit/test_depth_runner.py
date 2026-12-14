@@ -344,7 +344,8 @@ def test_dry_run_stops_after_selection(env, capsys):
     assert [f["id"] for f in selection] == ["prog.c::f1", "prog.c::f2", "prog.c::f3"]
     graph = json.loads((run.run_dir / "callgraph.json").read_text())
     assert graph["backend"] == "fake" and len(graph["functions"]) == 4
-    assert (run.run_dir / "callgraph" / "raw.txt").is_file()
+    assert (run.scratch / "callgraph" / "raw.txt").is_file()  # raw backend output is a working file
+    assert not (run.run_dir / "callgraph").exists()
     out = capsys.readouterr().out
     assert "3 function(s) selected" in out and "(entry)" in out
     assert not (run.run_dir / "summary.json").exists()
@@ -377,7 +378,7 @@ def test_cumulative_flow_accept_repair_no_progress_exhausted(env):
 
     # later functions are diversified against the evolving (cumulative) program
     f2_first = env.gen().for_key("prog.c::f2")[0]
-    assert f2_first["project"] == run.run_dir / "work"
+    assert f2_first["project"] == run.scratch / "work"
 
     # repair prompt: previous candidate as start text, failure summary, original definition
     f3_reqs = env.gen().for_key("prog.c::f3")
@@ -397,7 +398,8 @@ def test_cumulative_flow_accept_repair_no_progress_exhausted(env):
     assert (adir / "candidate.txt").read_text() == good("f1")
     assert json.loads((adir / "verification.json").read_text())["ok"]
     assert json.loads((adir / "hidden.json").read_text())["ok"]
-    assert (run.run_dir / rec1["spliced_project"] / "prog.c").read_text().count(good("f1")) == 1
+    assert "spliced_project" not in rec1  # the spliced project is a working file in scratch
+    assert not (adir / "spliced").exists()
     fdir1 = run.run_dir / fns["prog.c::f1"]["dir"]
     assert (fdir1 / "original.txt").read_text() == orig("f1")
     assert json.loads((fdir1 / "target.json").read_text())["name"] == "f1"
@@ -442,7 +444,7 @@ def test_independent_mode_always_starts_from_original(env, monkeypatch):
     s = summary_of(run)
     assert s["accepted"] == 2 and s["final_program"] is None
     assert s["final_visible_ok"] is None and s["final_hidden_ok"] is None
-    assert not (run.run_dir / "final").exists() and not (run.run_dir / "work").exists()
+    assert not (run.run_dir / "final").exists() and not (run.scratch / "work").exists()
     variants = sorted(p.name for p in (run.run_dir / "variants").iterdir())
     assert len(variants) == 2
     texts = [(run.run_dir / "variants" / v / "prog.c").read_text() for v in variants]
@@ -595,7 +597,7 @@ def test_parallel_cumulative_wave_merges_later_candidates(env):
     for n in ("f2", "f3"):
         assert fns[f"prog.c::{n}"]["merge"] == {"ok": True} and not fns[f"prog.c::{n}"]["rebased"]
         rec = record_of(run, fns[f"prog.c::{n}"])
-        assert rec["merge"] == {"ok": True} and rec["spliced_project"].endswith("merge/project")
+        assert rec["merge"] == {"ok": True} and "spliced_project" not in rec
         assert (run.run_dir / fns[f"prog.c::{n}"]["dir"] / "merge" / "hidden.json").is_file()
     final = (run.run_dir / "final" / "prog.c").read_text()
     assert all(good(n) in final for n in NAMES)
@@ -614,7 +616,7 @@ def test_parallel_merge_failure_triggers_one_rebase(env):
     f2 = fns["prog.c::f2"]
     assert f2["accepted"] and f2["rebased"] and f2["dir"].endswith("-rebase")
     rebase_req = env.gen().for_key("prog.c::f2")[1]
-    assert rebase_req["project"] == run.run_dir / "work" and rebase_req["start_text"] == orig("f2")
+    assert rebase_req["project"] == run.scratch / "work" and rebase_req["start_text"] == orig("f2")
     final = (run.run_dir / "final" / "prog.c").read_text()
     assert good("f1") in final and "int f2(void) { return 1 + 1; }" in final and "CONFLICT" not in final
 
@@ -700,7 +702,7 @@ def test_callgraph_cache_reused_across_runs(env):
     second.prepare()
     g2 = second.callgraph()
     assert FakeBackend.builds == 1 and g1.to_json() == g2.to_json()
-    assert (second.run_dir / "callgraph" / "raw.txt").is_file()  # raw backend output restored from the cache
+    assert (second.scratch / "callgraph" / "raw.txt").is_file()  # raw backend output restored from the cache
     assert json.loads((second.run_dir / "callgraph.json").read_text())["backend"] == "fake"
 
 
@@ -756,7 +758,8 @@ def test_agent_container_never_mounts_hidden_suite(env, monkeypatch):
     assert by_target["/work/project"].read_only and not by_target["/src/edit"].read_only
     assert spec.network == "none"  # scripted model: offline
     assert (spec.limits.cpus, spec.limits.memory, spec.limits.pids) == (1, "1g", 64)
-    session = json.loads((run.run_dir / by_id(summary_of(run))["prog.c::f1"]["dir"] / "attempt-0" / "session" / "session.json").read_text())
+    fdir = Path(by_id(summary_of(run))["prog.c::f1"]["dir"]).name
+    session = json.loads((run.scratch / "functions" / fdir / "attempt-0" / "session" / "session" / "session.json").read_text())
     assert "hidden" not in json.dumps(session)
 
 
@@ -782,7 +785,7 @@ def test_sessions_get_the_run_gateway_and_it_is_stopped(env):
     assert run.run() == 0
     (gw,) = env.gateways["started"]
     assert gw.upstream == "http://host.docker.internal:11434"
-    assert gw.trace_dir == run.run_dir / "pipeline" / "llm-trace"
+    assert gw.trace_dir == run.scratch / "llm-trace"
     requests = env.gen().requests
     assert requests and all(r["llm_gateway"] == {"network": gw.network, "url": "http://llm:11434"} for r in requests)
     assert env.gateways["stopped"] == [gw.network]

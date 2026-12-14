@@ -53,7 +53,7 @@ language) never asks a model to reproduce it; depth mode (`../visible/run`,
 `../hidden/run`, `coreutils/run-tests mkdir regression`) still runs it against GNU
 and a depth rewrite. 16 public and 13 held-out cases carry it, all `-m` cases of
 one bug (group/other write lost when the mode sets the sticky bit or addresses a
-set-ID bit, see `../../contracts/README.md`, "GNU 9.11 deviations"). They were
+set-ID bit; `lib/mkdir-p.c`, see below). They were
 found by judging both corpora against a GNU build with that bug fixed
 (`lib/mkdir-p.c` passes `mode_bits | (mode & ~mkdir_mode & S_IRWXUGO)` to
 `dirchownmod`): exactly these 29 cases differ, each by the lost write bits.
@@ -173,10 +173,6 @@ held-out corpora (`cases.json.gz`) stored beside them, the only copy of each.
 
 - `unit/`: the white-box unit tests of GNU's own functions (depth mode), built from
   `../visible/unit/` and `../hidden/unit/`; see `unit/README.md`.
-- `contract/`: the black-box function-contract tests of lineage mode (C), built from
-  `../visible/contract/` and `../hidden/contract/` against GNU (through
-  `../../gnu/contract_gnu.c`) or a candidate `c_mkdir.c`; see `contract/README.md` and
-  `../../contracts/README.md`.
 
-`coreutils/run-tests mkdir all` runs the GNU build, both unit sets with coverage, every
-contract test against GNU and both regression corpora.
+`coreutils/run-tests mkdir all` runs the GNU build, both unit sets with coverage and
+both regression corpora.

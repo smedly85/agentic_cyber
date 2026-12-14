@@ -120,22 +120,30 @@ Ollama, native on the host (Metal GPU), via host.docker.internal
   endpoint (`AGENT_API_BASE`). `localhost` is rewritten to `host.docker.internal` for the gateway.
 - `agent_network = "bridge"` is an explicit opt-in that gives the agent internet access (a warning
   is printed). Host networking is not supported. Mock and replay sessions run with `--network none`.
-- Request metadata and raw requests are traced to `<run>/pipeline/llm-trace/`.
+- Request metadata and raw requests are traced into the run's scratch folder (removed at the end).
 - `[docker] auto_build = true` builds a missing image (`agent-c`, `agent-rust`, or `agent-base`
   for the gateway) with `docker build -f docker/Dockerfile --target <stage> -t <tag> src`,
   streaming the output. Dry runs never build.
 
 ## Run output
 
-`[output] keep = "lean"` (the `config.toml` default) prunes a finished run to its results and
-the prompts behind them; `--keep-artifacts` (or `keep = "full"`) keeps everything (trajectories,
-logs, test bundles, traces). Lineage mode keeps `lineages.json`, `results.json` and per lineage
-`lineage.json`, `final/<source>` and `prompts/<checkpoint>/{task,plan,repair}.md` for passed
-checkpoints. Depth mode keeps `final/` (or `variants/` in independent mode), `summary.json`,
-`manifest.json` and, per accepted function, `record.json`, `candidate.txt` and its prompts.
-Only a run that exits 0 is pruned: interrupted runs, dry runs, any non-zero exit (for example an
-infrastructure failure) and still-running lineages are left as they are; `runs/cache/` is never
-touched. A pruned lineage output cannot be resumed: extend a run with `--keep-artifacts`.
+A run writes only what is kept: results, code, the prompts the model was given and the model
+conversations. Working files (project copies, agent workspaces, test bundles, raw build and test
+logs, gateway traces) live in a scratch folder under `runs/tmp/` that is removed when the run ends,
+however it ends. Nothing is pruned afterwards.
+
+- **Lineage mode:** `lineages.json`, `pipeline/{invocation-*,summary}.json` and per lineage
+  `lineage.json`, `final/<source>` (when every checkpoint passed) and per checkpoint
+  `experiment.json`, `prompt.md`, `metadata.json`, `public-validation-N.json`,
+  `heldout-validation.json`, `boundary-gate.json`, `security_results.json`, `repair-prompt-N.md`,
+  `candidate/`, `session-sources/loop-N/` and `agent/session-NN/` (task, plan, trajectories).
+- **Depth mode:** `manifest.json`, `summary.json`, `baseline.json`, `callgraph.json`,
+  `selection.json`, `final/` (or `variants/`) and per function `record.json`, `target.json`,
+  `original.txt` and per attempt `candidate.txt`, `verification.json`, `hidden.json` and the
+  conversation.
+
+Reusing a lineage `--output-dir` overwrites it; a run always starts from an empty folder.
+`runs/cache/` is shared by all runs and never cleared by one.
 
 ## Parallelism
 
@@ -165,8 +173,7 @@ Everything goes in `[cache] dir` (`runs/cache`), shared by both modes.
   verification, hidden suite, final checks). Entries are keyed by the image ID, a content
   hash of the program and suite, the step's inputs, and a hash of the pipeline's own code. Re-running
   with an unchanged pipeline costs almost nothing, and editing the pipeline invalidates these
-  entries. In lineage mode the build and judge belong to the harness, which resumes
-  completed stages on their own.
+  entries. In lineage mode the build and judge belong to the harness.
 - **LLM cache** (both modes): every model response, including format errors, is stored per
   agent session. The session scope does not depend on the output directory, so a run can
   be replayed into a fresh one.
@@ -200,7 +207,6 @@ a cache across repeats with `auto`, set a different `cache.namespace` for each r
 python3 -m src lineage --list-utilities
 python3 -m src lineage --utility c-sort --dry-run          # every stage's run_experiment.sh command
 python3 -m src lineage --utility c-sort --lineages 10 --temperature 0.2
-python3 -m src lineage --utility c-mkdir --keep-artifacts  # keep trajectories, logs and traces
 ```
 
 Settings come from `[lineage]` in `config.toml`, plus `[retry]` (max_loops, session_timeout_s),
@@ -230,48 +236,13 @@ outputs therefore keep the familiar layout, and `src/harness/analyze_lineages.py
 
 Lineage mode adds:
 - `<output-dir>/pipeline/invocation-*.json` and `<output-dir>/pipeline/summary.json`;
-- `lineage-NNN/<checkpoint>/agent/session-NN/` per agent session (task, trajectories,
-  `agents.jsonl`, container log): the first session plus one per repair loop.
+- `lineage-NNN/<checkpoint>/agent/session-NN/` per agent session (task, plan, trajectories,
+  `agents.jsonl`): the first session plus one per repair loop.
 
-Each checkpoint's files sit directly in `lineage-NNN/<checkpoint>/` (`metadata.json`,
-the build/test logs, `public-validation-N.json`, `repair-prompt-N.md`, `candidate/`,
-`test-bundle/`, `experiment.json`, `prompt.md`). Runs written before 2026-12-11 nest them
-in `<checkpoint>/temp-<T>/attempt-001/`; the analysis still reads those.
+Each checkpoint's files sit directly in `lineage-NNN/<checkpoint>/` (see "Run output").
 
 The build and judge steps need the linux-utilities benchmark images pinned in
 `coreutils/images.lock.json`. `LINUX_BENCHMARK_LOCK` selects another lock.
-
-### Function contracts (C, mkdir pilot)
-
-A lineage manifest can also fix a few **function contracts**: functions the agent's single
-C11 file must define, with GNU's names and meaning but neutral plain-C signatures, so they
-can be tested at function level while the rest of the design stays free. Only
-`coreutils/mkdir/lineage/manifests/c.json` (c-mkdir) opts in, through `contract_map` and
-per-checkpoint `contracts`:
-
-| checkpoint | flags | contracts introduced |
-|---|---|---|
-| 000 base | none | `main` (as `mkdir_main`), `process_dir` |
-| 001 parents | `-p` | `mkancesdirs`, `make_dir_parents`, `process_dir_parents` |
-| 002 mode | `-p -m` | `mode_compile`, `mode_free`, `mode_adjust`, `make_dir_parents_mode`, `process_dir_mode` |
-
-Contracts are checkpoint-local: a checkpoint sees only the contracts introduced up to it
-(its own generated `contract.h` and docs), later checkpoints add new contracts instead of
-widening earlier signatures, and an exposure check rejects any later contract, option or
-out-of-ladder term in what a checkpoint ships. The full source is
-`coreutils/mkdir/contracts/contract.h`, one behaviour doc per contract beside it. The
-contracts specify correct behaviour; where GNU 9.11 deviates (the `-m` sticky/set-ID
-write-bit bug), the test is `CONTRACT_TEST_GNU_BUG`, a strict expected failure for GNU only,
-and the regression cases freezing that bug are tagged `gnu-bug` and never selected by
-lineage. Each prompt gets a generated `## Function contracts` section
-(`src/harness/contract_tests.py render-prompts`). The bundle ships the visible contract tests
-that checkpoint selects (51, 154, 281), the checkpoint judge runs them after the regression
-cases (repair feedback), and the held-out judge runs their hidden duals (counts only). GNU,
-through `coreutils/mkdir/gnu/contract_gnu.c`, passes every test except its 10 GNU-bug
-tests per set (strict xfail); run them with
-`coreutils/run-tests mkdir contract [--candidate FILE --checkpoint N]`. Rust and Python
-lineage, and every other C utility, are unchanged. Details:
-[coreutils/mkdir/contracts/README.md](coreutils/mkdir/contracts/README.md).
 
 The agent's sandbox keeps the historical layout (`src/<prog>/…`, `build/<prog>`,
 `tests/<selector>-test-suite/` holding that checkpoint's test bundle and judge), so
@@ -317,8 +288,7 @@ The pipeline builds the program first, so a suite finds the binary inside `<proj
 
 `coreutils/run-tests` builds and tests any utility vendored with the standard layout
 (`coreutils/<util>/gnu` and `coreutils/<util>/testcases/{visible,hidden,harness/unit}`;
-today cp, mv, mkdir, sort and GNU grep 3.12; mkdir also has lineage contract tests in
-`testcases/harness/contract`). Everything runs in Docker (`agent-c`, built on first use; for `--oracle` the lock's
+today cp, mv, mkdir, sort and GNU grep 3.12). Everything runs in Docker (`agent-c`, built on first use; for `--oracle` the lock's
 `<util>_oracle_image` if it has one, so `agentic-grep-oracle:latest` for grep, else
 `agentic-linux-utilities:latest`; `ORACLE_IMAGE` overrides) as the calling user, with a
 tmpfs `/tmp` and no network:
@@ -329,9 +299,7 @@ coreutils/run-tests mkdir build                            # build the vendored 
 coreutils/run-tests mkdir unit [T='test_savewd_*.c']       # function-level unit tests (--set visible|hidden: one set)
 coreutils/run-tests mkdir coverage                         # unit tests + per-function line coverage
 coreutils/run-tests mkdir regression [--heldout|--all] [--project DIR | --oracle]
-coreutils/run-tests mkdir contract [--set S] [--checkpoint N] [--candidate FILE]
-                                                           # lineage contract tests (GNU by default)
-coreutils/run-tests mkdir all                              # build, unit, coverage, contract, regression --all
+coreutils/run-tests mkdir all                              # build, unit, coverage, regression --all
 coreutils/run-tests sort unit T='test_sort_cmp*.c'         # the same commands for sort (or cp)
 coreutils/run-tests mv all                                 # mv: unit also runs cp's copy-layer tests
 coreutils/run-tests grep unit T='test_dfa_*.c'             # grep: one area of its unit tests

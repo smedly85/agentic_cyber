@@ -28,7 +28,7 @@ The grep ladder is identical in all languages: 000 fixed-byte base, 001 `-H` /
 ## Contract and corpus
 
 The normative language-neutral contract is in
-[linux-utilities-contract.md](linux-utilities-contract.md). It is a bounded
+[contract.md](contract.md). It is a bounded
 fixed-byte substring search, not a regular-expression or full GNU grep task.
 It covers operand termination, stdin, multiple operands, byte-invalid content,
 NULs, empty patterns/input, final unterminated records, filename prefix policy,

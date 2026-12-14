@@ -7,12 +7,12 @@ Linux/AMD64 infrastructure validation passed. Linux/ARM64 and formal
 Generator/Ollama generation for grep remain pending. No grep candidate implementation,
 development trace or lineage seed is supplied.
 
-The [canonical contract](linux-utilities-contract.md) defines observable behavior
-for all languages. Copying, moving, directory creation and stream sorting cover
+The [canonical contract](contract.md) defines observable behavior
+for all languages; it mirrors the lineage prompts. Copying, moving, directory creation and stream sorting cover
 filesystem and byte-stream operations with incremental options, removing utility
 choice as a cross-language confounder. Every checkpoint preserves its predecessors;
 000 starts without source, and later stages inherit only their validated predecessor
-within the same lineage. Internal algorithms and helper structure remain independent.
+within the same lineage.
 
 ## Consolidated matrix
 
@@ -48,14 +48,14 @@ The same two corpora are the depth-mode regression suites (`visible/run`, `hidde
 | Python | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/lineage/manifests/py.json` | `coreutils/sort/lineage/prompts/py/` | `coreutils/sort/testcases` | 35/51/65/117/186 (1584 total) | 27/41/53/83/140 (1544 total) | Docker syntax check + sandboxed Python; AMD64 passed |
 | Python | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/lineage/manifests/py.json` | `coreutils/grep/lineage/prompts/py/` | `coreutils/grep/testcases` | 55/71/88/125/147 (2575 total) | 32/45/55/83/97 (2516 total) | Docker syntax + sandboxed Python adapter validated; no candidate trace |
 
-The preserved [resolved matrix](linux-utilities-static-report.json) records the
-original 12 configurations; grep declarations and current fingerprints are in
-the new manifests and [grep addendum](linux-utilities-grep-addendum.md). No declared
-candidate source exists. Rust is one safe Rust 2021 file, std-only, compiled with Rust 1.85.1;
-Python is a standalone std-only 3.12.8 source with main entry point and shebang.
-C remains C11/POSIX. Semantic anchors `copy_path`/`move_path` are retained across
-transfer prompts; Python's existing `sort_lines` anchor is retained. No arbitrary
-helper count or predetermined algorithm is introduced.
+Grep declarations and current fingerprints are in the manifests and the
+[grep addendum](grep-addendum.md). No declared
+candidate source exists. The prompts are minimal (docs/DECISIONS.md, "Prompts"):
+the interface, the behaviour the visible cases check, the checkpoint's options and the
+build facts. C is one C11/POSIX file; Rust is one std-only Rust 2021 file compiled with
+Rust 1.85.1; Python is one std-only program run with Python 3.12.8. The prompts name no
+function, helper structure or algorithm. The Rust and Python prompts are generated from
+the C prompts (`src/harness/prompt_variants.py`).
 
 ## Relationship to historical experiments
 
@@ -84,7 +84,7 @@ Historical Rust safe/std-only constraints and 2021 edition are preserved. Neithe
 new Rust nor Python activates C AST/SVF or security analysis; those backends are
 unsupported/unverified for these standardized selectors, not recorded as passes.
 
-The manifest schema, architect/editor generator workflow, prompt renderer/shared
+The manifest schema, generator workflow, prompt renderer/shared
 automation notice, checkpoint inheritance, immutable bundle staging, public
 repair, promotion and separate held-out recording are reused. Narrow selector
 branches route build/public/hidden/boundary commands through Docker, bypass native
@@ -124,9 +124,7 @@ Public corpus bytes are identical before/after rename. Held-out case dictionarie
 and expected outcomes are identical; regenerated provenance changes only the
 benchmark label, with its corpus fingerprint correctly recomputed. Published
 original corpus bytes/hashes remain preserved. Metadata still containing the old
-protocol identifier is intentional, not an active path. Old/new configuration
-fingerprints differ because paths and Docker infrastructure are configuration
-inputs; never resume an old configuration under the new fingerprint.
+protocol identifier is intentional, not an active path.
 
 The original wrapper interface is retained, but its implementation now calls the
 mandatory Docker transport. Legacy `record_linux_*` maintenance entry points
@@ -211,11 +209,8 @@ byte for byte (`cmp`), and `harness/MANIFEST.json` and `harness/validation.json`
 replace their committed counterparts after a deliberate refreeze. GNU grep is not in
 the coreutils image: validate `c-grep` alone in `agentic-grep-oracle:latest`.
 
-See [the original 12-configuration delivery report](linux-utilities-report.md)
-for the preserved prior evidence and the [grep extension addendum](linux-utilities-grep-addendum.md)
-for the separately recorded 15-configuration validation, counts, fingerprints and
-remaining readiness limits. The [legacy cleanup audit](legacy-cleanup-audit.md)
-is advisory; no historical path was removed.
+See the [grep extension addendum](grep-addendum.md) for the separately recorded
+15-configuration validation, counts, fingerprints and remaining readiness limits.
 
 ## Audit of original mkdir architecture
 
@@ -253,7 +248,7 @@ expectations and platform declarations were **not** copied as Linux truth.
 The new shared freezer uses the established engine/result schemas, but replaces
 the historical generation/selfcheck entry points with a Docker-only path.
 Original generator models remain untouched. Input provenance hashes are in
-[linux-utilities-input-provenance.json](linux-utilities-input-provenance.json).
+[input-provenance.json](input-provenance.json).
 
 Transfer cases come from `tests/reference_generators/transfer_cases.py` and
 their runtime from the existing transfer suites. No Rust/Python implementation

@@ -2097,6 +2097,54 @@ def parse_llm_tokens_text(text: str) -> dict[str, int | None]:
     return result
 
 
+def parse_test_report(path: Path | None) -> dict[str, int | None]:
+    """Test counts from a judge's JSON report (counts: {"PASS": n, "FAIL": m, ...})."""
+    result: dict[str, int | None] = {
+        "tests_run": None,
+        "failures": None,
+        "errors": None,
+        "tests_passed": None,
+    }
+    if path is None or not path.is_file():
+        return result
+    try:
+        counts = json.loads(path.read_text(encoding="utf-8")).get("counts")
+    except (OSError, ValueError, AttributeError):
+        return result
+    if not isinstance(counts, dict):
+        return result
+    run = sum(v for k, v in counts.items() if isinstance(v, int) and k != "SKIP")
+    passed = int(counts.get("PASS", 0) or 0)
+    return {"tests_run": run, "failures": run - passed, "errors": 0, "tests_passed": passed}
+
+
+def latest_validation_report(attempt: Path, suffix: str = "") -> Path | None:
+    """The last loop's public-validation-N{suffix}.json, or None."""
+    pattern = re.compile(r"public-validation-(\d+)" + re.escape(suffix) + r"\.json")
+    found = [(int(m.group(1)), p) for p in attempt.glob("public-validation-*.json")
+             if (m := pattern.fullmatch(p.name))]
+    return max(found)[1] if found else None
+
+
+def parse_trajectory_tokens(attempt: Path) -> dict[str, int | None] | None:
+    """Token usage summed over the kept conversations (agent/session-*/trajectory-*.json)."""
+    paths = sorted(attempt.glob("agent/session-*/trajectory-*.json"))
+    if not paths:
+        return None
+    totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    for path in paths:
+        try:
+            messages = json.loads(path.read_text(encoding="utf-8")).get("messages", [])
+        except (OSError, ValueError, AttributeError):
+            continue
+        for message in messages:
+            usage = ((message.get("extra") or {}).get("response") or {}).get("usage") or {}
+            totals["input_tokens"] += int(usage.get("prompt_tokens") or 0)
+            totals["output_tokens"] += int(usage.get("completion_tokens") or 0)
+            totals["total_tokens"] += int(usage.get("total_tokens") or 0)
+    return {"reasoning_tokens": None, "cache_read_tokens": None, **totals}
+
+
 def parse_llm_tokens(path: Path) -> dict[str, int | None]:
     empty = {key: None for key in TOKEN_ALIASES}
     if not path.exists():
@@ -3596,7 +3644,12 @@ def main() -> int:
             else {},
         }
 
-        if experiment_format in {"git_experiment", "lineage_population_view"}:
+        if latest_validation_report(attempt) is not None:
+            # Current runs keep the judges' JSON reports, not raw logs.
+            base_test = parse_test_report(latest_validation_report(attempt, "-base"))
+            feature_test = parse_test_report(latest_validation_report(attempt))
+            extra_test = parse_test_report(attempt / "heldout-validation.json")
+        elif experiment_format in {"git_experiment", "lineage_population_view"}:
             base_test = parse_test_log(attempt / "base-tests.log")
             feature_test = parse_test_log(attempt / "feature-tests.log")
             extra_test = parse_test_log(attempt / "extra-tests.log")
@@ -3607,7 +3660,7 @@ def main() -> int:
         agent_log = attempt / (
             "generator.log" if (attempt / "generator.log").is_file() else "opencode.log"
         )
-        llm_tokens = parse_llm_tokens(agent_log)
+        llm_tokens = parse_trajectory_tokens(attempt) or parse_llm_tokens(agent_log)
 
         complete_architecture_measurement = all(
             [

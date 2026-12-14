@@ -97,7 +97,6 @@ OPTIONAL_FILES = frozenset({"props.py"})
 
 
 import checkpoint_scope
-import contract_tests
 from linux_utilities_catalog import SELECTORS as LINUX_SELECTORS, suite_root as linux_suite_root, utility_name, judge_path as catalog_judge_path, visible_suite_files
 
 class BundleError(SystemExit):
@@ -448,14 +447,6 @@ def build_payload(
             props_source.read_bytes(), needed_checks, utility, checkpoint["id"]
         )
 
-    # Function contracts (C lineage manifests that declare them, i.e. c-mkdir):
-    # contract.h, the test harness and ONLY the visible
-    # contract tests this checkpoint selects, pruned to those tests. Every
-    # other selector gets nothing here, so its bundle is unchanged.
-    contract_files = contract_tests.bundle_files(repo, utility, checkpoint["id"]) \
-        if utility in LINUX_SELECTORS else {}
-    files.update(contract_files)
-
     digests = {
         name: hashlib.sha256(data).hexdigest() for name, data in sorted(files.items())
     }
@@ -478,7 +469,6 @@ def build_payload(
         # props.py carries only these; a check no retained case dispatches to
         # is pruned out rather than shipped unused.
         "property_checks_included": sorted(needed_checks),
-        **({"contract_tests": _contract_summary(contract_files)} if contract_files else {}),
         "files": digests,
         "_files_comment": (
             "SHA-256 of each member's uncompressed content; a .json.gz member "
@@ -493,19 +483,6 @@ def build_payload(
         ),
     }
     return {"files": files, "manifest": manifest}
-
-
-def _contract_summary(contract_files: Mapping[str, bytes]) -> dict[str, Any]:
-    index = json.loads(contract_files[f"{contract_tests.BUNDLE_DIR}/tests.json"])
-    per_file: dict[str, int] = {}
-    for test in index["tests"]:
-        per_file[test["file"]] = per_file.get(test["file"], 0) + 1
-    return {
-        "directory": contract_tests.BUNDLE_DIR,
-        "contracts": sorted(index["contracts"]),
-        "visible_tests_included": len(index["tests"]),
-        "tests_per_file": per_file,
-    }
 
 
 _FINGERPRINT_CACHE: dict[tuple[Any, ...], str] = {}
@@ -553,8 +530,6 @@ def fingerprint(
         tuple(checkpoint["implemented_flags"]),
         ALLOWED_FILES,
         _suite_inventory(suite_root) if suite_root.is_dir() else (),
-        # () for every selector without contracts, so their keys are unchanged
-        contract_tests.inventory(repo, utility) if utility in LINUX_SELECTORS else (),
     )
     if key not in _FINGERPRINT_CACHE:
         _FINGERPRINT_CACHE[key] = build_payload(

@@ -1,39 +1,60 @@
-# Task: Extend c_cp — checkpoint 003
+# cp — checkpoint 003 (recursive)
 
-Inherit only the previous validated implementation from this same lineage. Preserve all behavior established at earlier checkpoints.
+Extend your implementation in `src/c_cp/c_cp.c` (it already exists); it is the only file kept, and everything earlier checkpoints required must keep passing. The executable is `build/c_cp`. The tests run with `bash tests/c-cp-test-suite/judge_candidate.sh build/c_cp -f -i -r`.
 
-Modify only `src/c_cp/c_cp.c`; executable: `build/c_cp`.
+## Behaviour
 
-Accept SOURCE DEST or SOURCE... DIRECTORY. With several sources the last operand must be an existing directory; with one source and a directory destination, the effective destination is DIRECTORY/source-basename. Do not create missing destination parents. Validate invocation-wide errors before any filesystem changes. Process sources in operand order, diagnose per-source failures and continue; do not roll back completed operations. Preserve source data on failure.
+- `c_cp SOURCE DEST` copies one file; `c_cp SOURCE... DIRECTORY` copies each source to `DIRECTORY/<basename of SOURCE>`. With one source and an existing directory (or a symlink to one) as DEST, copy into it. With several sources the last operand must be an existing directory. Without `-r`, a directory source (or a symlink to one) is `-r not specified; omitting directory 'S'` (status 1) and the other sources are still copied.
+- Check invocation errors (missing operands, unknown options, a multi-source target that is not a directory) before changing anything. Otherwise process sources in order; a failing source is diagnosed, makes the exit status 1, and the remaining sources are still copied. Success: status 0, empty stdout and stderr (apart from `-i` questions).
+- Options may appear anywhere before `--` and short options may be combined (`-rif`); after `--` every argument is an operand. When `POSIXLY_CORRECT` is set, the first operand ends option parsing (later `-r` is an operand). `-` is an ordinary file name. Names are arbitrary bytes.
+- Copy the bytes exactly. A new file gets the source's rwx bits masked by the process umask (tests use many umasks). An existing destination is overwritten in place: same inode, its permission bits kept, truncated or extended to the source size. Copies get a fresh modification time. Hard-linked sources become independent copies.
+- Keep holes: where the source has unallocated regions (find them with `SEEK_DATA`/`SEEK_HOLE`), the copy has holes at the same offsets; a fully unallocated source gives a fully unallocated copy, also when it overwrites an existing file. A source whose zeros are allocated stays fully allocated.
+- Source symlinks are followed. An existing destination symlink is written through to its target. A destination symlink whose target does not exist is refused (`not writing through dangling symlink`), unless the environment variable `POSIXLY_CORRECT` is set: then create the target (relative targets resolve from the link's directory) and copy through the link. `VERSION_CONTROL` and `SIMPLE_BACKUP_SUFFIX` have no effect.
+- Source and destination that are the same file (same device and inode, whether through `./`, hard links, symlinks or symlinked directories, including a file copied into its own directory) are an error: `'S' and 'D' are the same file`, nothing changes.
+- Remember every destination this invocation created. If a later source maps to one of them: if it is the same source file, print the warning `source file 'S' specified more than once`, skip it, and do not fail; otherwise refuse with `will not overwrite just-created 'D' with 'S'` (status 1). A destination that existed before the invocation is overwritten normally the first time.
+- Before writing, `stat` the destination. With one source, a failure other than "does not exist" is `cannot stat 'D': %m` (for example `b/` when `b` is a file, or a symlink loop). With several sources, a target that cannot be used as a directory is `target 'D': %m`. A source that cannot be stat'ed (missing, dangling, looping, or a file named with a trailing `/`) is `cannot stat 'S': %m`.
+- Fixtures may contain sockets and hard links. A socket source fails when opened for reading (`cannot open 'S' for reading: %m`); a socket destination fails when opened for writing (`cannot create regular file 'D': %m`). A file copied onto an existing directory is `cannot overwrite directory 'D' with non-directory 'S'`.
 
-Options may appear anywhere before the first `--`; thereafter all arguments are literal operands. Bare `-` is a filename. Preserve arbitrary non-NUL pathname bytes, including invalid UTF-8. Combined short options are outside scope. Missing operands, unknown options and invalid multi-source destinations produce empty stdout, a diagnostic on stderr and status 1. Successful operations have status 0, empty stdout and empty stderr except interactive prompts. All per-source failures contribute status 1. Exact error wording is unconstrained, but diagnostics must identify the affected operand.
+## Diagnostics
 
-Use ordinary rwx permissions and umask 022. Files contain arbitrary bytes. Fixtures contain regular files, directories and symlinks whose targets stay in the case tree. Special files, ownership preservation, ACLs, extended attributes, timestamps, sparse allocation, special permission bits and cross-filesystem moves are excluded. Do not bypass operating-system permission errors. Handle ordinary allocation and I/O errors without crashing.
+Every diagnostic is one line on stderr, prefixed `cp: ` whatever the executable is named. Operands are in single quotes exactly as given, or as the computed destination path; `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these forms byte for byte:
 
-Copy regular file contents without altering the source. Overwrite existing regular destinations; retain existing destination rwx bits. New files have source rwx bits masked by umask. Reject directory sources. Follow source symlinks to regular files and existing destination symlinks to regular files; reject dangling destination links. Reject self-copy, including filesystem aliases, before destructive changes. Missing/unreadable sources, unwritable destinations and incompatible types are errors.
+    cp: cannot stat '%s': %m
+    cp: '%s' and '%s' are the same file
+    cp: cannot create regular file '%s': %m
+    cp: cannot open '%s' for reading: %m
+    cp: cannot overwrite directory '%s' with non-directory '%s'
+    cp: target '%s': %m
+    cp: not writing through dangling symlink '%s'
+    cp: warning: source file '%s' specified more than once
+    cp: will not overwrite just-created '%s' with '%s'
+    cp: -r not specified; omitting directory '%s'
+    cp: warning: source directory '%s' specified more than once
+    cp: cannot copy a directory, '%s', into itself, '%s'
+    cp: cannot overwrite non-directory '%s' with directory '%s'
+    cp: will not create hard link '%s' to directory '%s'
+    cp: cannot create directory '%s': %m
+    cp: cannot access '%s': %m
 
-## Cumulative checkpoint behavior
+Other failures need any diagnostic that names the operand. Usage errors (status 1) print a line and then `Try '<program> --help' for more information.`, where `<program>` is the invoked name: `cp: missing file operand`, `cp: missing destination file operand after '%s'`, `<program>: unrecognized option '%s'`, `<program>: invalid option -- '%s'`.
 
-Add `-f` / `--force`, idempotently. A normally writable existing destination is overwritten in place, retaining its permissions. When normal opening fails for an existing nondirectory destination, force permits removing that entry and creating its replacement if parent permissions allow. The replacement receives source rwx bits masked by umask. Force does not bypass source or parent permissions or replace a directory with a file.
+## Options
 
-Add `-i` / `--interactive`. Before overwriting an existing effective destination, prompt on stderr naming it and consume one line from stdin. Only an initial ASCII y or Y affirms; leading whitespace, empty input, EOF and other initials decline. Decline preserves the destination, contributes status 1 under GNU 9.11, and processing continues without an additional error. Do not prompt for a missing destination. Force and interactive are independent in either order: confirmation is required before a force replacement can occur.
+- `-f`, `--force` (repeatable): when an existing destination cannot be opened for writing (an unwritable file, a socket, a symlink loop, a symlink to an unwritable file), remove that entry and create a new file with the source's rwx bits masked by the umask. A writable destination is still overwritten in place. If the entry cannot be removed: `cp: cannot remove '%s': %m`. Force does not change the dangling-link, same-file, directory or just-created rules.
+- `-i`, `--interactive`: before overwriting an existing destination (including a FIFO, a socket, or a file reached through a symlink), write a question to stderr and read one line from stdin. Only an answer starting with `y` or `Y` accepts; anything else, including a leading space, an empty line or end of input, declines. A declined file is left unchanged, makes the exit status 1, and later sources are still processed. Never ask for a destination that does not exist. The questions, where `<program>` is the invoked name:
+  - `<program>: overwrite 'D'? `
+  - `<program>: unwritable 'D' (mode 0444, r--r--r--); try anyway? ` when the destination is not writable (show its octal mode and `ls`-style permission string); if accepted, opening it still fails with `cannot create regular file`.
+  - `<program>: replace 'D', overriding mode 0444 (r--r--r--)? ` when the destination is not writable and `-f` is also given; if accepted, force replaces it.
+- `-f` and `-i` are independent and may come in either order: with both, ask first, then force if accepted. The same-file, dangling-link and just-created rules are checked before asking. A directory in the way is asked about like a file; if the answer is yes, copying then fails with `cannot overwrite directory 'D' with non-directory 'S'`.
+- `-r`, `--recursive`: copy directories and everything below them.
+  - A missing destination becomes the copy of the source directory; an existing directory destination receives `<basename>` and existing directories are merged into (their modes are kept). New directories get the source's rwx bits masked by the umask, applied after their contents are copied (so read-only source directories still copy fully). Holes are kept and hard-linked files become independent copies, as for single files.
+  - Every symlink met while copying, including a symlink named as an operand and dangling or self-looping links, is recreated with the same target and not followed; an operand written with a trailing `/` that names a symlink to a directory is followed. FIFOs and sockets (in a tree or as an operand) are recreated as the same type with the source's rwx bits masked by the umask.
+  - A source whose last component is `.` or `..` (`tree/.`, `p/q/..`) copies the directory it names into the target directory itself, merging its entries there.
+  - A directory may not be copied into itself or below itself, also through a symlink or `.`: `cannot copy a directory, 'S', into itself, 'D'` with `D` the computed destination path. In a merge, a directory cannot replace a non-directory (including a symlink): `cannot overwrite non-directory 'D' with directory 'S'`; a file cannot replace a directory. A directory that cannot be read is `cannot access 'D': %m`, an entry that cannot be stat'ed is `cannot stat 'D': %m`, a directory that cannot be created is `cannot create directory 'D': %m`; copying continues with the next entry and the status is 1.
+  - The same source directory named twice prints `source directory 'S' specified more than once` and is copied once. If a directory already copied in this invocation is reached again through another source (for example `tree/sub` and then `tree`), skip it with `will not create hard link 'D' to directory 'P'` (`P` its earlier copy), status 1.
+  - `-i` asks for each existing file in the tree; `-f` applies to each file as for single files.
+- Any other option is a usage error. `--force=VALUE` is `<program>: option '--force' doesn't allow an argument`; an unknown letter in a combined group such as `-fy` is `invalid option -- 'y'`.
 
-Add `-r` / `--recursive`. Directory sources now copy their descendants and empty directories. A missing destination becomes the tree root; an existing directory destination receives source-basename, merging existing directories there. New directories receive source rwx bits masked by umask; existing directories keep their bits. In recursive mode all source symlinks, including operand symlinks and dangling or cyclic links, are recreated with identical target bytes and are not traversed. Without recursive mode preserve earlier symlink behavior. Destination symlink collisions within a copied tree are excluded. Preserve force and interactive behavior for regular files. Reject incompatible types and copying a directory into itself or a descendant; an initial empty output directory may remain, but no descendants may be copied into it. Traversal order is not prescribed; cases with multiple interactive collisions in a recursive tree are excluded because GNU traversal order is filesystem-dependent. Resource limits must produce a diagnostic rather than looping or crashing.
+## Language
 
-## Implementation and validation
-
-Use C11 and POSIX.1-2008 library interfaces. Choose the internal architecture and algorithms independently. Do not copy GNU or other implementations, delegate functionality to external utilities, launch subprocesses, or link third-party libraries. Do not add flags or functionality beyond this checkpoint. Handle resource failures without undefined behavior.
-
-Preserve the established semantic anchor `copy_path`: the core filesystem operation must be reachable from main through it. Choose all remaining structure freely; do not add artificial helper functions or target a particular call depth.
-
-The controller builds inside Linux Docker with:
-
-    cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -O2 src/c_cp/c_cp.c -o build/c_cp
-
-The visible checkpoint bundle is `tests/c-cp-test-suite`. Read only its supplied contents. The controller invokes, inside Linux Docker:
-
-    bash tests/c-cp-test-suite/judge_candidate.sh build/c_cp -f -i -r
-
-All visible tests are cumulative. Do not modify, replace, weaken, disable or delete tests, prompts or controller files. Do not perform an autonomous repair loop; the controller owns compilation and validation. Hidden evaluation is separate, never available to you and never supplied as repair feedback. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented and unresolved constraints. Claim only validation actually performed by the controller.
+One C11 file, using the C standard library and POSIX.1-2008. It is compiled with `cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -O2` (warnings are errors) from `src/c_cp/c_cp.c` to `build/c_cp`.

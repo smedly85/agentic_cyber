@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import signal
 import subprocess
@@ -60,6 +61,11 @@ def run_shim(work: Path, config: dict, monkeypatch, capsys) -> tuple[int, str]:
     return status, capsys.readouterr().out
 
 
+KEPT_IN_CHECKPOINT = {"experiment.json", "prompt.md", "metadata.json", "COMPLETE", "boundary-gate.json",
+                      "heldout-validation.json", "security_results.json", "security_artifacts", "candidate",
+                      "session-sources", "agent", "tampered-tests"}
+KEPT_FILE_PATTERN = re.compile(r"public-validation-\d+(-base)?\.json|repair-prompt-\d+\.md")
+
 HELLO = '#include <stdio.h>\nint main(void) { puts("hello"); return 0; }'
 
 
@@ -84,11 +90,12 @@ def test_shim_single_keeps_only_the_source(tmp_path, monkeypatch, capsys):
     assert "Applied edit to src/hello.c" in out
     assert "discarded changes outside the editable source: tests/spec.md" in out
     session = work.parent / "agent" / "session-01"
-    doc = json.loads((session / "session" / "session.json").read_text())
-    assert doc["kind"] == "lineage" and doc["sampling"]["worker"] == {"temperature": 0.3}
-    task = (session / "out" / "task.md").read_text()
+    # Only the conversation is kept; the session's workspace was in scratch and is gone.
+    assert {p.name for p in session.iterdir()} <= {"task.md", "plan.md", "agents.jsonl", "trajectory-worker.json"}
+    assert not (work.parent / "agent-work").exists()
+    task = (session / "task.md").read_text()
     assert "Write src/hello.c" in task and "`tests/spec.md`" in task
-    trajectory = (session / "out" / "trajectory-worker.json").read_text()
+    trajectory = (session / "trajectory-worker.json").read_text()
     assert "BUILD: OK" in trajectory
 
 
@@ -101,7 +108,7 @@ def test_shim_orchestrator_delegates(tmp_path, monkeypatch, capsys):
     status, out = run_shim(work, shim_config("orchestrator", outputs), monkeypatch, capsys)
     assert status == 0, out
     assert (work / "src" / "hello.c").read_text().strip() == HELLO
-    session = work.parent / "agent" / "session-01" / "out"
+    session = work.parent / "agent" / "session-01"
     labels = [json.loads(l)["label"] for l in (session / "agents.jsonl").read_text().splitlines()]
     assert labels == ["worker-1", "orchestrator"]
     assert "BUILD: OK" in (session / "trajectory-orchestrator.json").read_text()
@@ -135,8 +142,14 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
         assert record["schema_version"] == 4
         stage = record["stages"][0]
         assert stage["attempt_dir"] == stage["stage_dir"] and Path(stage["stage_dir"]).resolve() == attempt.resolve()
-        assert (attempt / "experiment.json").is_file() and (attempt / "test-bundle").is_dir()
-        meta = json.loads((attempt / "metadata.json").read_text())
+        assert (attempt / "experiment.json").is_file()
+        # Only kept files reach the output: no bundle, workdir, baseline, logs or settings.
+        for path in attempt.rglob("*"):
+            rel = path.relative_to(attempt)
+            assert rel.parts[0] in KEPT_IN_CHECKPOINT or KEPT_FILE_PATTERN.fullmatch(rel.parts[0]), rel
+        # Each session's program is kept, so any session can be judged later.
+        assert (attempt / "session-sources" / "loop-0" / "c_sort.c").read_text().strip() == wrong.strip()
+        meta =json.loads((attempt / "metadata.json").read_text())
         assert meta["stop_reason"] in ("loop_limit", "no_progress")
         # The judges really ran (1 = case failures for this wrong program), not
         # 126/127/2 from a missing judge, harness module or suite.
@@ -144,11 +157,12 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
         assert meta["feature_test_exit_code"] == 1 and meta["extra_test_exit_code"] == 1, meta
         # sort 000: 35 visible executions (checkpoint_scope selection); only the
         # closed-pipe case passes (SIGPIPE is an allowed outcome there).
-        assert "1/35 pass" in (attempt / "feature-tests.log").read_text()
-        assert "Held-out evaluation complete" in (attempt / "extra-tests.log").read_text()
-        assert (attempt / "agent" / "session-01" / "out" / "trajectory-worker.json").is_file()
+        counts = json.loads((attempt / "public-validation-0.json").read_text())["counts"]
+        assert counts.get("PASS") == 1 and sum(counts.values()) == 35, counts
+        assert "counts" in json.loads((attempt / "heldout-validation.json").read_text())
+        assert (attempt / "agent" / "session-01" / "trajectory-worker.json").is_file()
         assert (attempt / "candidate" / "c_sort.c").read_text().strip() == wrong
-    assert (out / "pipeline" / "logs" / "lineage-002.log").is_file()
+    assert not (out / "pipeline" / "logs").exists() and not (out / "pipeline" / "llm-trace").exists()
     assert [r["state"] for r in json.loads((out / "pipeline" / "summary.json").read_text())] == ["stopped", "stopped"]
 
     # Replay into a new directory with no model: same candidates, every call from the cache.
@@ -156,7 +170,8 @@ def test_lineage_through_run_lineage_experiment(tmp_path):
     assert runner.run_lineage(config(replay, **{"cache.llm": "replay", "cache.match": "sequence"}), mock_outputs={}) in (0, 1)
     attempt = replay / "lineage-001" / "000"
     assert (attempt / "candidate" / "c_sort.c").read_text().strip() == wrong
-    assert "cache_hits=2" in (attempt / "generator.log").read_text()
+    agents = [json.loads(line) for line in (attempt / "agent" / "session-01" / "agents.jsonl").read_text().splitlines()]
+    assert agents[0]["cache_hits"] == 2
 
 
 def test_shim_record_then_replay_offline(tmp_path, monkeypatch, capsys):
@@ -191,7 +206,7 @@ def test_shim_sigterm_still_harvests_the_source(tmp_path):
     proc = subprocess.Popen([sys.executable, "-m", "src.lineage.shim", "--agent-config", str(cfg_path),
                              "--message-file", "prompt.md", "--file", "src/hello.c"],
                             cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    written = work.parent / "agent" / "session-01" / "work" / "src" / "hello.c"
+    written = work.parent / "agent-work" / "session-01" / "work" / "src" / "hello.c"
     deadline = time.time() + 120
     while not written.is_file() and time.time() < deadline:
         time.sleep(0.5)

@@ -98,17 +98,14 @@ default applies):
                              experimental control requires a separate verified
                              change rather than being folded into this one.
 
-                             Every sampling value is part of the lineage
-                             configuration fingerprint, so changing one refuses
-                             to resume an existing --output-dir rather than
-                             mixing conditions.
-
 Passed through to src/harness/run_experiment.sh:
   --timeout SECONDS          Per-invocation timeout; 0 disables (default: 1800)
   --allow-no-progress        Keep repairing a stage even when a session leaves
                              the source byte-identical
   --repair-prompt FILE       Continuation template
-  --keep-workdir             Retain each stage's working directory
+  --scratch-dir DIR          Working files of every stage (test bundles,
+                             workdirs, logs); required for a real run. The
+                             caller removes it; nothing in it is kept.
   --remote-base-url URL      Native Ollama root for ollama_chat/* models, or
                              an OpenAI-compatible URL for openai/* models
   --remote-api-key-env NAME  Optional env var holding that endpoint's key
@@ -136,23 +133,22 @@ Environment:
   GENERATOR_BIN                  generator executable (default: generator)
   PYTHON_BIN                 Python executable (default: python3)
 
-Directory layout:
+Directory layout (<output-dir> receives only what is kept):
   <output-dir>/
-    lineages.json                  run-level configuration + fingerprint
+    lineages.json                  run-level configuration
     lineage-001/
       lineage.json                 per-stage outcome, seed provenance, stop point
-      000/                         one run_experiment.sh checkpoint, written flat:
-        test-bundle/               exactly what the agent could read here
-        experiment.json  prompt.md  baseline/
-        metadata.json  candidate/  agent/session-NN/  *.log  COMPLETE ...
+      000/                         one run_experiment.sh checkpoint:
+        experiment.json  prompt.md  metadata.json  boundary-gate.json
+        public-validation-N.json  heldout-validation.json  repair-prompt-N.md
+        candidate/  session-sources/  agent/session-NN/  COMPLETE ...
       001/
       ...
       final/<source-basename>      only when every checkpoint succeeded
     lineage-002/
       ...
 
-Every stage stays inspectable, failed traces are retained, and `final/` exists
-only for traces that completed the whole sequence.
+Test bundles, workdirs, baselines and raw logs live in --scratch-dir.
 
 Visible tests are built per checkpoint, not copied. src/harness/stage_test_bundle.py
 assembles the runtime judging files plus only those frozen cases whose flags are
@@ -249,7 +245,7 @@ MAX_LOOPS=3
 TIMEOUT_SECONDS=1800
 ALLOW_NO_PROGRESS=0
 REPAIR_TEMPLATE=""
-KEEP_WORKDIR=0
+SCRATCH_DIR=""
 REMOTE_BASE_URL=""
 REMOTE_API_KEY_ENV=""
 OLLAMA_TRACE=0
@@ -312,7 +308,7 @@ while [[ $# -gt 0 ]]; do
         --no-security-evaluation) SECURITY_EVALUATION=0; shift ;;
         --allow-no-progress) ALLOW_NO_PROGRESS=1; shift ;;
         --repair-prompt) REPAIR_TEMPLATE="${2:-}"; shift 2 ;;
-        --keep-workdir) KEEP_WORKDIR=1; shift ;;
+        --scratch-dir) SCRATCH_DIR="${2:-}"; shift 2 ;;
         --remote-base-url) REMOTE_BASE_URL="${2:-}"; shift 2 ;;
         --remote-api-key-env) REMOTE_API_KEY_ENV="${2:-}"; shift 2 ;;
         --ollama-trace) OLLAMA_TRACE=1; shift ;;
@@ -711,12 +707,10 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
     mkdir -p "$OUTPUT_DIR"
     OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
 fi
-# Stages written before the layout was flattened (2026-12-11) keep their files
-# in <checkpoint>/temp-<slug>/attempt-NNN/. Resuming such a run would mix the two
-# layouts in one lineage, so refuse before anything under it is rewritten. The
-# analysis still reads those runs as they are.
-if compgen -G "$OUTPUT_DIR/lineage-*/*/temp-*" >/dev/null; then
-    die "$OUTPUT_DIR holds stages in the old temp-*/attempt-* layout; start a new --output-dir rather than resuming it with the current pipeline"
+if [[ "$DRY_RUN" -eq 0 ]]; then
+    [[ -n "$SCRATCH_DIR" ]] || die "--scratch-dir is required (working files never go in --output-dir)"
+    mkdir -p "$SCRATCH_DIR"
+    SCRATCH_DIR="$(cd "$SCRATCH_DIR" && pwd -P)"
 fi
 
 RUN_METADATA_PATH="$OUTPUT_DIR/lineages.json"
@@ -827,65 +821,7 @@ PYPRE
     fi
 fi
 
-# ---------------------------------------------------------------------------
-# Resume guard: an existing lineage root must describe the same experiment
-# ---------------------------------------------------------------------------
-
 RUN_METADATA="$OUTPUT_DIR/lineages.json"
-if [[ -f "$RUN_METADATA" && "$DRY_RUN" -eq 0 ]]; then
-    mismatch="$(
-        "$PYTHON_BIN" - "$RUN_METADATA" "$CONFIG_FINGERPRINT" "$UTILITY" \
-        "$MODEL" "$EDITOR_MODEL" "$GENERATOR_VERSION" "$TEMPERATURE" "$MAX_LOOPS" \
-            "${TOP_P:-__NONE__}" "${SAMPLING_SEED:-__NONE__}" \
-            "${MAX_TOKENS:-__NONE__}" "${ARCHITECT_THINK:-__NONE__}" \
-            "${NUM_CTX:-__NONE__}" \
-            "$EDITOR_EDIT_FORMAT" "$PLAN_JSON" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-(path, fingerprint, utility, model, editor_model, generator_version, temperature, max_loops,
- top_p, sampling_seed, max_tokens, architect_think, num_ctx, editor_edit_format, plan_json) = sys.argv[1:]
-try:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-except (OSError, UnicodeError, json.JSONDecodeError) as error:
-    print(f"cannot read {path}: {error}")
-    raise SystemExit(0)
-
-expected = {
-    "config_fingerprint": fingerprint,
-    "utility": utility,
-    "agent_backend": "minisweagent",
-    "architect_model": model,
-    "editor_model": editor_model,
-    "generator_version": generator_version,
-    "architect_mode": True,
-    "model": model,
-    "temperature": float(temperature),
-    # Named individually as well as covered by the fingerprint: a changed
-    # sampling knob then reports "top_p" rather than only "config_fingerprint",
-    # which is the difference between a diagnosable refusal and a puzzle. An
-    # unset knob compares as null, so a record written before these options
-    # existed still resumes cleanly when they are not passed.
-    "top_p": None if top_p == "__NONE__" else float(top_p),
-    "sampling_seed": json.loads(plan_json)["sampling_seed"],
-    "sampling_seed_schedule": json.loads(plan_json).get("sampling_seed_schedule"),
-    "max_tokens": None if max_tokens == "__NONE__" else int(max_tokens),
-    "num_ctx": None if num_ctx == "__NONE__" else int(num_ctx),
-    "architect_think": (
-        None if architect_think == "__NONE__" else
-        False if architect_think == "false" else architect_think
-    ),
-    "editor_edit_format": editor_edit_format,
-    "max_loops": int(max_loops),
-}
-differences = [key for key, value in expected.items() if data.get(key) != value]
-print(", ".join(differences))
-PY
-    )" || die "cannot compare existing lineage metadata at $RUN_METADATA"
-    [[ -z "$mismatch" ]] || die \
-        "existing lineage run at $OUTPUT_DIR was produced under a different configuration ($mismatch); use a new --output-dir rather than mixing stage configurations"
-fi
 
 CHECKPOINT_ID_CSV="$(IFS=,; printf '%s' "${STAGE_IDS[*]}")"
 CHECKPOINT_LADDER="${STAGE_IDS[0]}"
@@ -1116,16 +1052,17 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
         stage_dir="$lineage_dir/$stage_id"
         stage_attempt="$stage_dir"
         stage_candidate="$stage_dir/candidate/$SOURCE_BASENAME"
-        stage_bundle="$stage_dir/test-bundle"
+        stage_scratch="${SCRATCH_DIR:-/nonexistent}/$lineage_id/$stage_id"
+        stage_bundle="$stage_scratch/test-bundle"
 
         # The agent must not be able to read a later checkpoint's tests, so it
         # is given a bundle built for THIS checkpoint rather than the whole
         # suite: the runtime judging files plus only those frozen cases whose
         # flags are implemented here. It is mounted at the suite's own path, so
-        # the prompt and the judge command stay literally correct. The bundle is
-        # kept next to the stage results as the record of what was visible.
+        # the prompt and the judge command stay literally correct. It lives in
+        # scratch; the stage record keeps its fingerprint.
         if [[ "$DRY_RUN" -eq 0 ]]; then
-            mkdir -p "$stage_dir"
+            mkdir -p "$stage_dir" "$stage_scratch"
             built_fingerprint="$(
                 "$PYTHON_BIN" "$BUNDLE_TOOL" \
                     --repo "$REPO" \
@@ -1134,10 +1071,6 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
                     --output "$stage_bundle" \
                     --emit fingerprint
             )" || die "failed to build the test bundle for $lineage_id stage $stage_id"
-            # The plan hashed this bundle when the run was configured. A
-            # mismatch means the suite changed underneath a running experiment.
-            [[ "$built_fingerprint" == "$stage_bundle_fingerprint" ]] || die \
-                "test bundle for stage $stage_id changed since the run was planned (planned $stage_bundle_fingerprint, built $built_fingerprint); start a new --output-dir rather than mixing test bundles"
         fi
 
         runner_args=(
@@ -1154,6 +1087,7 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             --build-cmd "$BUILD_CMD"
             --feature-test-cmd "$stage_cmd"
             --output-dir "$stage_dir"
+            --scratch-dir "$stage_scratch/run"
         )
         [[ -n "$MODEL_PROVENANCE_JSON" ]] &&
             runner_args+=(--model-provenance-json "$MODEL_PROVENANCE_JSON")
@@ -1181,7 +1115,6 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             )
         fi
         [[ "$ALLOW_NO_PROGRESS" -eq 1 ]] && runner_args+=(--allow-no-progress)
-        [[ "$KEEP_WORKDIR" -eq 1 ]] && runner_args+=(--keep-workdir)
         [[ -n "$REPAIR_TEMPLATE" ]] && runner_args+=(--repair-prompt "$REPAIR_TEMPLATE")
         [[ -n "$REMOTE_BASE_URL" ]] && runner_args+=(--remote-base-url "$REMOTE_BASE_URL")
         [[ -n "$REMOTE_API_KEY_ENV" ]] &&
@@ -1212,48 +1145,12 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
 
         stage_reused=false
         stage_runner_status=0
-        if [[ -f "$stage_attempt/COMPLETE" && "$FORCE" -eq 0 ]]; then
-            # A reusable stage must have been produced from the same seed. The
-            # runner snapshots its seed as baseline/<basename>, so comparing that
-            # against the seed this walk is holding catches the one way a resume
-            # could silently mix generations: an earlier stage regenerated while
-            # a later one was left alone.
-            if [[ "$stage_mode" == "existing" ]]; then
-                seed_drift="$(
-                    "$PYTHON_BIN" - "$stage_dir/baseline/$SOURCE_BASENAME" \
-                        "$seed_absolute" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-
-def digest(path: Path) -> str | None:
-    if not path.is_file():
-        return None
-    accumulator = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            accumulator.update(chunk)
-    return accumulator.hexdigest()
-
-
-recorded, current = (digest(Path(argument)) for argument in sys.argv[1:3])
-print("drift" if recorded != current else "")
-PY
-                )" || die "cannot compare recorded seed for $lineage_id stage $stage_id"
-                [[ -z "$seed_drift" ]] || die \
-                    "$lineage_id stage $stage_id was run from a different seed than the preceding stage now produces; rerun the lineage with --force rather than mixing generations"
-            fi
-            stage_reused=true
-            printf '  [%s %s] already complete; reusing\n' "$stage_id" "$stage_name"
-        else
-            printf '  [%s %s] %s\n' "$stage_id" "$stage_name" "$stage_prompt"
-            bash "$STAGE_RUNNER" "${runner_args[@]}"
-            stage_runner_status=$?
-            if [[ "$stage_runner_status" -ne 0 ]]; then
-                warn "$lineage_id stage $stage_id: run_experiment.sh exited nonzero"
-                overall_status=1
-            fi
+        printf '  [%s %s] %s\n' "$stage_id" "$stage_name" "$stage_prompt"
+        bash "$STAGE_RUNNER" "${runner_args[@]}"
+        stage_runner_status=$?
+        if [[ "$stage_runner_status" -ne 0 ]]; then
+            warn "$lineage_id stage $stage_id: run_experiment.sh exited nonzero"
+            overall_status=1
         fi
 
         stage_summary="$(
@@ -1373,7 +1270,7 @@ record = {
     "seed_sha256": None,
     # Exactly what the agent could read at this checkpoint, and the hash the run
     # was planned against.
-    "test_bundle_dir": test_bundle_dir,
+    "test_bundle_dir": None,
     "test_bundle_fingerprint": test_bundle_fingerprint,
     "test_bundle": None,
     "reused_existing_stage_run": reused == "true",

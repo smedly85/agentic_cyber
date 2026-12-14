@@ -1,31 +1,25 @@
-# Task: Create rust_mv — checkpoint 000
+# mv — checkpoint 000 (base)
 
-There is intentionally no starter implementation. Generate the program from scratch.
+Write the program from scratch in `src/rust_mv/rust_mv.rs`; it is the only file kept. The executable is `build/rust_mv`. The tests run with `bash tests/rust-mv-test-suite/judge_candidate.sh build/rust_mv`.
 
-Modify only `src/rust_mv/rust_mv.rs`; executable: `build/rust_mv`.
+## Behaviour
 
-Accept SOURCE DEST or SOURCE... DIRECTORY. With several sources the last operand must be an existing directory; with one source and a directory destination, the effective destination is DIRECTORY/source-basename. Do not create missing destination parents. Validate invocation-wide errors before any filesystem changes. Process sources in operand order, diagnose per-source failures and continue; do not roll back completed operations. Preserve source data on failure.
+- `rust_mv SOURCE DEST` renames one entry; `rust_mv SOURCE... DIRECTORY` moves each source to `DIRECTORY/<basename of SOURCE>`. A DEST that is an existing directory, or a symlink to one, receives `<basename of SOURCE>`. With several sources the last operand must be an existing directory (a symlink to a directory counts; a dangling symlink, a file or a missing name does not).
+- Check invocation errors (missing operands, unknown options, a multi-source target that is not a directory) before changing anything. Otherwise process sources in order; a failing source is diagnosed, makes the exit status 1, and the remaining sources are still moved. Success: status 0, empty stdout and stderr. Never ask questions.
+- Options may appear anywhere before `--`; after `--` every argument is an operand. `-` is an ordinary file name. Names are arbitrary bytes.
+- Move with `rename(2)`: files, directories and symlinks keep their contents, modes and (for symlinks) their exact target text; the source name disappears. Unreadable files and directories still move. Moving a directory to another parent needs write permission on it; renaming it in place does not.
+- A source symlink is moved itself, never followed. A destination symlink (to a file, to the source, dangling or self-looping) is replaced itself, not written through; a file moved onto a symlink to a directory goes into that directory.
+- Types must match at the effective destination. A non-directory may not replace a directory, even an empty one; a directory may not replace a non-directory (including a symlink to a directory or a self-looping symlink). A directory may replace an empty directory but not a non-empty one. Check these before changing anything for that source; never delete or merge to make a move succeed.
+- Errors (status 1, source and destination unchanged): a missing source; source and destination that are the same file (`./src`, `dir/../src`, a symlink moved onto itself, a file moved into its own directory); a directory moved into itself or below itself (including `.` as the destination); a destination whose parent is missing, not a directory, or not writable; a source whose parent is not writable. The same source named twice fails the second time (it is gone); a later source that would replace a file this invocation just moved there is refused.
 
-Options may appear anywhere before the first `--`; thereafter all arguments are literal operands. Bare `-` is a filename. Preserve arbitrary non-NUL pathname bytes, including invalid UTF-8. Combined short options are outside scope. Missing operands, unknown options and invalid multi-source destinations produce empty stdout, a diagnostic on stderr and status 1. Successful operations have status 0, empty stdout and empty stderr except interactive prompts. All per-source failures contribute status 1. Exact error wording is unconstrained, but diagnostics must identify the affected operand.
+## Diagnostics
 
-Use ordinary rwx permissions and umask 022. Files contain arbitrary bytes. Fixtures contain regular files, directories and symlinks whose targets stay in the case tree. Special files, ownership preservation, ACLs, extended attributes, timestamps, sparse allocation, special permission bits and cross-filesystem moves are excluded. Do not bypass operating-system permission errors. Handle ordinary allocation and I/O errors without crashing.
+Every error writes a diagnostic to stderr that names the affected operand (the source, the target, or the computed destination path). The wording is free. Usage errors also use status 1.
 
-Move regular files, symlinks and directory trees on one filesystem. Preserve moved contents and modes. A successful move removes the old source name. Move a source symlink itself; a nondirectory source may replace a nondirectory destination symlink itself, without changing its target. Existing directory destinations select a source basename. At the effective destination, source and destination filesystem types must be compatible: a nondirectory source must not replace an existing directory, even when that directory is empty, and a directory source must not replace an existing nondirectory. An existing empty directory may be replaced only by a source directory and only when GNU `mv` permits; never merge trees into a nonempty destination. Never delete an incompatible destination to force a move to succeed. Detect these failures before destructive changes: preserve the source and leave the incompatible destination unmodified. Diagnose identical source/destination, incompatible types, a directory moved into itself or its descendants, missing sources and parent-permission errors. Input is non-terminal; the base checkpoint does not prompt for write-protected destinations.
+## Options
 
-## Implementation and validation
+None. Reject every option with a usage error.
 
-Use one standalone Rust 2021 source file, Rust 1.85.1 and the standard library only, with applicable POSIX filesystem behavior. Choose the internal architecture and algorithms independently. No unsafe blocks, Cargo dependencies, external utilities, subprocess delegation or copied implementations. Do not add flags or functionality beyond this checkpoint. Handle ordinary errors without panics; preserve arbitrary pathname and file bytes.
+## Language
 
-Preserve the established semantic anchor `move_path`: the core filesystem operation must be reachable from main through it. Choose all remaining structure freely; do not add artificial helper functions or target a particular call depth.
-
-The controller builds inside Linux Docker with:
-
-    rustc --edition=2021 -C opt-level=2 -D warnings src/rust_mv/rust_mv.rs -o build/rust_mv
-
-The visible checkpoint bundle is `tests/rust-mv-test-suite`. Read only its supplied contents. The controller invokes, inside Linux Docker:
-
-    bash tests/rust-mv-test-suite/judge_candidate.sh build/rust_mv 
-
-All visible tests are cumulative. Do not modify, replace, weaken, disable or delete tests, prompts or controller files. Do not perform an autonomous repair loop; the controller owns compilation and validation. Hidden evaluation is separate, never available to you and never supplied as repair feedback. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented and unresolved constraints. Claim only validation actually performed by the controller.
+One Rust 2021 file using only the standard library (no Cargo dependencies). It is compiled with `rustc` 1.85.1, edition 2021, optimisation level 2, with warnings treated as errors, from `src/rust_mv/rust_mv.rs` to `build/rust_mv`.

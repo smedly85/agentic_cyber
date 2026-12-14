@@ -105,7 +105,6 @@ def build_parser() -> argparse.ArgumentParser:
     depth.add_argument("-j", "--parallel", type=int, help="functions diversified concurrently")
     depth.add_argument("--dry-run", action="store_true", help="compute call graph + selection only")
     depth.add_argument("--print-config", action="store_true", help="print resolved config (secrets redacted) and exit")
-    depth.add_argument("--keep-artifacts", action="store_true", help="keep every run artifact (output.keep = full) for this run")
     add_cache_flags(depth)
 
     lineage = sub.add_parser("lineage", help="regenerate a utility checkpoint by checkpoint (run_lineage_experiment.sh)")
@@ -127,7 +126,6 @@ def build_parser() -> argparse.ArgumentParser:
     lineage.add_argument("--print-plan", action="store_true", help="print the resolved stage plan and exit")
     lineage.add_argument("--print-config", action="store_true", help="print resolved config (secrets redacted) and exit")
     lineage.add_argument("-j", "--parallel", type=int, help="lineages run concurrently")
-    lineage.add_argument("--keep-artifacts", action="store_true", help="keep every run artifact (output.keep = full) for this run")
     add_cache_flags(lineage)
     return parser
 
@@ -153,8 +151,6 @@ def cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("cache.match", "sequence")
     if args.no_cache:
         overrides["cache.enabled"] = False
-    if getattr(args, "keep_artifacts", False):
-        overrides["output.keep"] = "full"
     return overrides
 
 

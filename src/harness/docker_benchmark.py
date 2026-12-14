@@ -120,9 +120,7 @@ def command(action, name, language='c'):
             args += ['--cap-add', cap]
     else:
         args += ['--user', '1000:1000']
-    # 'contract' builds a C candidate source with its contract tests, so it
-    # runs in the same pinned compiler image as 'compile' (normal user above).
-    image_key = ('rust_compiler_image' if language == 'rust' else 'compiler_image') if action in ('compile','toolchain','contract') else 'oracle_image'
+    image_key = ('rust_compiler_image' if language == 'rust' else 'compiler_image') if action in ('compile','toolchain') else 'oracle_image'
     if image_key not in config:
         raise InfrastructureError('missing pinned image: ' + image_key)
     args += ['-i', config[image_key], 'python3', '-I', '-c', BOOTSTRAP, action]
@@ -341,26 +339,8 @@ def boundary_probe(executable, selector, option, flag):
             'docker_provenance': settings(), 'execution_profile': execution_profile()}
 
 
-def contract_pass(selector, flags, hidden, source, manifest):
-    """Run the checkpoint's contract tests (visible or hidden set) on SOURCE.
-
-    Only for selectors whose C manifest declares contracts (contract_tests.config);
-    returns None for every other selector.
-    """
-    import contract_tests
-    if not contract_tests.enabled(ROOT, selector):
-        return None
-    checkpoint = next(c['id'] for c in manifest['checkpoints'] if c['implemented_flags'] == flags)
-    source = Path(source if source is not None else manifest['source_path'])
-    try:
-        return contract_tests.run(ROOT, selector, checkpoint, 'hidden' if hidden else 'visible',
-                                  source, invoke)
-    except contract_tests.ContractError as error:
-        raise InfrastructureError('contract tests: ' + str(error)) from error
-
-
 def judge(selector, candidate, flags, hidden=False, report_path=None, cases_override=None, *,
-          calibration_native=False, contract_source=None):
+          calibration_native=False):
     suite = suite_root(ROOT, selector)
     config = json.loads((suite / 'config.json').read_text())
     config['implemented'] = flags
@@ -413,17 +393,6 @@ def judge(selector, candidate, flags, hidden=False, report_path=None, cases_over
             raise InfrastructureError('trusted judge did not produce a verdict: ' + proc.stderr.read()[-1000:])
         final['report']['docker_provenance'] = settings()
         final['report']['execution_profile'] = execution_profile()
-        # Function contracts (C lineage, opt-in per manifest): the visible set
-        # here is repair feedback; the hidden set is only counted.
-        contracts = None if cases_override is not None else contract_pass(
-            selector, flags, hidden, contract_source, manifest)
-        if contracts is not None:
-            import contract_tests
-            final['report']['contract_tests'] = contracts
-            final['regression_status'] = final['status']
-            final['status'] = contract_tests.combine_status(final['status'], contracts)
-            if not hidden:
-                print(contract_tests.feedback(contracts), end='')
         if execution_profile().get('diagnostic_only'):
             final['report'].update(diagnostic_only=True, formal_result=False)
         if report_path:
@@ -431,9 +400,6 @@ def judge(selector, candidate, flags, hidden=False, report_path=None, cases_over
             report_path.write_text(json.dumps(final['report'], indent=2) + '\n')
         if hidden:
             print('Held-out evaluation complete; counts=' + json.dumps(final['report']['counts']))
-            if 'contract_tests' in final['report']:
-                print('Held-out contract tests complete; counts='
-                      + json.dumps(final['report']['contract_tests']['counts'], sort_keys=True))
         return final
     finally:
         if watchdog:
@@ -494,8 +460,7 @@ def main(argv=None):
     if args.action == 'build':
         return compile_source(Path(manifest['source_path']), candidate)
     report = args.report or (Path(os.environ['VALIDATION_JSON_REPORT']) if os.environ.get('VALIDATION_JSON_REPORT') else None)
-    return judge(args.utility, candidate, args.flags, args.hidden, report,
-                 contract_source=Path(manifest['source_path']))['status']
+    return judge(args.utility, candidate, args.flags, args.hidden, report)['status']
 
 
 if __name__ == '__main__':

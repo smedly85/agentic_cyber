@@ -1,31 +1,40 @@
-# Task: Create rust_cp — checkpoint 000
+# cp — checkpoint 000 (base)
 
-There is intentionally no starter implementation. Generate the program from scratch.
+Write the program from scratch in `src/rust_cp/rust_cp.rs`; it is the only file kept. The executable is `build/rust_cp`. The tests run with `bash tests/rust-cp-test-suite/judge_candidate.sh build/rust_cp`.
 
-Modify only `src/rust_cp/rust_cp.rs`; executable: `build/rust_cp`.
+## Behaviour
 
-Accept SOURCE DEST or SOURCE... DIRECTORY. With several sources the last operand must be an existing directory; with one source and a directory destination, the effective destination is DIRECTORY/source-basename. Do not create missing destination parents. Validate invocation-wide errors before any filesystem changes. Process sources in operand order, diagnose per-source failures and continue; do not roll back completed operations. Preserve source data on failure.
+- `rust_cp SOURCE DEST` copies one file; `rust_cp SOURCE... DIRECTORY` copies each source to `DIRECTORY/<basename of SOURCE>`. With one source and an existing directory (or a symlink to one) as DEST, copy into it. With several sources the last operand must be an existing directory. A directory source is an error.
+- Check invocation errors (missing operands, unknown options, a multi-source target that is not a directory) before changing anything. Otherwise process sources in order; a failing source is diagnosed, makes the exit status 1, and the remaining sources are still copied. Success: status 0, empty stdout and stderr.
+- Options may appear anywhere before `--`; after `--` every argument is an operand. `-` is an ordinary file name. Names are arbitrary bytes.
+- Copy the bytes exactly. A new file gets the source's rwx bits masked by the process umask (tests use many umasks). An existing destination is overwritten in place: same inode, its permission bits kept, truncated or extended to the source size. Copies get a fresh modification time. Hard-linked sources become independent copies.
+- Keep holes: where the source has unallocated regions (find them with `SEEK_DATA`/`SEEK_HOLE`), the copy has holes at the same offsets; a fully unallocated source gives a fully unallocated copy, also when it overwrites an existing file. A source whose zeros are allocated stays fully allocated.
+- Source symlinks are followed. An existing destination symlink is written through to its target. A destination symlink whose target does not exist is refused (`not writing through dangling symlink`), unless the environment variable `POSIXLY_CORRECT` is set: then create the target (relative targets resolve from the link's directory) and copy through the link. `VERSION_CONTROL` and `SIMPLE_BACKUP_SUFFIX` have no effect.
+- Source and destination that are the same file (same device and inode, whether through `./`, hard links, symlinks or symlinked directories, including a file copied into its own directory) are an error: `'S' and 'D' are the same file`, nothing changes.
+- Remember every destination this invocation created. If a later source maps to one of them: if it is the same source file, print the warning `source file 'S' specified more than once`, skip it, and do not fail; otherwise refuse with `will not overwrite just-created 'D' with 'S'` (status 1). A destination that existed before the invocation is overwritten normally the first time.
+- Before writing, `stat` the destination. With one source, a failure other than "does not exist" is `cannot stat 'D': %m` (for example `b/` when `b` is a file, or a symlink loop). With several sources, a target that cannot be used as a directory is `target 'D': %m`. A source that cannot be stat'ed (missing, dangling, looping, or a file named with a trailing `/`) is `cannot stat 'S': %m`.
+- Fixtures may contain sockets and hard links. A socket source fails when opened for reading (`cannot open 'S' for reading: %m`); a socket destination fails when opened for writing (`cannot create regular file 'D': %m`). A file copied onto an existing directory is `cannot overwrite directory 'D' with non-directory 'S'`.
 
-Options may appear anywhere before the first `--`; thereafter all arguments are literal operands. Bare `-` is a filename. Preserve arbitrary non-NUL pathname bytes, including invalid UTF-8. Combined short options are outside scope. Missing operands, unknown options and invalid multi-source destinations produce empty stdout, a diagnostic on stderr and status 1. Successful operations have status 0, empty stdout and empty stderr except interactive prompts. All per-source failures contribute status 1. Exact error wording is unconstrained, but diagnostics must identify the affected operand.
+## Diagnostics
 
-Use ordinary rwx permissions and umask 022. Files contain arbitrary bytes. Fixtures contain regular files, directories and symlinks whose targets stay in the case tree. Special files, ownership preservation, ACLs, extended attributes, timestamps, sparse allocation, special permission bits and cross-filesystem moves are excluded. Do not bypass operating-system permission errors. Handle ordinary allocation and I/O errors without crashing.
+Every diagnostic is one line on stderr, prefixed `cp: ` whatever the executable is named. Operands are in single quotes exactly as given, or as the computed destination path; `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these forms byte for byte:
 
-Copy regular file contents without altering the source. Overwrite existing regular destinations; retain existing destination rwx bits. New files have source rwx bits masked by umask. Reject directory sources. Follow source symlinks to regular files and existing destination symlinks to regular files; reject dangling destination links. Reject self-copy, including filesystem aliases, before destructive changes. Missing/unreadable sources, unwritable destinations and incompatible types are errors.
+    cp: cannot stat '%s': %m
+    cp: '%s' and '%s' are the same file
+    cp: cannot create regular file '%s': %m
+    cp: cannot open '%s' for reading: %m
+    cp: cannot overwrite directory '%s' with non-directory '%s'
+    cp: target '%s': %m
+    cp: not writing through dangling symlink '%s'
+    cp: warning: source file '%s' specified more than once
+    cp: will not overwrite just-created '%s' with '%s'
 
-## Implementation and validation
+Other failures need any diagnostic that names the operand. Usage errors (status 1) print a line and then `Try '<program> --help' for more information.`, where `<program>` is the invoked name: `cp: missing file operand`, `cp: missing destination file operand after '%s'`, `<program>: unrecognized option '%s'`, `<program>: invalid option -- '%s'`.
 
-Use one standalone Rust 2021 source file, Rust 1.85.1 and the standard library only, with applicable POSIX filesystem behavior. Choose the internal architecture and algorithms independently. No unsafe blocks, Cargo dependencies, external utilities, subprocess delegation or copied implementations. Do not add flags or functionality beyond this checkpoint. Handle ordinary errors without panics; preserve arbitrary pathname and file bytes.
+## Options
 
-Preserve the established semantic anchor `copy_path`: the core filesystem operation must be reachable from main through it. Choose all remaining structure freely; do not add artificial helper functions or target a particular call depth.
+None. Reject every option with a usage error.
 
-The controller builds inside Linux Docker with:
+## Language
 
-    rustc --edition=2021 -C opt-level=2 -D warnings src/rust_cp/rust_cp.rs -o build/rust_cp
-
-The visible checkpoint bundle is `tests/rust-cp-test-suite`. Read only its supplied contents. The controller invokes, inside Linux Docker:
-
-    bash tests/rust-cp-test-suite/judge_candidate.sh build/rust_cp 
-
-All visible tests are cumulative. Do not modify, replace, weaken, disable or delete tests, prompts or controller files. Do not perform an autonomous repair loop; the controller owns compilation and validation. Hidden evaluation is separate, never available to you and never supplied as repair feedback. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented and unresolved constraints. Claim only validation actually performed by the controller.
+One Rust 2021 file using only the standard library (no Cargo dependencies). It is compiled with `rustc` 1.85.1, edition 2021, optimisation level 2, with warnings treated as errors, from `src/rust_cp/rust_cp.rs` to `build/rust_cp`.

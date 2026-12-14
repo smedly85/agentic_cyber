@@ -124,9 +124,10 @@ Output and cleanup:
                              runs/experiments/<model-slug>/<prompt-slug>
   --keep-glob GLOB           File pattern preserved from the working directory
                              (repeatable, default: *.c and *.h)
-  --keep-workdir             Do not delete the working directory afterwards
+  --scratch-dir DIR          Working files (workdir, test bundle copy, baseline,
+                             generator files, raw logs); required. The caller
+                             removes it; nothing in it is kept.
   --force                    Clear and rerun a completed checkpoint
-  --prune-only DIR           Reclaim space in existing runs under DIR and exit
   -h, --help                 Show this help
 
 Environment:
@@ -144,24 +145,19 @@ Remote endpoints:
                              completion metadata under ollama-trace/.
                              Disabled by default.
 
-Directory layout (everything directly in <output-dir>, the checkpoint):
+Directory layout (<output-dir> receives only what is kept):
   <output-dir>/
-    experiment.json  prompt.md  baseline/<source-basename>
-    metadata.json  generator.log  generator-model-settings.yml  build.log
-    base-tests.log  feature-tests.log  extra-tests.log  security-tests.log
+    experiment.json  prompt.md  metadata.json  COMPLETE
     public-validation-N.json  heldout-validation.json
     security_results.json  security_artifacts/
     repair-prompt-1.md ...
-    agent/session-NN/   one directory per agent session (initial + repairs)
+    agent/session-NN/   the model conversation of each session
     candidate/          flattened source files the agent produced
+    session-sources/loop-N/  the source each session left (loop 0 = initial)
     tampered-tests/     only when a visible test was modified
-    diff-numstat.txt  untracked-files.txt  changed-files.txt
-    COMPLETE
 
-The working directory (workdir/) is deleted when the checkpoint finishes: it is
-a copy of the test suite (tests/sort-test-suite alone is 14M) and everything
-worth keeping has already been captured into candidate/. Other files the caller
-keeps in <output-dir> (the lineage's test-bundle/) are never touched.
+Working files (workdir/, baseline/, generator settings, raw build and test
+logs) live in --scratch-dir, which the caller removes.
 EOF
 }
 
@@ -286,23 +282,17 @@ PY
 
 # Remove what a previous (incomplete, or --force'd) run of this checkpoint
 # wrote, and nothing else. The checkpoint directory is shared: the caller keeps
-# its own files there (run_lineage_experiment.sh's test-bundle/ and
-# boundary-gate.json), and experiment.json, prompt.md and baseline/ belong to
-# the experiment record, which is rewritten separately.
+# its own files there (run_lineage_experiment.sh's boundary-gate.json), and
+# experiment.json and prompt.md belong to the experiment record, which is
+# rewritten separately.
 clear_attempt_outputs() {
     local dir="$1"
     (
         cd "$dir" || exit 1
         shopt -s nullglob dotglob
-        rm -rf -- COMPLETE metadata.json workdir agent candidate tampered-tests \
-            generator-home generator.conf.yml generator.env \
-            generator-model-settings.yml generator-model-settings.sha256 \
-            generator.log .generator-current.log build.log base-tests.log \
-            feature-tests.log extra-tests.log security-tests.log \
+        rm -rf -- COMPLETE metadata.json agent candidate tampered-tests \
             public-validation-*.json heldout-validation.json repair-prompt-*.md \
-            security_results.json security_artifacts \
-            diff-numstat.txt untracked-files.txt changed-files.txt \
-            ollama-trace ollama-trace-proxy.log .ollama-trace-ready
+            security_results.json security_artifacts session-sources
     ) || die "cannot clear the previous attempt in $dir"
 }
 
@@ -378,7 +368,7 @@ run_generator() {
     local -a pipeline_status
     local env_args
 
-    current_log="$attempt_dir/.generator-current.log"
+    current_log="$SCRATCH_DIR/.generator-current.log"
     printf '\n===== LLM INVOCATION %s: %s =====\n\n' \
         "$invocation" "$kind" >>"$logfile"
     start_ns="$(monotonic_ns)"
@@ -392,6 +382,7 @@ run_generator() {
         "PATH=$PATH"
         "TMPDIR=$GENERATOR_HOME/tmp"
         "GIT_CEILING_DIRECTORIES=$(dirname "$workdir")"
+        "LINEAGE_AGENT_DIR=$attempt_dir/agent"
     )
     if [[ "$OLLAMA_TRACE" -eq 1 ]]; then
         env_args+=("OLLAMA_API_BASE=$OLLAMA_TRACE_PROXY_URL")
@@ -670,8 +661,7 @@ SECURITY_TIMEOUT="2"
 SECURITY_MAX_INPUTS="100"
 TIMEOUT_SECONDS=1800
 FORCE=0
-KEEP_WORKDIR=0
-PRUNE_ONLY=""
+SCRATCH_DIR=""
 REMOTE_BASE_URL=""
 REMOTE_API_KEY_ENV=""
 REMOTE_TRANSPORT="default"
@@ -696,8 +686,8 @@ while [[ $# -gt 0 ]]; do
         --test-dir|--seed-file|--keep-glob|--build-cmd|--base-test-cmd| \
         --feature-test-cmd|--test-cmd|--extra-test-cmd|--security-cmd| \
         --security-fuzz-seconds|--security-seed|--security-timeout| \
-        --security-max-inputs|--timeout|--output-dir| \
-        --prune-only|--remote-base-url|--remote-api-key-env)
+        --security-max-inputs|--timeout|--output-dir|--scratch-dir| \
+        --remote-base-url|--remote-api-key-env)
             [[ $# -ge 2 ]] || die "$1 requires a value"
             ;;
     esac
@@ -749,8 +739,7 @@ while [[ $# -gt 0 ]]; do
         --security-max-inputs) SECURITY_MAX_INPUTS="${2:-}"; shift 2 ;;
         --timeout) TIMEOUT_SECONDS="${2:-}"; shift 2 ;;
         --output-dir) OUTPUT_DIR="${2:-}"; shift 2 ;;
-        --keep-workdir) KEEP_WORKDIR=1; shift ;;
-        --prune-only) PRUNE_ONLY="${2:-}"; shift 2 ;;
+        --scratch-dir) SCRATCH_DIR="${2:-}"; shift 2 ;;
         --no-analysis|--analysis-threshold|--analysis-architecture-threshold| \
         --analysis-strategy-threshold|--analysis-diversity-k-max)
             die "$1 was removed: there is no per-checkpoint analysis; analyze lineages with src/harness/analyze_lineages.py" ;;
@@ -803,55 +792,6 @@ OLLAMA_TRACE_TOOL="$REPO/src/harness/ollama_trace_proxy.py"
 if [[ "$OLLAMA_TRACE" -eq 1 ]]; then
     [[ -f "$OLLAMA_TRACE_TOOL" ]] ||
         die "Ollama trace proxy not found: $OLLAMA_TRACE_TOOL"
-fi
-
-# ---------------------------------------------------------------------------
-# Standalone cleanup of existing runs
-# ---------------------------------------------------------------------------
-
-if [[ -n "$PRUNE_ONLY" ]]; then
-    prune_root="$(resolve_repo_path "$PRUNE_ONLY")"
-    [[ -d "$prune_root" ]] || die "--prune-only directory not found: $prune_root"
-
-    printf 'Pruning: %s\n' "$prune_root"
-    before="$(du -sk "$prune_root" | cut -f1)"
-
-    # Completed checkpoints (and attempt-*/ directories of runs written before
-    # the layout was flattened): everything worth keeping is already in
-    # candidate/, so a leftover workdir/ beside COMPLETE can go.
-    while IFS= read -r workdir; do
-        attempt="$(dirname "$workdir")"
-        [[ -f "$attempt/COMPLETE" ]] || continue
-        if [[ -d "$attempt/candidate" ]]; then
-            rm -rf "$workdir"
-            printf '  removed %s\n' "${workdir#"$prune_root"/}"
-        fi
-    done < <(find "$prune_root" -type d -name workdir -prune 2>/dev/null)
-
-    # Legacy sandbox runs are analyzed straight out of workdir/, so only the
-    # copied test suites and build output can go.
-    while IFS= read -r run_json; do
-        run_root="$(dirname "$run_json")"
-        printf '  legacy sandbox run: %s\n' "${run_root#"$prune_root"/}"
-        "$PYTHON_BIN" "$CAPTURE_TOOL" --mode prune-legacy --run-root "$run_root"
-    done < <(find "$prune_root" -type f -name run.json 2>/dev/null)
-
-    after="$(du -sk "$prune_root" | cut -f1)"
-    "$PYTHON_BIN" - "$before" "$after" <<'PY'
-import sys
-
-before, after = int(sys.argv[1]), int(sys.argv[2])
-
-
-def human(kilobytes: int) -> str:
-    if kilobytes < 1024:
-        return f"{kilobytes} KB"
-    return f"{kilobytes / 1024:.1f} MB"
-
-
-print(f"\nReclaimed {human(before - after)} ({human(before)} -> {human(after)})")
-PY
-    exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -1000,9 +940,9 @@ cleanup() {
 trap cleanup EXIT
 
 start_ollama_trace_proxy() {
-    local trace_dir="$attempt_dir/ollama-trace"
-    local ready_file="$attempt_dir/.ollama-trace-ready"
-    local proxy_log="$attempt_dir/ollama-trace-proxy.log"
+    local trace_dir="$SCRATCH_DIR/ollama-trace"
+    local ready_file="$SCRATCH_DIR/.ollama-trace-ready"
+    local proxy_log="$SCRATCH_DIR/ollama-trace-proxy.log"
     local readiness_checks=0
 
     [[ "$OLLAMA_TRACE" -eq 1 ]] || return 0
@@ -1039,7 +979,7 @@ stop_ollama_trace_proxy() {
     wait "$OLLAMA_TRACE_PROXY_PID" 2>/dev/null || true
     OLLAMA_TRACE_PROXY_PID=""
     OLLAMA_TRACE_PROXY_URL=""
-    rm -f "$attempt_dir/.ollama-trace-ready"
+    rm -f "$SCRATCH_DIR/.ollama-trace-ready"
 }
 
 "$PYTHON_BIN" "$RENDER_TOOL" --repo "$REPO" --prompt "$PROMPT_ABS" \
@@ -1187,6 +1127,9 @@ elif [[ "$OUTPUT_DIR" != /* ]]; then
 fi
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
+[[ -n "$SCRATCH_DIR" ]] || die "--scratch-dir is required (working files never go in --output-dir)"
+mkdir -p "$SCRATCH_DIR"
+SCRATCH_DIR="$(cd "$SCRATCH_DIR" && pwd -P)"
 
 REPO_COMMIT="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'unknown')"
 TEST_DIRS_JOINED="$(IFS=,; printf '%s' "${TEST_DIRS[*]+"${TEST_DIRS[*]}"}")"
@@ -1217,107 +1160,11 @@ temperature="$TEMPERATURE"
 experiment_dir="$OUTPUT_DIR"
 attempt_dir="$OUTPUT_DIR"
 attempt_id="$(basename "$OUTPUT_DIR")"
-workdir="$attempt_dir/workdir"
+workdir="$SCRATCH_DIR/workdir"
 
-
-if [[ -f "$experiment_dir/experiment.json" ]]; then
-    mismatches="$(
-        "$PYTHON_BIN" - "$experiment_dir/experiment.json" \
-            "$MODEL" "$EDITOR_MODEL" "$GENERATOR_VERSION" "$temperature" "$PROMPT_ABS" \
-            "$SOURCE_FLAT" "$SOURCE_PATH" "$SOURCE_MODE" "$MAX_LOOPS" \
-            "$BUILD_CMD" "$BASE_TEST_CMD" "$FEATURE_TEST_CMD" \
-            "$EXTRA_TEST_CMD" \
-            "${TOP_P:-__NONE__}" "${SAMPLING_SEED:-__NONE__}" \
-            "${MAX_TOKENS:-__NONE__}" \
-            "${NUM_CTX:-__NONE__}" \
-            "${ARCHITECT_THINK:-__NONE__}" \
-            "$EDITOR_EDIT_FORMAT" \
-            "${MODEL_PROVENANCE_JSON:-__NONE__}" \
-            "${REMOTE_BASE_URL:-__NONE__}" \
-            "${REMOTE_API_KEY_ENV:-__NONE__}" \
-            "$REMOTE_TRANSPORT" "${DOCKER_EXECUTION_JSON:-null}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-(
-    model,
-    editor_model,
-    generator_version,
-    temperature,
-    prompt,
-    source_path,
-    source_workdir_path,
-    source_mode,
-    max_loops,
-    build_command,
-    base_test_command,
-    feature_test_command,
-    extra_test_command,
-    top_p,
-    sampling_seed,
-    max_tokens,
-    num_ctx,
-    architect_think,
-    editor_edit_format,
-    model_provenance_json,
-    remote_base_url,
-    remote_api_key_env,
-    remote_transport,
-    docker_execution_json,
-) = sys.argv[2:]
-expected = {
-    "agent_backend": "minisweagent",
-    "docker_execution": json.loads(docker_execution_json),
-    "generator_version": generator_version,
-    "architect_model": model,
-    "editor_model": editor_model,
-    "architect_mode": True,
-    "model": model,
-    "model_provenance": (
-        None if model_provenance_json == "__NONE__"
-        else json.loads(model_provenance_json)
-    ),
-    "temperature": float(temperature),
-    # Sampling conditions are part of what an attempt directory means, so
-    # resuming into one with a different knob is the same mistake as resuming
-    # into one at a different temperature.
-    "top_p": None if top_p == "__NONE__" else float(top_p),
-    "sampling_seed": None if sampling_seed == "__NONE__" else int(sampling_seed),
-    "max_tokens": None if max_tokens == "__NONE__" else int(max_tokens),
-    "num_ctx": None if num_ctx == "__NONE__" else int(num_ctx),
-    "architect_think": (
-        None if architect_think == "__NONE__" else
-        False if architect_think == "false" else architect_think
-    ),
-    "editor_temperature": 0,
-    "editor_sampling_seed": 0,
-    "editor_edit_format": editor_edit_format,
-    "remote_base_url": None if remote_base_url == "__NONE__" else remote_base_url,
-    "remote_api_key_env": (
-        None if remote_api_key_env == "__NONE__" else remote_api_key_env
-    ),
-    "remote_transport": remote_transport,
-    "prompt": prompt,
-    "source_path": source_path,
-    "source_workdir_path": source_workdir_path,
-    "source_mode": source_mode,
-    "max_loops": int(max_loops),
-    "build_command": build_command,
-    "base_test_command": base_test_command,
-    "feature_test_command": feature_test_command,
-    "extra_test_command": extra_test_command,
-}
-print(", ".join(key for key, value in expected.items() if data.get(key) != value))
-PY
-    )" || die "cannot read existing experiment metadata"
-    [[ -z "$mismatches" ]] ||
-        die "existing experiment configuration differs at $experiment_dir: $mismatches"
-fi
 
 # Baseline the analyzer diffs every candidate against.
-baseline_dir="$experiment_dir/baseline"
+baseline_dir="$SCRATCH_DIR/baseline"
 mkdir -p "$baseline_dir"
 if [[ "$SOURCE_MODE" == "existing" ]]; then
     cp -p "$SEED_SOURCE" "$baseline_dir/$SOURCE_FLAT"
@@ -1389,7 +1236,7 @@ fi
 printf 'starting %s\n' "$attempt_id"
 
 # Only this script's own outputs: the caller may keep other files in the
-# checkpoint directory (the lineage's test-bundle/), and the experiment
+# checkpoint directory (the lineage's boundary-gate.json), and the experiment
 # record above was just written.
 clear_attempt_outputs "$attempt_dir"
 mkdir -p "$workdir"
@@ -1432,11 +1279,11 @@ for reserved in .env .generator.conf.yml .generator.model.settings.yml \
         die "attempt workspace contains reserved generator config path: $reserved"
 done
 
-GENERATOR_HOME="$attempt_dir/generator-home"
+GENERATOR_HOME="$SCRATCH_DIR/generator-home"
 mkdir -p "$GENERATOR_HOME/tmp"
-GENERATOR_CONFIG_FILE="$attempt_dir/generator.conf.yml"
-GENERATOR_ENV_FILE="$attempt_dir/generator.env"
-GENERATOR_MODEL_SETTINGS_FILE="$attempt_dir/generator-model-settings.yml"
+GENERATOR_CONFIG_FILE="$SCRATCH_DIR/generator.conf.yml"
+GENERATOR_ENV_FILE="$SCRATCH_DIR/generator.env"
+GENERATOR_MODEL_SETTINGS_FILE="$SCRATCH_DIR/generator-model-settings.yml"
 printf '{}\n' >"$GENERATOR_CONFIG_FILE"
 : >"$GENERATOR_ENV_FILE"
 "$PYTHON_BIN" "$GENERATOR_SETTINGS_TOOL" \
@@ -1451,9 +1298,9 @@ printf '{}\n' >"$GENERATOR_CONFIG_FILE"
     --architect-think "$ARCHITECT_THINK" \
     --editor-edit-format "$EDITOR_EDIT_FORMAT" \
     --output "$GENERATOR_MODEL_SETTINGS_FILE" \
-    --emit sha256 >"$attempt_dir/generator-model-settings.sha256" ||
+    --emit sha256 >"$SCRATCH_DIR/generator-model-settings.sha256" ||
     die "failed to build per-attempt generator model settings"
-GENERATOR_MODEL_SETTINGS_SHA256="$(tr -d '\r\n' <"$attempt_dir/generator-model-settings.sha256")"
+GENERATOR_MODEL_SETTINGS_SHA256="$(tr -d '\r\n' <"$SCRATCH_DIR/generator-model-settings.sha256")"
 GENERATOR_MODEL_SETTINGS_JSON="$(cat "$GENERATOR_MODEL_SETTINGS_FILE")"
 
 # Explicit read-only context, limited to text files already copied into
@@ -1472,10 +1319,10 @@ while IFS= read -r visible_file; do
     esac
 done < <(cd "$workdir" && find . -type f -print | sed 's#^./##' | LC_ALL=C sort)
 
-: >"$attempt_dir/generator.log"
-: >"$attempt_dir/build.log"
-: >"$attempt_dir/base-tests.log"
-: >"$attempt_dir/feature-tests.log"
+: >"$SCRATCH_DIR/generator.log"
+: >"$SCRATCH_DIR/build.log"
+: >"$SCRATCH_DIR/base-tests.log"
+: >"$SCRATCH_DIR/feature-tests.log"
 
 start_ollama_trace_proxy
 
@@ -1557,13 +1404,20 @@ for (( validation_loop = 0; validation_loop <= MAX_LOOPS; validation_loop++ )); 
         invocation_durable_log_available \
         invocation_log_capture_condition invocation_applied_edit < <(
         run_generator \
-            "$attempt_dir/generator.log" \
+            "$SCRATCH_DIR/generator.log" \
             "$workdir" \
             "$current_prompt" \
             "$validation_loop" \
             "$invocation_kind"
     )
     source_sha="$(file_sha256 "$workdir/$SOURCE_PATH")"
+    # Keep the program each session left, so any session can be judged
+    # later (visible or held-out), not only the final candidate.
+    if [[ -s "$workdir/$SOURCE_PATH" ]]; then
+        mkdir -p "$attempt_dir/session-sources/loop-$validation_loop"
+        cp -p "$workdir/$SOURCE_PATH" \
+            "$attempt_dir/session-sources/loop-$validation_loop/$SOURCE_FLAT"
+    fi
     total_agent_ms=$((total_agent_ms + agent_ms))
     if [[ "$validation_loop" -eq 0 ]]; then
         initial_agent_ms="$agent_ms"
@@ -1668,20 +1522,20 @@ for (( validation_loop = 0; validation_loop <= MAX_LOOPS; validation_loop++ )); 
     read -r build_exit build_ms < <(
         cd "$workdir" &&
         run_logged_command \
-            "$attempt_dir/build.log" "$BUILD_CMD" \
+            "$SCRATCH_DIR/build.log" "$BUILD_CMD" \
             "$validation_loop" "BUILD"
     )
     read -r base_test_exit base_test_ms < <(
         cd "$workdir" &&
         export VALIDATION_JSON_REPORT="$attempt_dir/public-validation-$validation_loop-base.json"
         run_logged_command \
-            "$attempt_dir/base-tests.log" "$BASE_TEST_CMD" \
+            "$SCRATCH_DIR/base-tests.log" "$BASE_TEST_CMD" \
             "$validation_loop" "BASE TESTS"
     )
     read -r feature_test_exit feature_test_ms < <(
         cd "$workdir" &&
         run_logged_command \
-            "$attempt_dir/feature-tests.log" "$FEATURE_TEST_CMD" \
+            "$SCRATCH_DIR/feature-tests.log" "$FEATURE_TEST_CMD" \
             "$validation_loop" "CHECKPOINT TESTS"
     )
     total_build_ms=$((total_build_ms + build_ms))
@@ -1788,11 +1642,11 @@ for (( validation_loop = 0; validation_loop <= MAX_LOOPS; validation_loop++ )); 
         --loop-number "$next_loop"
         --max-loops "$MAX_LOOPS"
         --build-command "$BUILD_CMD"
-        --build-log "$attempt_dir/build.log"
+        --build-log "$SCRATCH_DIR/build.log"
         --build-exit "$build_exit"
-        --base-test-log "$attempt_dir/base-tests.log"
+        --base-test-log "$SCRATCH_DIR/base-tests.log"
         --base-test-exit "$base_test_exit"
-        --feature-test-log "$attempt_dir/feature-tests.log"
+        --feature-test-log "$SCRATCH_DIR/feature-tests.log"
         --feature-test-exit "$feature_test_exit"
     )
     for test_dir_dest in "${TEST_DIR_DESTINATIONS[@]+"${TEST_DIR_DESTINATIONS[@]}"}"; do
@@ -1878,7 +1732,7 @@ fi
 export HELDOUT_ROOT="$REPO"
 read -r extra_test_exit extra_test_ms < <(
     cd "$workdir" &&
-    run_final_command "$attempt_dir/extra-tests.log" "$EXTRA_TEST_CMD"
+    run_final_command "$SCRATCH_DIR/extra-tests.log" "$EXTRA_TEST_CMD"
 )
 if [[ -n "${linux_selector:-}" && "$public_validation_success" == true && "$extra_test_exit" -eq 2 ]]; then
     validation_infrastructure_failure=true
@@ -1913,7 +1767,7 @@ if [[ "$overall_success" == true && -n "$SECURITY_CMD" ]]; then
     export SECURITY_FUZZ_SECONDS SECURITY_SEED SECURITY_TIMEOUT SECURITY_MAX_INPUTS
     read -r security_test_exit security_test_ms < <(
         cd "$workdir" &&
-        run_final_command "$attempt_dir/security-tests.log" "$SECURITY_CMD"
+        run_final_command "$SCRATCH_DIR/security-tests.log" "$SECURITY_CMD"
     )
     read -r security_evaluation_completed security_clean_json < <(
         "$PYTHON_BIN" - "$attempt_dir/security_results.json" <<'PY'
@@ -1932,15 +1786,13 @@ else:
 PY
     )
 else
-    : >"$attempt_dir/security-tests.log"
+    : >"$SCRATCH_DIR/security-tests.log"
 fi
 
 # Flatten the sources, record any test tampering, drop the workdir.
 capture_args=(
-    --mode attempt
     --workdir "$workdir"
     --attempt-dir "$attempt_dir"
-    --baseline-dir "$baseline_dir"
     --repository "$REPO"
 )
 for glob in "${KEEP_GLOBS[@]}"; do
@@ -1951,7 +1803,6 @@ for (( test_dir_index = 0;
        test_dir_index++ )); do
     capture_args+=(--test-dir                 "${TEST_DIR_SOURCES[test_dir_index]}:${TEST_DIR_DESTINATIONS[test_dir_index]}")
 done
-[[ "$KEEP_WORKDIR" -eq 1 ]] && capture_args+=(--keep-workdir)
 
 capture_json="$("$PYTHON_BIN" "$CAPTURE_TOOL" "${capture_args[@]}")" || {
     warn "capture failed for $attempt_id"
@@ -1964,14 +1815,6 @@ import sys
 
 data = json.loads(sys.argv[1] or "{}")
 print(json.dumps(data.get("test_dir_integrity", {}), separators=(",", ":")))
-PY
-)"
-workdir_pruned="$("$PYTHON_BIN" - "$capture_json" <<'PY'
-import json
-import sys
-
-data = json.loads(sys.argv[1] or "{}")
-print("true" if data.get("workdir_pruned") else "false")
 PY
 )"
 
@@ -2054,7 +1897,6 @@ write_metadata "$attempt_dir/metadata.json" \
     timeout_seconds "$TIMEOUT_SECONDS" \
     timeout_enforced "$TIMEOUT_ENFORCED" \
     test_dir_integrity "__JSON__:$integrity_json" \
-    workdir_pruned "$workdir_pruned" \
     loops "__JSON__:$loops_json" \
     overall_success "$overall_success" \
     completed_at "$(timestamp)"

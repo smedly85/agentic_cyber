@@ -74,7 +74,7 @@ def test_case_container_tmp_is_root_owned_and_oracles_are_masked(case_command):
 def test_other_containers_keep_their_shape(monkeypatch):
     monkeypatch.setattr(db, "settings", lambda: {"platform": "linux/amd64", "oracle_image": "o",
                                                  "compiler_image": "c"})
-    for action in ("judge", "compile", "contract"):
+    for action in ("judge", "compile"):
         args = db.command(action, "n")
         assert values(args, "--user") == ["1000:1000"]
         assert not values(args, "--cap-add")

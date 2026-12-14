@@ -159,16 +159,10 @@ def main(argv: list[str] | None = None) -> int:
         from docker_benchmark import judge, InfrastructureError
         try:
             contract = hidden_runner_config(bundled_config(args.workdir, args.test_dir), args.candidate)
-            # The hidden contract tests (C lineage manifests that declare
-            # contracts) build the candidate's source from this workdir; their
-            # results go to the report and a counts line only.
-            from linux_utilities_catalog import manifest_path
-            source = json.loads(manifest_path(args.repo.resolve(), args.utility).read_text())["source_path"]
             return judge(args.utility, (args.workdir / args.candidate).resolve(),
                          contract["implemented"], hidden=True,
                          report_path=args.json_report or (Path(os.environ["HELDOUT_JSON_REPORT"])
-                             if os.environ.get("HELDOUT_JSON_REPORT") else None),
-                         contract_source=(args.workdir / source).resolve())["status"]
+                             if os.environ.get("HELDOUT_JSON_REPORT") else None))["status"]
         except (InfrastructureError, OSError, ValueError) as error:
             print("heldout_judge: infrastructure failure: " + str(error), file=sys.stderr)
             return HELDOUT_INFRASTRUCTURE_EXIT

@@ -1,25 +1,29 @@
-# Task: Create py_mkdir — checkpoint 000
+# mkdir — checkpoint 000 (base)
 
-There is intentionally no starter implementation. Generate the program from scratch.
+Write the program from scratch in `src/py_mkdir/py_mkdir.py`; it is the only file kept. The executable is `build/py_mkdir.py`. The tests run with `bash tests/py-mkdir-test-suite/judge_candidate.sh build/py_mkdir.py`.
 
-Modify only `src/py_mkdir/py_mkdir.py`; executable: `build/py_mkdir.py`.
+## Behaviour
 
-Accept one or more directory operands. Create each named final directory; a missing leading directory, existing entries (including directories), permission failures and incompatible path components are errors. Do not read stdin. Successful creation uses 0777 masked by the process umask. Exercise umasks 0000, 0022 and 0077. Process operands in order and continue after per-operand errors. Exit 0 only if all operands succeed, otherwise 1; stdout is empty, successful stderr is empty, and failures produce diagnostics identifying the operand. Diagnostics follow GNU 9.11 wording where the visible corpus asserts exact text, with program name `mkdir`.
+- Each operand names one directory to create. Parse the whole argument list first: a missing operand or an unknown option anywhere (also after operands) is a usage error and nothing is created. Options may appear anywhere before `--`; after `--` every argument is an operand. `-` is an ordinary name. Names are arbitrary bytes.
+- Create the operands in order. A new directory gets mode 0777 masked by the process umask (tests use many umasks); a set-group-ID bit inherited from the parent stays, set-user-ID and sticky bits are not inherited. A failing operand (it already exists as anything, including a directory, a symlink, a FIFO or a socket; a parent is missing, not a directory, not writable or not searchable; the name is empty or too long) is diagnosed, makes the exit status 1, and later operands are still created.
+- Success: status 0, empty stdout and stderr. Never write to stdout. A closed or full stdout or stderr does not change the exit status of a run that succeeds, and a run that fails still exits 1.
 
-Accept `--` as the option terminator; subsequent arguments, including dash-prefixed names, are literal operands. Bare `-` is an operand. Parse the whole argument list before creating anything: an unknown option anywhere, including after operands, and a missing operand produce stderr and status 1. No options other than `--` are supported. Paths are byte strings, not necessarily UTF-8. Directory symlinks in leading path components are traversed; do not replace symlinks or nondirectories. Permission, allocation and I/O failures must be diagnosed without crashing. Ownership, ACLs, extended attributes, security labels and concurrent filesystem mutation are excluded.
+## Diagnostics
 
-## Implementation and validation
+Every diagnostic is one line on stderr, prefixed `mkdir: `. Operands are shown in single quotes using GNU's C-locale quoting: printable ASCII as is (including `"`), `'` as `\'`, `\` as `\\`, newline as `\n`, tab as `\t`, and every other byte (control bytes, bytes 0x80 and above) as a three-digit octal escape such as `\377`. `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these forms byte for byte:
 
-Use a standalone Python 3.12.8 program with a Python 3 shebang and main entry point, standard library only. Choose the internal architecture and algorithms independently. Do not copy implementations or delegate functionality through external utilities, subprocesses, shells, os.system, popen, exec/spawn or ctypes. Do not add flags or functionality beyond this checkpoint. Preserve arbitrary pathname and file bytes and handle ordinary errors without uncaught tracebacks. The controller verifies nonempty source and compiles it in memory without executing it; execution uses the pinned Python interpreter inside the isolated Linux case container, not a host launcher.
+    mkdir: cannot create directory '%s': %m
+    mkdir: missing operand
+    mkdir: unrecognized option '%s'
+    mkdir: invalid option -- '%s'
+    Try 'mkdir --help' for more information.
 
-The controller builds inside Linux Docker with:
+The last line follows every usage error. Usage errors exit with status 1.
 
-    python3 "$HELDOUT_ROOT/src/harness/docker_benchmark.py" build --utility py-mkdir
+## Options
 
-The visible checkpoint bundle is `tests/py-mkdir-test-suite`. Read only its supplied contents. The controller invokes, inside Linux Docker:
+None. Reject every option with a usage error.
 
-    bash tests/py-mkdir-test-suite/judge_candidate.sh build/py_mkdir.py 
+## Language
 
-All visible tests are cumulative. Do not modify, replace, weaken, disable or delete tests, prompts or controller files. Do not perform an autonomous repair loop; the controller owns compilation and validation. Hidden evaluation is separate, never available to you and never supplied as repair feedback. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented and unresolved constraints. Claim only validation actually performed by the controller.
+One Python program using only the standard library. The controller checks that `src/py_mkdir/py_mkdir.py` compiles and runs it with Python 3.12.8 as `build/py_mkdir.py`.

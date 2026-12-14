@@ -36,7 +36,7 @@ from src.cache import code_hash, digest, llm_settings, step_cache, tree_hash
 from src.config import redacted
 from src.model import CallGraph, CGFunction, StopReason
 from src.project import Project, copy_tree, discover, make_working_copy
-from src.output import lean
+from src.output import scratch
 from src.sandbox import docker, llm_gateway, steps
 
 
@@ -51,6 +51,21 @@ def log(message: str) -> None:
 def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, sort_keys=False, default=str) + "\n")
+
+
+def write_record(fdir: Path, record: dict[str, Any]) -> None:
+    """record.json without spliced_project, which points into the run's scratch folder."""
+    write_json(fdir / "record.json", {k: v for k, v in record.items() if k != "spliced_project"})
+
+
+CONVERSATION_FILES = ("task.md", "plan.md", "agents.jsonl")
+
+
+def keep_conversation(session_out: Path, attempt_dir: Path) -> None:
+    """Copy what the model was told and said (task, plan, trajectories) into the run dir."""
+    for path in sorted(session_out.glob("trajectory-*.json")) + [session_out / n for n in CONVERSATION_FILES]:
+        if path.is_file():
+            shutil.copyfile(path, attempt_dir / path.name)
 
 
 def infer_language(input_path: Path) -> str:
@@ -118,10 +133,14 @@ class DepthRun:
         self.mock_outputs = mock_outputs  # tests only: {function_key: [ {role: [outputs]} per loop ]}
         self.cache = step_cache(config)
         self.gateway: dict[str, str] | None = None  # {"network", "url"} of this run's LLM gateway
+        self.scratch: Path | None = None  # working files; set by run_depth, removed after the run
 
     # ------------------------------------------------------------------ setup
     def prepare(self, dry_run: bool = False) -> None:
         cfg = self.config
+        if self.scratch is None:  # run_depth normally provides (and removes) it
+            import tempfile
+            self.scratch = Path(tempfile.mkdtemp(prefix="depth-", dir=docker.temp_base()))
         dcfg = cfg["depth"]
         if not dcfg["input"]:
             raise SystemExit("pipeline: depth.input is not set")
@@ -149,12 +168,12 @@ class DepthRun:
                 continue
         else:
             raise SystemExit(f"pipeline: cannot create a run directory under {out_root}")
-        self.original = make_working_copy(self.input, self.run_dir / "original")
+        self.original = make_working_copy(self.input, self.scratch / "original")
         self.project = discover(self.original, language)
         self.context = build_context(self.project, cfg)
         self.image = cfg["docker"][f"{language}_image"]
         self.image_id = docker.resolve_image(self.image, bool(cfg["docker"].get("auto_build", False)), dry_run=dry_run,
-                                             log_path=self.run_dir / "pipeline" / f"docker-build-{self.image.split(':')[0]}.log")
+                                             log_path=self.scratch / f"docker-build-{self.image.split(':')[0]}.log")
         self.visible = self._suite_path("visible_suite")
         self.hidden = self._suite_path("hidden_suite")
         self.original_hash = tree_hash(self.original)
@@ -239,7 +258,7 @@ class DepthRun:
     def callgraph(self):
         lang = self.project.language
         ref = self.config["callgraph"][f"{lang}_backend"]
-        keep = self.run_dir / "callgraph"
+        keep = self.scratch / "callgraph"
         parts = {
             "backend": ref,
             "options": self.config["callgraph"].get("options", {}),
@@ -288,7 +307,7 @@ class DepthRun:
             target = self.locate(base, self.key_for(fn))
         except steps.StepError as exc:
             record.update(stop_reason="locate_failed", error=str(exc))
-            write_json(fdir / "record.json", record)
+            write_record(fdir, record)
             log(f"    skipped: cannot locate ({exc})")
             return record
         write_json(fdir / "target.json", target)
@@ -310,6 +329,8 @@ class DepthRun:
         mock = (self.mock_outputs or {}).get(self.key_for(fn))
         for loop in range(cfg["retry"]["max_loops"] + 1):
             adir = fdir / f"attempt-{loop}"
+            adir.mkdir()
+            work_dir = self.scratch / "functions" / fdir.name / f"attempt-{loop}"
             request = {
                 "image": self.image,
                 "project": base,
@@ -319,7 +340,7 @@ class DepthRun:
                 "start_text": start_text,
                 "prompt_vars": prompt_vars,
                 "repair": repair,
-                "session_dir": adir,
+                "session_dir": work_dir / "session",
                 "mock_outputs": mock[loop] if mock and loop < len(mock) else ({} if mock is not None else None),
                 "llm_cache": llm_settings(cfg, ["depth", self.original_hash, self.key_for(fn), loop, cfg["agent"]["topology"], tag]),
                 "cache_dir": self.cache.root,
@@ -327,6 +348,7 @@ class DepthRun:
             }
             log(f"    [{index}] attempt {loop}: agent session ({cfg['agent']['topology']})")
             session = generator.run_session(request)
+            keep_conversation(work_dir / "session" / "out", adir)
             final = session["final_text"]
             (adir / "candidate.txt").write_text(final)
             attempt: dict[str, Any] = {"loop": loop, "session": _session_summary(session["agents"]), "timed_out": session["timed_out"]}
@@ -343,7 +365,7 @@ class DepthRun:
             if _normalized_code(final) == _normalized_code(target["original_text"]):
                 verification = {"ok": False, "stage": "unchanged", "summary": "UNCHANGED: the function is identical to the original; it must be re-implemented differently."}
             else:
-                verification = self.evaluate(base, self.visible, target, final, emit_dir=adir / "spliced")
+                verification = self.evaluate(base, self.visible, target, final, emit_dir=work_dir / "spliced")
             write_json(adir / "verification.json", verification)
             if verification.get("stage") == "infrastructure":
                 # The verification container failed, not the candidate: stop rather than
@@ -356,7 +378,7 @@ class DepthRun:
             record["attempts"].append(attempt)
             if verification.get("ok"):
                 stop = StopReason.SUCCESS
-                spliced = adir / "spliced" / "project"
+                spliced = work_dir / "spliced" / "project"
                 hidden = self.evaluate(spliced, self.hidden)
                 write_json(adir / "hidden.json", hidden)
                 record.update(
@@ -364,7 +386,7 @@ class DepthRun:
                     accepted_loop=loop,
                     target=target,
                     candidate_file=str((adir / "candidate.txt").relative_to(self.run_dir)),
-                    spliced_project=str(spliced.relative_to(self.run_dir)),
+                    spliced_project=str(spliced),
                     hidden={"ok": hidden.get("ok"), "passed": hidden.get("tests", {}).get("passed"), "failed": hidden.get("tests", {}).get("failed")},
                     additions=verification.get("additions"),
                 )
@@ -389,7 +411,7 @@ class DepthRun:
         }
         if not record["accepted"]:
             log(f"    [{index}] not diversified ({stop.value}); original kept")
-        write_json(fdir / "record.json", record)
+        write_record(fdir, record)
         record["dir"] = str(fdir.relative_to(self.run_dir))
         return record
 
@@ -398,24 +420,26 @@ class DepthRun:
         """Re-verify an accepted candidate (made against an older snapshot) in `work`."""
         fdir = self.run_dir / record["dir"]
         mdir = fdir / "merge"
+        mdir.mkdir(exist_ok=True)
+        mwork = self.scratch / "functions" / fdir.name / "merge"
         text = (self.run_dir / record["candidate_file"]).read_text()
         try:
             target = self.locate(work, record["target"]["key"])
         except steps.StepError as exc:
             record["merge"] = {"ok": False, "stage": "locate", "summary": str(exc)}
             return False
-        verification = self.evaluate(work, self.visible, target, text, emit_dir=mdir)
+        verification = self.evaluate(work, self.visible, target, text, emit_dir=mwork)
         write_json(mdir / "verification.json", verification)
         if not verification.get("ok"):
             record["merge"] = {"ok": False, "stage": verification.get("stage"), "summary": verification.get("summary")}
             log(f"    [{index}] merge into the current program failed at {verification.get('stage')}")
             return False
-        hidden = self.evaluate(mdir / "project", self.hidden)
+        hidden = self.evaluate(mwork / "project", self.hidden)
         write_json(mdir / "hidden.json", hidden)
         record["merge"] = {"ok": True}
-        record["spliced_project"] = str((mdir / "project").relative_to(self.run_dir))
+        record["spliced_project"] = str(mwork / "project")
         record["hidden"] = {"ok": hidden.get("ok"), "passed": hidden.get("tests", {}).get("passed"), "failed": hidden.get("tests", {}).get("failed")}
-        write_json(fdir / "record.json", record)
+        write_record(fdir, record)
         return True
 
     # ------------------------------------------------------------------ main
@@ -429,7 +453,7 @@ class DepthRun:
         if dry_run:
             log("dry run: stopping after selection")
             return 0
-        trace_dir = self.run_dir / "pipeline" / "llm-trace"
+        trace_dir = self.scratch / "llm-trace"
         with llm_gateway.gateway_for_run(self.config, trace_dir, mock=self.mock_outputs is not None) as gateway:
             self.gateway = gateway.for_agents() if gateway else None
             try:
@@ -451,11 +475,11 @@ class DepthRun:
                 for i, future in futures.items():
                     record = future.result()
                     if record["accepted"]:
-                        copy_tree(self.run_dir / record["spliced_project"], self.run_dir / "variants" / Path(record["dir"]).name)
+                        copy_tree(Path(record["spliced_project"]), self.run_dir / "variants" / Path(record["dir"]).name)
                     records[i] = record
                 work = None
             else:
-                work = copy_tree(self.original, self.run_dir / "work")
+                work = copy_tree(self.original, self.scratch / "work")
                 for w in range(0, total, parallel):
                     wave = indexed[w:w + parallel]
                     if parallel > 1:
@@ -467,15 +491,15 @@ class DepthRun:
                         record = results[i]
                         if record["accepted"]:
                             if not merged_any or self.merge(record, work, i):
-                                copy_tree(self.run_dir / record["spliced_project"], work)
+                                copy_tree(Path(record["spliced_project"]), work)
                                 merged_any = True
                             else:
                                 failed = record
                                 record = self.diversify(fn, i, total, work, tag="rebase")
                                 record["rebased_from"] = {"dir": failed["dir"], "merge": failed.get("merge")}
-                                write_json(self.run_dir / record["dir"] / "record.json", record)
+                                write_record(self.run_dir / record["dir"], record)
                                 if record["accepted"]:
-                                    copy_tree(self.run_dir / record["spliced_project"], work)
+                                    copy_tree(Path(record["spliced_project"]), work)
                         records[i] = record
 
         ordered = [records[i] for i in sorted(records)]
@@ -534,13 +558,13 @@ def print_selection(graph, selection: list[CGFunction]) -> None:
 
 
 def run_depth(config: dict[str, Any], dry_run: bool = False) -> int:
-    run = DepthRun(config)
-    try:
-        status = run.run(dry_run=dry_run)
-    except docker.DockerError as exc:
-        print(f"pipeline: {exc}", file=sys.stderr)
-        return 2
-    # Only a finished, non-dry run is pruned (the gateway is already stopped here).
-    if status == 0 and not dry_run and config.get("output", {}).get("keep") == "lean":
-        lean.report(run.run_dir, lean.prune_depth_output(run.run_dir))
-    return status
+    # Working copies, spliced projects, agent sessions and traces live in a
+    # scratch folder removed when the run ends; the run dir gets only what is kept.
+    with scratch.run_scratch("depth", config["docker"].get("gateway_image", "agent-base:latest")) as work:
+        run = DepthRun(config)
+        run.scratch = work
+        try:
+            return run.run(dry_run=dry_run)
+        except docker.DockerError as exc:
+            print(f"pipeline: {exc}", file=sys.stderr)
+            return 2

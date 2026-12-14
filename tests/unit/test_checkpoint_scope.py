@@ -171,7 +171,7 @@ def test_rule_is_enforced_on_a_new_leaking_case(tmp_path):
     root = tmp_path / "repo"
     harness = root / "coreutils/mkdir/testcases/harness"
     shutil.copytree(REPO / "coreutils/mkdir/testcases/harness", harness,
-                    ignore=shutil.ignore_patterns("unit", "contract", "__pycache__"))
+                    ignore=shutil.ignore_patterns("unit", "__pycache__"))
     public = cs.load_corpus(public_corpus_path(REPO, "c-mkdir"))
     hidden = cs.load_corpus(heldout_corpus_path(REPO, "c-mkdir"))
     template = next(c for c in public if c["name"] == "err-eexist")

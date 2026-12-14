@@ -345,100 +345,6 @@ def check_compiler_result(result):
                            (result.returncode, result.stderr.decode(errors='replace')))
 
 
-def contract_tests(request):
-    """Build one candidate source with the selected contract tests and run them.
-
-    Runs in the pinned compiler image as a normal user (the tests need one).
-    Everything arrives in the request (src/harness/contract_tests.py
-    judge_request): the harness text, the selected test sources of ONE set,
-    the selection and the build recipe; nothing is read from a repository.
-    Results use the harness's own summariser (contract_results.py).
-    """
-    if os.geteuid() == 0:
-        raise RuntimeError('contract tests must run as a normal user')
-    if subprocess.check_output([request['compiler'], '-dumpfullversion'], text=True).strip() != '12.2.0':
-        raise RuntimeError('C compiler version mismatch')
-    root = Path(tempfile.mkdtemp(prefix='contract-'))
-    harness, tests, build, run_dir = root / 'h', root / 't', root / 'b', root / 'run'
-    for path in (harness, tests, build, run_dir):
-        path.mkdir()
-    for name, text in request['harness'].items():
-        if '/' in name or name.startswith('.'):
-            raise ValueError('unexpected harness member')
-        (harness / name).write_text(text)
-    for name, text in request['tests'].items():
-        if '/' in name or not name.endswith('.c'):
-            raise ValueError('unexpected test member')
-        (tests / name).write_text(text)
-    source = root / 'c_mkdir.c'
-    source.write_bytes(base64.b64decode(request['candidate']))
-    set_name = request['set']
-    selection_file = build / 'selection.txt'
-    selection_file.write_text(''.join(
-        ' '.join([set_name, file, *names]) + '\n' for file, names in request['selection']))
-    jsonl, report = build / 'results.jsonl', build / 'results.json'
-    cc = request['compiler']
-    wraps = ['-Wl,--wrap=' + w for w in request['wraps']]
-    log = []
-
-    def compile_step(argv):
-        result = subprocess.run(argv, capture_output=True, timeout=300, cwd=str(build))
-        check_compiler_result(result)
-        text = result.stderr.decode(errors='replace')
-        if text:
-            log.append(text)
-        return result.returncode == 0
-
-    def summarise(extra):
-        subprocess.run([sys.executable, '-I', str(harness / 'contract_results.py'),
-                        '--jsonl', str(jsonl), '--out', str(report), '--target', 'candidate',
-                        '--checkpoint', request['checkpoint'], '--set', set_name,
-                        '--selection', str(selection_file), *extra],
-                       capture_output=True, timeout=120)
-        return json.loads(report.read_text())
-
-    ok = compile_step([cc, *request['wrap_cflags'], '-I', str(harness), '-c',
-                       str(harness / 'contract_wrap.c'), '-o', 'contract_wrap.o'])
-    if not ok:
-        raise RuntimeError('contract harness does not compile: ' + ''.join(log)[-1500:])
-    # contract.h is the checkpoint's own header (no later contract declared);
-    # the selected tests arrive pruned to the checkpoint and use the same one.
-    if not compile_step([cc, *request['candidate_cflags'], '-Dmain=mkdir_main',
-                         '-include', str(harness / 'contract.h'), '-c', str(source),
-                         '-o', 'candidate.o']):
-        failed = build / 'build.log'
-        failed.write_text(''.join(log).replace(str(root) + '/', ''))
-        return summarise(['--build-failed', str(failed)])
-    link_failures = {}
-    for file, names in request['selection']:
-        binary = build / file[:-2]
-        before = len(log)
-        if not compile_step([cc, *request['test_cflags'], '-I', str(harness),
-                             '-o', str(binary), str(tests / file), 'candidate.o',
-                             'contract_wrap.o', *wraps]):
-            link_failures[file] = ''.join(log[before:]).replace(str(root) + '/', '')[-4000:]
-            continue
-        env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': str(run_dir), 'TMPDIR': '/tmp',
-               'CONTRACT_RESULTS': str(jsonl), 'CONTRACT_SET': set_name}
-        try:
-            subprocess.run([str(binary), *names], cwd=str(run_dir), env=env,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=600, start_new_session=True)
-        except subprocess.TimeoutExpired:
-            pass  # unreported tests become not_run
-    results = summarise([])
-    for test in results['tests']:
-        if test['file'] in link_failures and test['status'] == 'not_run':
-            test['status'] = 'build_failed'
-            test['message'] = link_failures[test['file']][-1500:]
-    counts = {}
-    for test in results['tests']:
-        counts[test['status']] = counts.get(test['status'], 0) + 1
-    results['counts'] = counts
-    results['ok'] = all(t['status'] in ('pass', 'skip') for t in results['tests'])
-    return results
-
-
 def main():
     if (platform.system() != 'Linux' or os.uname().sysname != 'Linux'
             or not Path('/.dockerenv').is_file()):
@@ -509,9 +415,6 @@ def main():
             check_compiler_result(result)
             print(json.dumps({'status': result.returncode, 'stderr': result.stderr.decode(errors='replace'),
                               'binary': base64.b64encode(binary.read_bytes()).decode() if result.returncode == 0 else None}))
-        return
-    if action == 'contract':
-        print(json.dumps({'results': contract_tests(request)}))
         return
     if action == 'case':
         if os.geteuid() != 0:

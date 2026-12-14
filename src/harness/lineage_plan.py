@@ -7,18 +7,15 @@ cumulative flag list -- lives in the controller. Everything the controller needs
 per stage comes back either as JSON (`--emit plan`, stored for provenance) or as
 a tab-separated table the shell reads line by line (`--emit stages`).
 
-The plan also carries a configuration fingerprint. A resumed lineage run must
-not silently mix stage configurations, and comparing one hash is both cheaper
-and harder to get wrong than comparing a dozen fields: the fingerprint covers
+The plan also carries a configuration fingerprint, recorded in `lineages.json`
+and each `lineage.json` as provenance (nothing refuses a run because of it). It covers
 the resolved manifest, the *contents* of every checkpoint prompt, the contents
 of the judge script, each checkpoint's cumulative implemented flags, each
 checkpoint's visible test bundle, the generator/model-pair/repair settings the stages run
 under, the editor edit format, the whole sampling configuration (temperature,
 architect_think, top_p, sampling_seed, max_tokens, num_ctx), explicit model-definition
 provenance, and the shared automation notice that is expanded into every
-prompt. The number of lineages is deliberately excluded, so extending an
-existing run from 10 lineages to 15 is allowed while editing a prompt, changing
-a sampling knob or rewording the notice is not.
+prompt. The number of lineages is excluded.
 
 Each checkpoint additionally resolves the fingerprint of the test bundle the
 agent will be able to read there (`src/harness/stage_test_bundle.py`). That is the
@@ -329,8 +326,7 @@ def resolve_plan(
         # What the agent will actually be able to read at this checkpoint. The
         # bundle is derived from the suite, the allowlist and this checkpoint's
         # flags, so hashing it covers all three: regenerated goldens, an edited
-        # allowlist and a changed flag list each move the fingerprint, and a
-        # resume across any of them is refused rather than silently mixed.
+        # allowlist and a changed flag list each move the fingerprint.
         entry["test_bundle_fingerprint"] = stage_test_bundle.fingerprint(
             repo, test_dir, entry, utility
         )

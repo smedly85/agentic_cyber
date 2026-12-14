@@ -1,29 +1,34 @@
-# Task: Extend rust_mkdir — checkpoint 001
+# mkdir — checkpoint 001 (parents)
 
-Inherit only the previous validated implementation from this same lineage. Preserve all behavior established at earlier checkpoints.
+Extend your implementation in `src/rust_mkdir/rust_mkdir.rs` (it already exists); it is the only file kept, and everything earlier checkpoints required must keep passing. The executable is `build/rust_mkdir`. The tests run with `bash tests/rust-mkdir-test-suite/judge_candidate.sh build/rust_mkdir -p`.
 
-Modify only `src/rust_mkdir/rust_mkdir.rs`; executable: `build/rust_mkdir`.
+## Behaviour
 
-Accept one or more directory operands. Create each named final directory; missing parents, existing entries (including directories), permission failures and incompatible path components are errors. Do not read stdin. Successful creation uses 0777 masked by the process umask. Exercise umasks 0000, 0022 and 0077. Process operands in order and continue after per-operand errors. Exit 0 only if all operands succeed, otherwise 1; stdout is empty, successful stderr is empty, and failures produce diagnostics identifying the operand. Diagnostics follow GNU 9.11 wording where the visible corpus asserts exact text, with program name `mkdir`.
+- Each operand names one directory to create. Parse the whole argument list first: a missing operand or an unknown option anywhere (also after operands) is a usage error and nothing is created. Options may appear anywhere before `--` and short options may be combined (`-px` is `-p` then the invalid `-x`; `-/` is the invalid option `/`); after `--` every argument is an operand. `-` is an ordinary name. Names are arbitrary bytes.
+- Create the operands in order. A new directory gets mode 0777 masked by the process umask (tests use many umasks); a set-group-ID bit inherited from the parent stays, set-user-ID and sticky bits are not inherited. A failing operand (it already exists as anything, including a directory, a symlink, a FIFO or a socket; a parent is missing, not a directory, not writable or not searchable; the name is empty or too long) is diagnosed, makes the exit status 1, and later operands are still created.
+- Success: status 0, empty stdout and stderr. Never write to stdout. A closed or full stdout or stderr does not change the exit status of a run that succeeds, and a run that fails still exits 1.
 
-Accept `--` as the option terminator; subsequent arguments, including dash-prefixed names, are literal operands. Bare `-` is an operand. Parse supported options before mutation, including options following operands. Unknown options and missing operands produce stderr and status 1. No other options are supported. Paths are byte strings, not necessarily UTF-8. Directory symlinks in parent components are traversed; do not replace symlinks or nondirectories. Permission, allocation and I/O failures must be diagnosed without crashing. Ownership, ACLs, extended attributes, security labels and concurrent filesystem mutation are excluded.
+## Diagnostics
 
-## Cumulative checkpoint behavior
+Every diagnostic is one line on stderr, prefixed `mkdir: `. Operands are shown in single quotes using GNU's C-locale quoting: printable ASCII as is (including `"`), `'` as `\'`, `\` as `\\`, newline as `\n`, tab as `\t`, and every other byte (control bytes, bytes 0x80 and above) as a three-digit octal escape such as `\377`. `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these forms byte for byte:
 
-Add `-p` / `--parents`, idempotently. Create missing path components. Existing directories, including a symlink resolving to a directory, succeed without permission changes. Existing nondirectories still fail. New intermediate parents have permissions (0777 masked by umask) with owner write and search permission ensured, as GNU mkdir -p requires. New final directories use the normal umask-derived mode. Repeated slashes, trailing slashes and dot components must retain normal pathname semantics.
+    mkdir: cannot create directory '%s': %m
+    mkdir: cannot stat '%s': %m
+    mkdir: missing operand
+    mkdir: unrecognized option '%s'
+    mkdir: invalid option -- '%s'
+    Try 'mkdir --help' for more information.
 
-## Implementation and validation
+The last line follows every usage error. Usage errors exit with status 1.
 
-Use one standalone Rust 2021 source file, Rust 1.85.1 and the standard library only, with applicable POSIX filesystem behavior. Choose the internal architecture and algorithms independently. No unsafe blocks, Cargo dependencies, external utilities, subprocess delegation or copied implementations. Do not add flags or functionality beyond this checkpoint. Handle ordinary errors without panics; preserve arbitrary pathname and file bytes.
+## Options
 
-The controller builds inside Linux Docker with:
+- `-p`, `--parents` (repeatable): create missing leading directories too. An operand that already exists as a directory, or as a symlink to one, succeeds and is left unchanged; an existing non-directory still fails. A final name that cannot be checked (for example a symlink loop) is `cannot stat '%s': %m`. When a leading component fails (it is a file, or its parent is not writable or not searchable), report `cannot create directory 'P': %m` where `P` is the operand up to and including that component.
+  - New leading directories get 0777 masked by the umask, plus owner write and search (`u+wx`) so creation can continue; the final directory gets the normal umask mode. Set-group-ID inheritance applies at each level.
+  - Paths keep normal meaning: repeated slashes, trailing slashes, `.` and `..` components, symlinks to directories in leading components.
+  - It must work for paths much longer than `PATH_MAX` and for deep paths when only 16 file descriptors are available, and it must not change the working directory that later relative operands see (also when the working directory is unreadable).
+- Any other option is a usage error.
 
-    rustc --edition=2021 -C opt-level=2 -D warnings src/rust_mkdir/rust_mkdir.rs -o build/rust_mkdir
+## Language
 
-The visible checkpoint bundle is `tests/rust-mkdir-test-suite`. Read only its supplied contents. The controller invokes, inside Linux Docker:
-
-    bash tests/rust-mkdir-test-suite/judge_candidate.sh build/rust_mkdir -p
-
-All visible tests are cumulative. Do not modify, replace, weaken, disable or delete tests, prompts or controller files. Do not perform an autonomous repair loop; the controller owns compilation and validation. Hidden evaluation is separate, never available to you and never supplied as repair feedback. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented and unresolved constraints. Claim only validation actually performed by the controller.
+One Rust 2021 file using only the standard library (no Cargo dependencies). It is compiled with `rustc` 1.85.1, edition 2021, optimisation level 2, with warnings treated as errors, from `src/rust_mkdir/rust_mkdir.rs` to `build/rust_mkdir`.

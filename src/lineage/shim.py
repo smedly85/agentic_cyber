@@ -47,6 +47,7 @@ from src import __version__
 from src.agents.minisweagent import REPLAY_MODEL, agent_network, llm_cache_mounts
 from src.cache import digest
 from src.config import required_roles
+from src.output import scratch
 from src.sandbox import docker
 
 MSWEA_VERSION = "2.4.6"
@@ -121,7 +122,8 @@ def session_scope(config: dict[str, Any], workdir: Path, session_name: str,
                   sampling: dict[str, Any]) -> dict[str, Any] | None:
     """LLM cache settings for this session; the scope does not depend on the output dir.
 
-    workdir = <lineage root>/lineage-NNN/<checkpoint>/workdir
+    workdir = <lineage root>/lineage-NNN/<checkpoint>/workdir (the checkpoint's
+    place in the output; the real workdir lives in scratch)
 
     The sampling settings are part of the scope because sequence-matched cache
     entries are keyed by the scope alone (src/incontainer/llm_cache.py): a
@@ -189,16 +191,22 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
     message_path = Path(args.message_file)
     message = (message_path if message_path.is_absolute() else workdir / message_path).read_text()
 
-    sdir = next_session_dir(workdir.parent)
-    session_dir, out, work = sdir / "session", sdir / "out", sdir / "work"
+    # Kept files (task, plan, conversation) go to the checkpoint's agent/ folder
+    # in the output; everything the session works with stays next to the
+    # workdir in scratch and is removed when the session ends.
+    agent_root = Path(os.environ.get("LINEAGE_AGENT_DIR") or workdir.parent / "agent")
+    sdir = next_session_dir(agent_root.parent)
+    sdir.mkdir()
+    work_root = workdir.parent / "agent-work" / sdir.name
+    session_dir, out, work = work_root / "session", work_root / "out", work_root / "work"
     (session_dir / "bin").mkdir(parents=True)
     out.mkdir()
     shutil.copytree(workdir, work, symlinks=True, ignore=IGNORED_COPY)
-    snapshot = sdir / ".before"
+    snapshot = work_root / ".before"
     shutil.copytree(workdir, snapshot, symlinks=True, ignore=IGNORED_COPY)
 
     session = build_session(config, args, workdir, message)
-    session["llm_cache"] = session_scope(config, workdir, sdir.name, session["sampling"])
+    session["llm_cache"] = session_scope(config, agent_root.parent / "workdir", sdir.name, session["sampling"])
     replay = (session["llm_cache"] or {}).get("mode") == "replay"
     (session_dir / "session.json").write_text(json.dumps(session, indent=2))
     for name, body in (("agent-build", AGENT_BUILD), ("agent-worker", AGENT_WORKER)):
@@ -264,8 +272,8 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
     print(f"sampling: {json.dumps(session['sampling'].get('worker', {}), sort_keys=True)}")
     result = docker.run(spec, timeout=float(config["session_timeout_s"]) + 300)
     (out / "container.log").write_text(result.stdout + "\n--- stderr ---\n" + result.stderr)
-    (sdir / "container.json").write_text(json.dumps(result.to_json(), indent=2))
-    docker.scrub_secrets(sdir, [config["models"][r]["api_key"] for r in roles if config["models"][r].get("api_key")])
+    (work_root / "container.json").write_text(json.dumps(result.to_json(), indent=2))
+    docker.scrub_secrets(work_root, [config["models"][r]["api_key"] for r in roles if config["models"][r].get("api_key")])
 
     agents = []
     if (out / "agents.jsonl").is_file():
@@ -287,9 +295,15 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
         print(f"the agent left no {source}")
     else:
         print(f"{source} unchanged")
-    shutil.rmtree(snapshot, ignore_errors=True)
-    shutil.rmtree(work, ignore_errors=True)
-    print(f"session artifacts: {sdir}")
+    for kept in sorted([*out.glob("trajectory-*.json"), out / "task.md", out / "plan.md", out / "agents.jsonl"]):
+        if kept.is_file():
+            shutil.copyfile(kept, sdir / kept.name)
+    scratch.remove_tree(work_root)
+    try:
+        work_root.parent.rmdir()  # agent-work/, once no session is using it
+    except OSError:
+        pass
+    print(f"session conversation: {sdir}")
 
     if terminated:
         print(f"shim: terminated by signal {terminated[0]}; partial source harvested", file=sys.stderr)

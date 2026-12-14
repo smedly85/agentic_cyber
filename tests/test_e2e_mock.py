@@ -8,6 +8,7 @@ verification, hidden suites and outputs. Skipped when the images are absent.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -17,6 +18,31 @@ from src.config import load_config
 from src.depth.runner import DepthRun
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+KEPT_TOP = {"manifest.json", "summary.json", "baseline.json", "callgraph.json", "selection.json",
+            "final", "variants", "functions"}
+KEPT_FUNCTION = {"record.json", "target.json", "original.txt", "merge"}
+KEPT_ATTEMPT = re.compile(r"candidate\.txt|verification\.json|hidden\.json|task\.md|plan\.md|agents\.jsonl"
+                          r"|trajectory-[\w-]+\.json")
+
+
+def assert_only_kept(run_dir: Path) -> None:
+    """A depth run dir holds results, code, prompts and conversations only."""
+    assert {p.name for p in run_dir.iterdir()} <= KEPT_TOP
+    for fdir in (run_dir / "functions").iterdir():
+        for entry in fdir.iterdir():
+            if entry.name.startswith("attempt-"):
+                assert all(KEPT_ATTEMPT.fullmatch(f.name) for f in entry.iterdir()), sorted(f.name for f in entry.iterdir())
+            elif entry.name == "merge":
+                assert {f.name for f in entry.iterdir()} <= {"verification.json", "hidden.json"}
+            else:
+                assert entry.name in KEPT_FUNCTION, entry
+
+
+def session_json(run, function_dir: Path) -> dict:
+    """The agent's session.json: a working file in the run's scratch folder."""
+    return json.loads((run.scratch / "functions" / function_dir.name / "attempt-0" / "session" / "session" / "session.json").read_text())
 
 
 def have_image(tag: str) -> bool:
@@ -109,8 +135,9 @@ def test_c_cumulative_mock(tmp_path):
     for name in ("manifest.json", "callgraph.json", "selection.json", "baseline.json"):
         assert (run.run_dir / name).is_file()
     # hidden suite never mounted into agent sessions
-    session = json.loads((apply_dir / "attempt-0" / "session" / "session.json").read_text())
+    session = session_json(run, apply_dir)
     assert "hidden" not in json.dumps(session)
+    assert_only_kept(run.run_dir)
 
 
 PY_SUM_ALL = """def sum_all(items):
@@ -166,8 +193,9 @@ def test_python_cumulative_mock(tmp_path):
     final_util = (run.run_dir / "final" / "util.py").read_text()
     assert final_util.startswith('"""Number helpers for toy.py."""\nimport functools\n')  # hoisted under the docstring
     assert "value ** 2" in final_util and "0 - value" in final_util
-    session = json.loads((add_all_dir / "attempt-0" / "session" / "session.json").read_text())
+    session = session_json(run, add_all_dir)
     assert "hidden" not in json.dumps(session)
+    assert_only_kept(run.run_dir)
 
 
 PARSE_RS = """use std::str::FromStr;
@@ -223,7 +251,8 @@ def test_rust_planner_worker_independent_mock(tmp_path):
     verification = json.loads((parse_dir / "attempt-0" / "verification.json").read_text())
     assert verification["additions"]["helpers"] == ["digits_ok"]
     assert verification["additions"]["includes"] == ["use std::str::FromStr;"]
-    assert (parse_dir / "attempt-0" / "out" / "plan.md").read_text().startswith("Use starts_with")
+    assert (parse_dir / "attempt-0" / "plan.md").read_text().startswith("Use starts_with")
+    assert_only_kept(run.run_dir)
 
 
 @pytest.mark.skipif(not have_image("agent-c:latest"), reason="agent-c image not built")
@@ -244,7 +273,7 @@ def test_c_orchestrator_mock(tmp_path):
     summary = json.loads((run.run_dir / "summary.json").read_text())
     assert summary["accepted"] == 1
     fdir = run.run_dir / summary["functions"][0]["dir"]
-    agents = [json.loads(l) for l in (fdir / "attempt-0" / "out" / "agents.jsonl").read_text().splitlines()]
+    agents = [json.loads(l) for l in (fdir / "attempt-0" / "agents.jsonl").read_text().splitlines()]
     assert [a["label"] for a in agents] == ["worker-1", "orchestrator"]
 
 
@@ -305,5 +334,5 @@ def test_replay_miss_is_reported_not_called(tmp_path):
     summary = json.loads((run.run_dir / "summary.json").read_text())
     assert summary["accepted"] == 0
     fdir = run.run_dir / summary["functions"][0]["dir"]
-    agents = [json.loads(l) for l in (fdir / "attempt-0" / "out" / "agents.jsonl").read_text().splitlines()]
+    agents = [json.loads(l) for l in (fdir / "attempt-0" / "agents.jsonl").read_text().splitlines()]
     assert "CacheMiss" in json.dumps(agents)

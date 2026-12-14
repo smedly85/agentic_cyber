@@ -112,13 +112,12 @@ def wilson(successes: int, total: int) -> dict[str, Any] | None:
 # by this script instead, against the right baseline. See
 # BASELINE_DEPENDENT_METRICS.
 VIEW_ATTEMPT_FILES = (
-    "build.log",
-    "base-tests.log",
-    "feature-tests.log",
-    "extra-tests.log",
-    "security-tests.log",
+    "heldout-validation.json",
     "security_results.json",
 )
+# Plus every public-validation-*.json (the judges' per-loop reports) and a link
+# to the stage's agent/ conversations, from which analyze_experiment.py takes
+# test counts and token usage.
 
 # Metrics in a population view's report that are computed against the view's
 # baseline. For a final population that baseline is the empty translation unit,
@@ -280,8 +279,8 @@ def resolve_stage_paths(
 ) -> dict[str, Path]:
     """Where one stage's files are NOW, derived from the root being analyzed.
 
-    A stage record stores `stage_dir`, `attempt_dir`, `candidate` and
-    `test_bundle_dir` as absolute paths baked in when the run was generated.
+    A stage record stores `stage_dir`, `attempt_dir` and `candidate` as
+    absolute paths baked in when the run was generated.
     Those are provenance -- what happened, on the machine it happened on -- and
     they are wrong as filesystem locations the moment the run is copied to
     another host or the run directory is renamed, both of which have already
@@ -295,7 +294,6 @@ def resolve_stage_paths(
 
         <lineage_dir>/<checkpoint_id>/candidate/<basename>
         <lineage_dir>/<checkpoint_id>/experiment.json
-        <lineage_dir>/<checkpoint_id>/test-bundle
 
     Runs written before that nest the stage's files one level per removed
     sweep dimension, and are still read:
@@ -356,7 +354,6 @@ def resolve_stage_paths(
         "stage_dir": stage_dir,
         "attempt_dir": attempt_dir,
         "experiment_json": experiment_json,
-        "test_bundle_dir": stage_dir / "test-bundle",
         "candidate": attempt_dir / "candidate" / str(basename),
     }
 
@@ -564,26 +561,6 @@ def load_run(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str
         if run_metadata.get("run_status") == "platform_incompatible":
             return run_metadata, [], []
         raise LineageError(f"no lineage-* directories under {root}")
-
-    fingerprints = {record.get("config_fingerprint") for record in lineages
-                    if record.get("config_fingerprint") is not None}
-    if len(fingerprints) > 1:
-        raise LineageError(
-            "lineages under this root were produced under different stage "
-            f"configurations ({sorted(str(f) for f in fingerprints)}); analyze "
-            "them separately rather than pooling them"
-        )
-    # Only meaningful when at least one lineage actually recorded a
-    # fingerprint. A run whose lineages were all interrupted before their first
-    # transition has none to compare, and must still be analyzable -- otherwise
-    # the very lineages this counting change exists to preserve would abort the
-    # analysis instead.
-    if (run_metadata and fingerprints
-            and run_metadata.get("config_fingerprint") not in fingerprints):
-        raise LineageError(
-            "lineages.json records a different configuration fingerprint than "
-            "the lineages themselves; the run directory has been mixed"
-        )
 
     return run_metadata, lineages, never_started
 
@@ -1629,6 +1606,10 @@ def materialize_view(
             origin = attempt_source / name
             if origin.is_file():
                 shutil.copy2(origin, attempt_target / name)
+        for origin in attempt_source.glob("public-validation-*.json"):
+            shutil.copy2(origin, attempt_target / origin.name)
+        if (attempt_source / "agent").is_dir():
+            (attempt_target / "agent").symlink_to((attempt_source / "agent").resolve())
         security_artifacts = attempt_source / "security_artifacts"
         if security_artifacts.is_dir():
             shutil.copytree(

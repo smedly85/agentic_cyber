@@ -51,7 +51,6 @@ def test_ready_reports_missing_planner():
     {"lineage.sampling.sampling_seed": 1, "lineage.sampling.lineage_seed_base": 1},
     {"lineage.sampling.architect_think": "extreme"},
     {"docker.agent_network": "host"},
-    {"output.keep": "some"},
 ])
 def test_lineage_validation(override):
     with pytest.raises(ConfigError):
@@ -182,7 +181,7 @@ def test_resolve_stage_paths_flat_layout(tmp_path):
     assert located["stage_dir"] == stage and located["attempt_dir"] == stage
     assert located["experiment_json"] == stage / "experiment.json"
     assert located["candidate"] == stage / "candidate" / "c_cp.c"
-    assert located["test_bundle_dir"] == stage / "test-bundle"
+    assert "test_bundle_dir" not in located  # bundles live in scratch, not the output
 
 
 def test_resolve_stage_paths_legacy_layout(tmp_path):
@@ -234,13 +233,21 @@ def test_session_scope_names_the_checkpoint_and_separates_sampling(tmp_path):
     assert shim.session_scope({"llm_cache": None}, workdir, "session-01", {}) is None
 
 
-def test_run_lineage_refuses_an_old_layout_run_before_touching_it(tmp_path):
-    out = tmp_path / "old-run"
+def test_clear_output_dir_empties_a_lineage_folder(tmp_path):
+    out = tmp_path / "run"
     (out / "lineage-001" / "000" / "temp-0p7" / "attempt-001").mkdir(parents=True)
     (out / "lineage-001" / "lineage.json").write_text("{}")
-    before = sorted(p.relative_to(out).as_posix() for p in out.rglob("*"))
-    with pytest.raises(ConfigError, match="old temp-\\*/attempt-\\* layout"):
-        runner.run_lineage(cfg(**{"lineage.output_dir": str(out)}))
-    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*")) == before
-    runner.refuse_old_stage_layout(tmp_path / "fresh")  # nothing there: fine
+    (out / "lineages.json").write_text("{}")
+    runner.clear_output_dir(out, "unused-image")
+    assert out.is_dir() and not any(out.iterdir())
+    runner.clear_output_dir(tmp_path / "missing", "unused-image")  # nothing there: fine
+
+
+def test_clear_output_dir_refuses_a_folder_that_is_not_a_lineage_output(tmp_path):
+    out = tmp_path / "notes"
+    out.mkdir()
+    (out / "thesis.txt").write_text("keep me")
+    with pytest.raises(ConfigError, match="not a lineage output folder"):
+        runner.clear_output_dir(out, "unused-image")
+    assert (out / "thesis.txt").read_text() == "keep me"
 

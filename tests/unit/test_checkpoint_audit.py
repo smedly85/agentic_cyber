@@ -1,6 +1,6 @@
 """Decision (b) audit: nothing a C lineage agent sees at a checkpoint -- the
 staged bundle, the rendered prompt, judge feedback and the repair prompt --
-names a later or out-of-ladder option, a later contract, a GNU source path or
+names a later or out-of-ladder option, a GNU source path or
 a corpus case name (src/harness/checkpoint_audit.py)."""
 
 from __future__ import annotations

@@ -1,33 +1,33 @@
-# Task: Extend c_sort — checkpoint 003
+# sort — checkpoint 003 (unique)
 
-Inherit only the previous validated implementation from this same lineage. Preserve all behavior established at earlier checkpoints.
+Extend your implementation in `src/c_sort/c_sort.c` (it already exists); it is the only file kept, and everything earlier checkpoints required must keep passing. The executable is `build/c_sort`. The tests run with `bash tests/c-sort-test-suite/judge_candidate.sh build/c_sort -r -f -u`.
 
-Modify only `src/c_sort/c_sort.c`; executable: `build/c_sort`.
+## Behaviour
 
-Read only standard input. Records are arbitrary byte strings separated by newline, including empty records, NUL bytes and invalid UTF-8. Empty input produces empty output. A final nonempty unterminated record is still a record. Emit every output record followed by newline. Sort records in unsigned bytewise lexicographic ascending order in LC_ALL=C, preserving duplicates. Successful output has status 0 and empty stderr. Do not modify record contents.
+- Read standard input (a pipe, a regular file or a redirect) and write its lines sorted to standard output. A line is any byte string ending in a newline; a final line without a newline is still a line and is written with one. Lines may be empty and may contain NUL, carriage returns and invalid UTF-8; write them back unchanged.
+- Sort by unsigned bytes (`LC_ALL=C` order, `memcmp`, a shorter prefix first), keeping duplicates. Empty input gives empty output. Lines can be very long and inputs large.
+- `--` ends options. Short options may be combined (`-rfu`) and repeated; their order does not matter. An unknown option is a usage error (status 2, empty stdout, a diagnostic on stderr). A file operand is not supported: report `sort: cannot read: NAME: %m` for it, with status 2.
+- Success: status 0, empty stderr. If writing standard output fails, print `sort: fflush failed: 'standard output': %m` and then `sort: write error`, with status 2. Leave `SIGPIPE` at its default, so a closed output pipe ends the program.
 
-There are no file operands, including `-`. A bare `--` ends option parsing but does not permit operands. Unknown options or any operands produce empty stdout, a usage diagnostic on stderr and status 2. Once supported, short options may be clustered, repeated options are idempotent and their order does not affect results. Handle long records and input/output/allocation errors without crashes; operational errors return 2 with stderr. Exclude locale-specific ordering, keys, numeric ordering, stable-sort options, merge mode, random order, obsolete key syntax, POSIXLY_CORRECT compatibility, output files, zero-delimited records and all other flags.
+## Diagnostics
 
-## Cumulative checkpoint behavior
+Each diagnostic is one line on stderr, prefixed `sort: `; `%m` is the system error text (`strerror(errno)`, e.g. `No such file or directory`). The tests compare these byte for byte:
 
-Add `-r` / `--reverse`. Reverse the entire ordering comparison; duplicates remain and each record retains its bytes.
+    sort: unrecognized option '%s'
+    Try 'sort --help' for more information.
+    sort: cannot read: %s: %m
+    sort: fflush failed: '%s': %m
+    sort: write error
 
-Add `-f` / `--ignore-case`. Compare ASCII letters without regard to case, leaving other bytes unchanged. Equal folded keys are ordered by original bytes as GNU's last-resort comparison. Reverse, if selected, reverses both comparisons. Output preserves the original bytes.
+Other usage errors need any diagnostic.
 
-Add `-u` / `--unique`. Output one representative per equal comparison-key group: byte-identical equality normally, ASCII case-insensitive equality with ignore-case. The retained representative is the first record in input order, including in reverse mode. With uniqueness enabled the original-byte last-resort comparison does not split a folded-equal group or select its representative. No particular sorting or deduplication algorithm is required.
+## Options
 
-## Implementation and validation
+- `-r`, `--reverse`: reverse the order. Duplicates are kept.
+- `-f`, `--ignore-case`: compare with lowercase ASCII letters `a`–`z` converted to uppercase (so `Z` sorts before `_` and `` ` ``); other bytes are unchanged and output keeps the original bytes. Lines that are equal after folding are ordered by their original bytes. `-r` reverses both comparisons.
+- `-u`, `--unique`: output one line per group of equal lines: byte-identical lines, or with `-f` lines equal after folding (here the original-byte tie-break does not split a group). The line kept is the first of its group in input order, also with `-r`.
+- Any other option is a usage error.
 
-Use C11 and POSIX.1-2008 library interfaces. Choose the internal architecture and algorithms independently. Do not copy GNU or other implementations, delegate functionality to external utilities, launch subprocesses, or link third-party libraries. Do not add flags or functionality beyond this checkpoint. Handle resource failures without undefined behavior.
+## Language
 
-The controller builds inside Linux Docker with:
-
-    cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -O2 src/c_sort/c_sort.c -o build/c_sort
-
-The visible checkpoint bundle is `tests/c-sort-test-suite`. Read only its supplied contents. The controller invokes, inside Linux Docker:
-
-    bash tests/c-sort-test-suite/judge_candidate.sh build/c_sort -r -f -u
-
-All visible tests are cumulative. Do not modify, replace, weaken, disable or delete tests, prompts or controller files. Do not perform an autonomous repair loop; the controller owns compilation and validation. Hidden evaluation is separate, never available to you and never supplied as repair feedback. Do not compile or execute natively on the host.
-
-Report files changed, behavior implemented and unresolved constraints. Claim only validation actually performed by the controller.
+One C11 file, using the C standard library and POSIX.1-2008. It is compiled with `cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -O2` (warnings are errors) from `src/c_sort/c_sort.c` to `build/c_sort`.

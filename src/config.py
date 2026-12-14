@@ -31,7 +31,6 @@ MODEL_ROLES = ROLES
 LINEAGE_GENERATORS = ("minisweagent",)
 ARCHITECT_THINK = ("false", "low", "medium", "high")
 AGENT_NETWORKS = ("isolated", "auto", "bridge")  # auto = isolated
-OUTPUT_KEEP = ("lean", "full")
 DEPTH_RULES = ("eq", "le", "ge")
 ORDERS = ("shallow_first", "deep_first", "source", "random")
 ACCUMULATIONS = ("cumulative", "independent")
@@ -106,7 +105,6 @@ DEFAULTS: dict[str, Any] = {
         "output_root": "runs/lineage",  # used when output_dir is unset
         "output_dir": None,  # explicit lineage root (resume target)
         "force": False,
-        "keep_workdir": False,
         "allow_no_progress": False,
         "repair_prompt": None,  # continuation template; None -> the script's default
         "analyze": False,  # run src/harness/analyze_lineages.py afterwards
@@ -153,9 +151,6 @@ DEFAULTS: dict[str, Any] = {
         "agent_network": "isolated",
         "auto_build": False,  # build a missing agent/gateway image instead of failing
         "gateway_image": "agent-base:latest",  # docker/Dockerfile target agent-base
-    },
-    "output": {
-        "keep": "full",  # full | lean (src/output/lean.py; --keep-artifacts forces full)
     },
     "plugins": {
         # In-container plugins, referenced by import path and loaded inside the image:
@@ -285,8 +280,6 @@ def validate(config: Mapping[str, Any]) -> None:
                           'internet and the host; use "isolated" (default) or, explicitly, "bridge"')
     if network not in AGENT_NETWORKS:
         raise ConfigError(f"docker.agent_network must be one of {AGENT_NETWORKS}")
-    if config["output"]["keep"] not in OUTPUT_KEEP:
-        raise ConfigError(f"output.keep must be one of {OUTPUT_KEEP}")
     if config["agent"]["topology"] not in TOPOLOGIES:
         raise ConfigError(f"agent.topology must be one of {TOPOLOGIES}")
     retry = config["retry"]
