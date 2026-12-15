@@ -61,11 +61,12 @@ def write_record(fdir: Path, record: dict[str, Any]) -> None:
 CONVERSATION_FILES = ("task.md", "plan.md", "agents.jsonl")
 
 
-def keep_conversation(session_out: Path, attempt_dir: Path) -> None:
-    """Copy what the model was told and said (task, plan, trajectories) into the run dir."""
+def keep_conversation(session_out: Path, attempt_dir: Path, secrets: list[str] | None = None) -> None:
+    """Copy what the model was told and said (task, plan, trajectories) into the run dir,
+    with any API key removed."""
     for path in sorted(session_out.glob("trajectory-*.json")) + [session_out / n for n in CONVERSATION_FILES]:
         if path.is_file():
-            shutil.copyfile(path, attempt_dir / path.name)
+            docker.copy_scrubbed(path, attempt_dir / path.name, secrets or [])
 
 
 def infer_language(input_path: Path) -> str:
@@ -348,7 +349,8 @@ class DepthRun:
             }
             log(f"    [{index}] attempt {loop}: agent session ({cfg['agent']['topology']})")
             session = generator.run_session(request)
-            keep_conversation(work_dir / "session" / "out", adir)
+            keep_conversation(work_dir / "session" / "out", adir,
+                              [m.get("api_key") for m in cfg["models"].values() if isinstance(m, dict)])
             final = session["final_text"]
             (adir / "candidate.txt").write_text(final)
             attempt: dict[str, Any] = {"loop": loop, "session": _session_summary(session["agents"]), "timed_out": session["timed_out"]}

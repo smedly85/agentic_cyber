@@ -51,12 +51,12 @@ def proxied(tmp_path):
     """Start a fake upstream and a trace proxy in front of it; yield a request function."""
     servers = []
 
-    def start(allowed):
+    def start(allowed, prefix=""):
         FakeOllama.paths = []
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
         store = proxy.TraceStore(tmp_path / f"trace-{len(servers)}")
-        front = proxy.OllamaTraceServer(("127.0.0.1", 0), f"http://127.0.0.1:{upstream.server_address[1]}", store,
-                                        allowed_paths=allowed)
+        front = proxy.OllamaTraceServer(("127.0.0.1", 0), f"http://127.0.0.1:{upstream.server_address[1]}{prefix}",
+                                        store, allowed_paths=allowed)
         for server in (upstream, front):
             threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             servers.append(server)
@@ -96,6 +96,13 @@ def test_proxy_forwards_allowed_paths(proxied):
 def test_proxy_without_allowlist_forwards_everything(proxied):
     request = proxied(None)  # run_experiment.sh's loopback use is unchanged
     assert request("POST", "/api/pull", "{}")[0] == 200
+
+
+def test_proxy_forwards_under_an_openai_base_path(proxied):
+    request = proxied(set(lg.OPENAI_PATHS), prefix="/api")
+    assert request("POST", "/chat/completions", "{}")[0] == 200
+    assert request("POST", "/api/chat", "{}")[0] == 403
+    assert FakeOllama.paths == ["/api/chat/completions"]
 
 
 def test_proxy_upstream_host_must_be_allowed(tmp_path):
@@ -170,10 +177,20 @@ def test_gateway_upstream_rewrites_localhost():
     assert lg.gateway_upstream(make_config(environ={"AGENT_API_BASE": "http://vessel:11434/"})) == "http://vessel:11434"
 
 
+def test_gateway_upstream_openai_compatible_base():
+    upstream = lg.gateway_upstream(make_config(environ={"AGENT_WORKER_MODEL": "openai/m",
+                                                        "AGENT_API_BASE": "https://cluster.example.edu/api/"}))
+    assert upstream == "https://cluster.example.edu/api" and lg.is_openai_compatible(upstream)
+    assert not lg.is_openai_compatible("http://host.docker.internal:11434")
+    argv = lg.gateway_argv("g", upstream, Path("/t"), "img")
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--allow-path"] == list(lg.OPENAI_PATHS)
+    assert argv[argv.index("--allow-upstream-host") + 1] == "cluster.example.edu"
+
+
 @pytest.mark.parametrize("environ", [
     {"AGENT_PLANNER_MODEL": "p", "AGENT_PLANNER_API_BASE": "http://other:11434"},  # two endpoints
-    {"AGENT_API_BASE": "https://api.example.com"},  # not plain http
-    {"AGENT_API_BASE": "http://localhost:11434/v1"},  # not a server root
+    {"AGENT_API_BASE": "ftp://api.example.com"},  # not http(s)
+    {"AGENT_API_BASE": "https://api.example.com/api?x=1"},  # a query
     {"AGENT_API_BASE": ""},  # none
 ])
 def test_gateway_upstream_rejects(environ):

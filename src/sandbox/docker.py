@@ -218,6 +218,10 @@ def scrub_secrets(root: Path, secrets: list[str]) -> int:
     Agent sessions receive keys through the container environment, but tools inside the
     container (mini-swe-agent writes its model kwargs into trajectory-*.json) can copy them
     into session outputs. Run after the container exits, so a killed session is covered too.
+
+    A file the container's user wrote may not be writable here (on vessel Docker runs as
+    another macOS user); it is skipped. Such files live in scratch and are deleted, and
+    whatever is kept is copied out with copy_scrubbed, which removes the keys itself.
     """
     needles = sorted({s.encode() for s in secrets if s and len(s) >= 4}, key=len, reverse=True)
     if not needles or not Path(root).is_dir():
@@ -231,9 +235,20 @@ def scrub_secrets(root: Path, secrets: list[str]) -> int:
         for needle in needles:
             new = new.replace(needle, b"***")
         if new != data:
-            path.write_bytes(new)
+            try:
+                path.write_bytes(new)
+            except PermissionError:
+                continue
             changed += 1
     return changed
+
+
+def copy_scrubbed(source: Path, target: Path, secrets: list[str]) -> None:
+    """Copy `source` to `target` with every secret (API key) replaced by ***."""
+    data = Path(source).read_bytes()
+    for needle in sorted({s.encode() for s in secrets if s and len(s) >= 4}, key=len, reverse=True):
+        data = data.replace(needle, b"***")
+    Path(target).write_bytes(data)
 
 
 def scrub_text(text: str, secrets: list[str]) -> str:

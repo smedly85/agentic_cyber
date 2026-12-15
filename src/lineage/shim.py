@@ -36,6 +36,7 @@ import os
 import shutil
 import signal
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -171,6 +172,25 @@ def build_session(config: dict[str, Any], args: argparse.Namespace, workdir: Pat
     return session
 
 
+MOUNT_NOT_VISIBLE = "bind source path does not exist"
+
+
+def run_container(spec: docker.ContainerSpec, timeout: float, attempts: int = 3, wait_s: float = 5.0) -> docker.RunResult:
+    """docker.run, retried only when Docker Desktop does not yet see a mount
+    folder the shim just created (seen on vessel after hours of use). Any other
+    failure, and the container itself once started, is never retried."""
+    for attempt in range(1, attempts + 1):
+        result = docker.run(spec, timeout=timeout)
+        if result.returncode == 0 or MOUNT_NOT_VISIBLE not in result.stderr or attempt == attempts:
+            return result
+        print(f"shim: Docker could not see a mount folder yet (attempt {attempt}); retrying in {wait_s:.0f}s",
+              file=sys.stderr)
+        for mount in spec.mounts:
+            os.stat(mount.source)  # touch the path so the file-sharing view refreshes
+        time.sleep(wait_s)
+    return result
+
+
 def run(config: dict[str, Any], args: argparse.Namespace) -> int:
     if len(args.file) != 1:
         print(f"shim: expected exactly one --file, got {args.file}", file=sys.stderr)
@@ -182,11 +202,15 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
 
     # Kept files (task, plan, conversation) go to the checkpoint's agent/ folder
     # in the output; everything the session works with stays next to the
-    # workdir in scratch and is removed when the session ends.
+    # workdir in scratch and is removed when the session ends. Each session's
+    # folder has a new name, and agent-work/ itself is never deleted: Docker
+    # Desktop can keep a deleted path in its file-sharing view and then refuse
+    # to mount a folder recreated at the same path ("bind source path does not
+    # exist"), which broke every repair session on vessel.
     agent_root = Path(os.environ.get("LINEAGE_AGENT_DIR") or workdir.parent / "agent")
     sdir = next_session_dir(agent_root.parent)
     sdir.mkdir()
-    work_root = workdir.parent / "agent-work" / sdir.name
+    work_root = workdir.parent / "agent-work" / f"{sdir.name}-{uuid.uuid4().hex[:8]}"
     session_dir, out, work = work_root / "session", work_root / "out", work_root / "work"
     (session_dir / "bin").mkdir(parents=True)
     out.mkdir()
@@ -259,10 +283,11 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
     print(f"The pipeline mini-swe-agent session {sdir.name}: topology={config['topology']} image={spec.image} network={spec.network}")
     print(f"models: " + ", ".join(f"{r}={session['models'][r]['model']}" for r in roles))
     print(f"sampling: {json.dumps(session['sampling'].get('worker', {}), sort_keys=True)}")
-    result = docker.run(spec, timeout=float(config["session_timeout_s"]) + 300)
+    result = run_container(spec, float(config["session_timeout_s"]) + 300)
     (out / "container.log").write_text(result.stdout + "\n--- stderr ---\n" + result.stderr)
     (work_root / "container.json").write_text(json.dumps(result.to_json(), indent=2))
-    docker.scrub_secrets(work_root, [config["models"][r]["api_key"] for r in roles if config["models"][r].get("api_key")])
+    secrets = [config["models"][r]["api_key"] for r in roles if config["models"][r].get("api_key")]
+    docker.scrub_secrets(work_root, secrets)
 
     agents = []
     if (out / "agents.jsonl").is_file():
@@ -286,12 +311,8 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
         print(f"{source} unchanged")
     for kept in sorted([*out.glob("trajectory-*.json"), out / "task.md", out / "plan.md", out / "agents.jsonl"]):
         if kept.is_file():
-            shutil.copyfile(kept, sdir / kept.name)
-    scratch.remove_tree(work_root)
-    try:
-        work_root.parent.rmdir()  # agent-work/, once no session is using it
-    except OSError:
-        pass
+            docker.copy_scrubbed(kept, sdir / kept.name, secrets)
+    scratch.remove_tree(work_root)  # agent-work/ itself goes with the scratch folder
     print(f"session conversation: {sdir}")
 
     if terminated:

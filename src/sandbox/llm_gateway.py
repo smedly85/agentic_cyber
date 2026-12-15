@@ -7,7 +7,9 @@
          runs src/harness/ollama_trace_proxy.py; only ALLOWED_PATHS are forwarded, others get 403
          |
          v
-    Ollama, native on the host (or another machine), e.g. http://host.docker.internal:11434
+    the model server: native Ollama (http://<host>:11434, e.g. on this machine as
+    http://host.docker.internal:11434), or an OpenAI-compatible API such as
+    https://<cluster>/api (only /chat/completions and /models are forwarded)
 
 One gateway and one internal network per run. Both are removed when the run
 ends (also on failure, Ctrl-C and SIGTERM); unused networks left by runs that
@@ -42,6 +44,7 @@ GATEWAY_IMAGE = "agent-base:latest"
 GATEWAY_TARGET = "agent-base"
 LABEL = "agentic.llm-gateway=1"
 ALLOWED_PATHS = ("/api/chat", "/api/generate", "/api/show", "/api/tags", "/api/version")
+OPENAI_PATHS = ("/chat/completions", "/models")
 PROXY = REPO_ROOT / "src" / "harness" / "ollama_trace_proxy.py"
 CONTAINER_PROXY = "/opt/gateway/ollama_trace_proxy.py"
 READY_FILE = ".gateway-ready"
@@ -87,14 +90,12 @@ def gateway_upstream(config: Mapping[str, Any]) -> str:
                           f"(the gateway has one upstream); got {sorted(bases)}")
     base = bases.pop().rstrip("/")
     parsed = urlparse(base)
-    if parsed.scheme != "http" or not parsed.hostname:
-        raise ConfigError(f"isolated agent network: the endpoint must be a plain http:// URL, got {base!r}")
-    if parsed.path not in ("", "/"):
-        raise ConfigError(f"isolated agent network: the endpoint must be a server root (native Ollama API), got {base!r}")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.query or parsed.fragment:
+        raise ConfigError(f"isolated agent network: the endpoint must be an http(s):// URL, got {base!r}")
     if parsed.hostname in LOCAL_HOSTS:
         netloc = "host.docker.internal" + (f":{parsed.port}" if parsed.port else "")
         parsed = parsed._replace(netloc=netloc)
-    return urlunparse(parsed._replace(path=""))
+    return urlunparse(parsed._replace(path=parsed.path.rstrip("/")))
 
 
 def needed(config: Mapping[str, Any], *, mock: bool = False) -> bool:
@@ -128,6 +129,13 @@ def ensure_network(name: str) -> None:
         _docker("network", "create", "--internal", "--label", LABEL, name, check=True)
 
 
+def is_openai_compatible(upstream: str) -> bool:
+    """https:// or a base with a path (https://host/api) is an OpenAI-compatible
+    API; a plain http:// server root is native Ollama."""
+    parsed = urlparse(upstream)
+    return parsed.scheme == "https" or parsed.path not in ("", "/")
+
+
 def gateway_argv(name: str, upstream: str, trace_dir: Path, image: str) -> list[str]:
     host = urlparse(upstream).hostname or ""
     argv = [
@@ -155,7 +163,7 @@ def gateway_argv(name: str, upstream: str, trace_dir: Path, image: str) -> list[
         "--allowed-root", "/trace",
         "--ready-file", f"/trace/{READY_FILE}",
     ]
-    for path in ALLOWED_PATHS:
+    for path in (OPENAI_PATHS if is_openai_compatible(upstream) else ALLOWED_PATHS):
         argv += ["--allow-path", path]
     return argv
 

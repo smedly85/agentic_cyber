@@ -314,3 +314,39 @@ def test_clear_output_dir_refuses_a_folder_that_is_not_a_lineage_output(tmp_path
         runner.clear_output_dir(out, "unused-image")
     assert (out / "thesis.txt").read_text() == "keep me"
 
+
+
+def test_run_container_retries_only_an_unseen_mount(tmp_path, monkeypatch):
+    from src.sandbox import docker
+    spec = docker.ContainerSpec(image="x", command=["true"], mounts=[docker.Mount(tmp_path, "/w", False)])
+    unseen = docker.RunResult([], 125, "", "docker: Error response from daemon: invalid mount config for type "
+                              "\"bind\": bind source path does not exist: /host_mnt/x", 0.1)
+    ok = docker.RunResult([], 0, "done", "", 1.0)
+    other = docker.RunResult([], 125, "", "docker: no such image", 0.1)
+    calls = []
+
+    def fake(results):
+        def run(spec, timeout=None):
+            calls.append(1)
+            return results.pop(0)
+        return run
+
+    monkeypatch.setattr(docker, "run", fake([unseen, ok]))
+    assert shim.run_container(spec, 10, wait_s=0) is ok and len(calls) == 2
+    calls.clear()
+    monkeypatch.setattr(docker, "run", fake([other, ok]))
+    assert shim.run_container(spec, 10, wait_s=0) is other and len(calls) == 1
+    calls.clear()
+    monkeypatch.setattr(docker, "run", fake([unseen, unseen, unseen, ok]))
+    assert shim.run_container(spec, 10, wait_s=0).returncode == 125 and len(calls) == 3
+
+
+def test_keys_are_removed_from_kept_copies_even_when_the_original_is_read_only(tmp_path):
+    from src.sandbox import docker
+    original = tmp_path / "trajectory-worker.json"
+    original.write_text('{"api_key": "sk-secret-123", "msg": "hi"}')
+    original.chmod(0o444)  # as on vessel, where the container's user owns it
+    assert docker.scrub_secrets(tmp_path, ["sk-secret-123"]) == 0  # skipped, no crash
+    kept = tmp_path / "kept.json"
+    docker.copy_scrubbed(original, kept, ["sk-secret-123"])
+    assert "sk-secret-123" not in kept.read_text() and '"msg": "hi"' in kept.read_text()

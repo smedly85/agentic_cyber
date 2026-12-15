@@ -94,7 +94,28 @@ def make_model(session: dict[str, Any], role: str):
         kwargs["api_key"] = key
     model_class = get_model_class(spec["model"], session["model_class"])
     extra = {k: v for k, v in model_cfg.items() if k in ("observation_template", "format_error_template")}
-    return model_class(model_name=spec["model"], model_kwargs=kwargs, cost_tracking="ignore_errors", **extra)
+    model = model_class(model_name=spec["model"], model_kwargs=kwargs, cost_tracking="ignore_errors", **extra)
+    if hasattr(model, "_query"):
+        model._query = streamed(model._query)
+    return model
+
+
+def streamed(query):
+    """Request the reply as a stream and reassemble it into one response.
+
+    A proxy in front of the model server may cut a request that sends nothing
+    for too long: the CRC cluster's nginx returns 504 after about 90 seconds,
+    which a reply of more than ~1,700 tokens needs when it is not streamed.
+    Streaming keeps data flowing; the reassembled response is the same one a
+    non-streamed request returns, and mini-swe-agent's retries still wrap it.
+    """
+    import litellm
+
+    def _query(messages, **kwargs):
+        chunks = list(query(messages, stream=True, stream_options={"include_usage": True}, **kwargs))
+        return litellm.stream_chunk_builder(chunks, messages=messages)
+
+    return _query
 
 
 def _obs_template(model_cfg: dict[str, Any]) -> str:

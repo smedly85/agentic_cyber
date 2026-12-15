@@ -89,7 +89,7 @@ def test_shim_single_keeps_only_the_source(tmp_path, monkeypatch, capsys):
     session = work.parent / "agent" / "session-01"
     # Only the conversation is kept; the session's workspace was in scratch and is gone.
     assert {p.name for p in session.iterdir()} <= {"task.md", "plan.md", "agents.jsonl", "trajectory-worker.json"}
-    assert not (work.parent / "agent-work").exists()
+    assert not any((work.parent / "agent-work").iterdir())
     task = (session / "task.md").read_text()
     assert "Write src/hello.c" in task and "`tests/spec.md`" in task
     trajectory = (session / "trajectory-worker.json").read_text()
@@ -195,11 +195,10 @@ def test_shim_sigterm_still_harvests_the_source(tmp_path):
     proc = subprocess.Popen([sys.executable, "-m", "src.lineage.shim", "--agent-config", str(cfg_path),
                              "--message-file", "prompt.md", "--file", "src/hello.c"],
                             cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    written = work.parent / "agent-work" / "session-01" / "work" / "src" / "hello.c"
     deadline = time.time() + 120
-    while not written.is_file() and time.time() < deadline:
+    while not list(work.parent.glob("agent-work/session-01-*/work/src/hello.c")) and time.time() < deadline:
         time.sleep(0.5)
-    assert written.is_file()
+    assert list(work.parent.glob("agent-work/session-01-*/work/src/hello.c"))
     proc.send_signal(signal.SIGTERM)
     out, _ = proc.communicate(timeout=120)
     assert proc.returncode == 128 + signal.SIGTERM, out

@@ -231,9 +231,13 @@ class OllamaTraceServer(ThreadingHTTPServer):
         # Empty/None: forward every path (run_experiment.sh's loopback use).
         self.allowed_paths = frozenset(allowed_paths or ())
         parsed = urlsplit(upstream)
+        self.upstream_tls = parsed.scheme == "https"
         self.upstream_host = parsed.hostname or ""
-        self.upstream_port = parsed.port or 80
+        self.upstream_port = parsed.port or (443 if self.upstream_tls else 80)
         self.upstream_authority = parsed.netloc
+        # An OpenAI-compatible base such as https://host/api: requests for
+        # /chat/completions go to /api/chat/completions.
+        self.upstream_prefix = parsed.path.rstrip("/")
         self.store = store
 
 
@@ -322,12 +326,15 @@ class OllamaTraceHandler(BaseHTTPRequestHandler):
         )
         self.server.store.append(request_event)
 
-        connection = http.client.HTTPConnection(
+        connection_class = (http.client.HTTPSConnection if self.server.upstream_tls
+                            else http.client.HTTPConnection)
+        connection = connection_class(
             self.server.upstream_host, self.server.upstream_port, timeout=3600
         )
         try:
             connection.putrequest(
-                self.command, self.path, skip_host=True, skip_accept_encoding=True
+                self.command, self.server.upstream_prefix + self.path,
+                skip_host=True, skip_accept_encoding=True
             )
             for name, value in self._upstream_headers():
                 connection.putheader(name, value)
@@ -452,15 +459,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     upstream = urlsplit(args.upstream)
     if (
-        upstream.scheme != "http"
+        upstream.scheme not in ("http", "https")
         or upstream.hostname not in {"127.0.0.1", "localhost", "::1", *args.allow_upstream_host}
-        or upstream.path not in {"", "/"}
         or upstream.query
         or upstream.fragment
     ):
         raise SystemExit(
-            "--upstream must be an HTTP loopback root such as http://127.0.0.1:11434 "
-            "(or a host named by --allow-upstream-host)"
+            "--upstream must be a loopback URL such as http://127.0.0.1:11434 "
+            "(or on a host named by --allow-upstream-host)"
         )
 
     trace_dir = contained_trace_dir(args.trace_dir, args.allowed_root)
