@@ -33,16 +33,13 @@ from typing import Any, Mapping
 from src import REPO_ROOT
 from src.cache import cache_root
 from src.config import ConfigError, required_roles
+from src.harness import linux_utilities_catalog as catalog
 from src.lineage.shim import version_string
 from src.output import scratch
 from src.sandbox import docker, llm_gateway
 
 LINEAGE_SCRIPT = REPO_ROOT / "src" / "harness" / "run_lineage_experiment.sh"
 ANALYZE_SCRIPT = REPO_ROOT / "src" / "harness" / "analyze_lineages.py"
-# TODO: make the benchmark root a [benchmark] root setting (see COREUTILS in
-# src/harness/linux_utilities_catalog.py) so <root>/<utility>/testcases/{visible,hidden}
-# works for a second benchmark family.
-COREUTILS_DIR = REPO_ROOT / "coreutils"  # coreutils/<utility>/lineage/manifests/<language>.json
 
 
 def slug(text: str) -> str:
@@ -55,20 +52,20 @@ def temperature_slug(value: Any) -> str:
 
 
 def manifest_path(selector: str) -> Path:
-    """`c-sort` -> coreutils/sort/lineage/manifests/c.json (see src/harness/linux_utilities_catalog.py)."""
-    language, _, utility = selector.partition("-")
-    return COREUTILS_DIR / utility / "lineage" / "manifests" / f"{language}.json"
+    """`c-sort` -> coreutils/sort/lineage/manifests/c.json; the benchmark root comes from
+    src/harness/linux_utilities_catalog.py (BENCHMARK_ROOTS)."""
+    return catalog.manifest_path(REPO_ROOT, selector)
 
 
 def available_utilities() -> list[str]:
-    return sorted(f"{p.stem}-{p.parent.parent.parent.name}" for p in COREUTILS_DIR.glob("*/lineage/manifests/*.json"))
+    """The registered selectors that have a manifest: the same list lineage_plan.py accepts."""
+    return sorted(catalog.available_selectors(REPO_ROOT))
 
 
 def load_manifest(utility: str) -> dict[str, Any]:
-    path = manifest_path(utility)
-    if "/" in utility or not path.is_file():
+    if utility not in available_utilities():
         raise ConfigError(f"unknown utility {utility!r}; available: {', '.join(available_utilities())}")
-    return json.loads(path.read_text())
+    return json.loads(manifest_path(utility).read_text())
 
 
 def source_language(manifest: Mapping[str, Any]) -> str:

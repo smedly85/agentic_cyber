@@ -109,6 +109,103 @@ def test_default_output_dir_and_manifest():
         runner.load_manifest("no-such-utility")
 
 
+# ------------------------------------------------------------------ benchmark layout (every root, every target)
+
+from src import REPO_ROOT  # noqa: E402
+from src.harness import linux_utilities_catalog as catalog  # noqa: E402
+
+SCHEMA_KEYS = {"build_command", "checkpoints", "executable_path", "extra_test_command", "judge",
+               "program", "schema_version", "source_path", "test_dir", "utility"}
+SUFFIX = {"c": ".c", "rust": ".rs", "py": ".py"}
+
+
+def _manifests():
+    for root, utilities in catalog.BENCHMARK_ROOTS.items():
+        for utility in utilities:
+            for path in sorted((REPO_ROOT / root / utility / "lineage" / "manifests").glob("*.json")):
+                yield pytest.param(f"{path.stem}-{utility}", path, id=f"{path.stem}-{utility}")
+
+
+def test_every_benchmark_root_has_manifests():
+    found = {selector.split("-", 1)[1] for selector, _ in (p.values for p in _manifests())}
+    assert found == set(catalog.ALL_UTILITIES)
+
+
+@pytest.mark.parametrize("selector,path", list(_manifests()))
+def test_manifest_follows_the_standard_layout(selector, path):
+    """Every target, coreutils or 5G, is laid out and wired the same way."""
+    language, _, utility = selector.partition("-")
+    manifest = json.loads(path.read_text())
+    assert SCHEMA_KEYS <= set(manifest) and manifest["schema_version"] == 1
+    assert path == catalog.manifest_path(REPO_ROOT, selector)
+    assert manifest["utility"] == selector and manifest["program"] == f"{language}_{utility}"
+    assert manifest["source_path"] == f"src/{language}_{utility}/{language}_{utility}{SUFFIX[language]}"
+    assert manifest["test_dir"] == f"tests/{selector}-test-suite"
+    assert manifest["judge"] == f"tests/{selector}-test-suite/judge_candidate.sh"
+    assert f"--utility {selector}" in manifest["build_command"]
+    assert f"--utility {selector}" in manifest["extra_test_command"]
+
+    checkpoints = manifest["checkpoints"]
+    assert [c["id"] for c in checkpoints] == [f"{i:03d}" for i in range(len(checkpoints))]
+    assert [c["source_mode"] for c in checkpoints] == ["new"] + ["existing"] * (len(checkpoints) - 1)
+    previous: list[str] = []
+    for checkpoint in checkpoints:
+        flags = checkpoint["implemented_flags"]
+        assert flags[: len(previous)] == previous, "implemented_flags must be cumulative"
+        previous = flags
+        prompt = REPO_ROOT / checkpoint["prompt"]
+        assert prompt.is_file()
+        assert prompt.parent == catalog.lineage_root(REPO_ROOT, selector) / "prompts" / language
+        command = " ".join(["bash", manifest["judge"], manifest["executable_path"], *flags]) + "`"
+        assert command in prompt.read_text(), f"{prompt.name} must give its exact judge command"
+
+    judge = catalog.judge_path(REPO_ROOT, selector)
+    assert f"--utility {selector} " in judge.read_text()
+
+
+def test_runner_lists_exactly_the_registered_selectors():
+    assert runner.available_utilities() == sorted(catalog.available_selectors(REPO_ROOT))
+    assert set(runner.available_utilities()) <= set(catalog.SELECTORS)
+    assert runner.manifest_path("c-cp") == REPO_ROOT / "coreutils" / "cp" / "lineage" / "manifests" / "c.json"
+
+
+def test_5g_lives_next_to_coreutils_but_is_not_registered_yet():
+    assert catalog.benchmark_root("cp") == "coreutils"
+    assert catalog.benchmark_root("5gc") == "5g"
+    assert catalog.manifest_path(REPO_ROOT, "rust-5gc") == REPO_ROOT / "5g/5gc/lineage/manifests/rust.json"
+    assert not any(s.endswith("-5gc") for s in catalog.SELECTORS)
+    with pytest.raises(ConfigError):
+        runner.load_manifest("c-5gc")
+    with pytest.raises(ValueError):
+        catalog.utility_root(REPO_ROOT, "c-nosuch")
+
+
+def test_5g_prompts_name_no_later_checkpoint():
+    """The 5G counterpart of test_prompt_coverage's "names no later option" rule, until
+    5gc has visible cases: a prompt names no configuration key a later checkpoint adds."""
+    later_keys = {"001": ["subscriber_file", "state_dir", "integrity", "ciphering"],
+                  "003": ["n4_addr", "peer_node_id", "ipv4_pool", "five_qi", "n3_addr", "role=upf"],
+                  "004": ["n6_fd", "mtu"]}
+    for language in ("c", "rust", "py"):
+        manifest = json.loads(catalog.manifest_path(REPO_ROOT, f"{language}-5gc").read_text())
+        for checkpoint in manifest["checkpoints"]:
+            text = (REPO_ROOT / checkpoint["prompt"]).read_text()
+            for introduced_at, keys in later_keys.items():
+                for key in keys:
+                    named = f"`{key}`" in text
+                    assert named == (checkpoint["id"] >= introduced_at), (checkpoint["prompt"], key)
+
+
+def test_5g_files_carry_nothing_from_the_superseded_proposal():
+    stale = ("aider", "asnfuzz", "experiments/", "prompts/5g-core", "--project", "design_version")
+    for path in (REPO_ROOT / "5g").rglob("*"):
+        if path.is_file() and path.suffix in {".md", ".json", ".sh"}:
+            text = path.read_text().lower()
+            if path.name == "benchmark.md":  # names the superseded proposal once, to say it is replaced
+                text = text.split("## scope", 1)[1]
+            assert not [word for word in stale if word in text], path
+
+
 def test_write_shim_is_private(tmp_path):
     c = cfg(environ={"AGENT_WORKER_MODEL": "w", "AGENT_WORKER_API_KEY": "k"})
     wrapper = runner.write_shim(tmp_path, c)

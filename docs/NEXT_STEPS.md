@@ -8,6 +8,16 @@ The planned rollout of function contracts to sort, mv, grep and cp is cancelled,
 
 - Hidden duals for the white-box unit tests in `testcases/hidden/unit` (done for mkdir only).
 
+## 5G core (`5g/`)
+
+The lineage files exist; nothing runs yet (`5g/docs/benchmark.md`, "Status").
+
+- Decide the per-case network isolation exception (`5g/docs/benchmark.md`, "Oracle and test isolation").
+- Build and pin the NGAP codec library (`libngapcodec`, bytes ↔ JSON) and the build images for C, Rust and Python.
+- Test cases: scenario engine (UERANSIM plus protocol peer), Open5GS config adapter, `5g/5gc/testcases/{gen,visible,hidden,harness}`, freeze, isolation check, validation with mutations and a free5GC cross-check.
+- Register `{c,rust,py}-5gc` in `SELECTORS` with a boundary probe and the 5G case runner in `docker_benchmark.py`, then rewrite the prompts from the visible cases.
+- Later: a multi-file source tree (needs `run_experiment.sh` seeding, capture and hashing for trees), and NGAP fuzzing of frozen candidates under `exploit_agent/`.
+
 ## Smaller open items
 
 - Rerun `linux_benchmark validate` for all five utilities on the native x86_64 machine, so `validation.json` records the current selection (the code already judges it; under Rosetta every case fails).

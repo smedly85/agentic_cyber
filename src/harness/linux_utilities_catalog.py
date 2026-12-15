@@ -1,9 +1,11 @@
-"""Canonical identities and on-disk layout of the coreutils benchmark (protocol version 1).
+"""Canonical identities and on-disk layout of the benchmarks (protocol version 1).
 
 A selector is `<language>-<utility>` (e.g. `c-sort`). Everything a selector needs
-lives under `coreutils/<utility>/`:
+lives under `<root>/<utility>/`, where the root is the utility's benchmark family
+(`coreutils/` for cp, mv, mkdir, sort and grep; `5g/` for the 5G core, see
+BENCHMARK_ROOTS):
 
-    gnu/                         vendored GNU source (depth-mode target) and gnu.toml
+    gnu/                         vendored GNU source (depth-mode target) and gnu.toml (coreutils only)
     testcases/                   regression cases shared by depth mode and lineage mode
       visible/cases.json.gz      public corpus (frozen goldens); visible/run, visible/unit/
       hidden/cases.json.gz       held-out corpus; hidden/run (hidden/unit/ when present)
@@ -26,9 +28,20 @@ UTILITIES = ('cp', 'mv', 'mkdir', 'sort', 'grep')
 LANGUAGES = ('c', 'rust', 'py')
 SELECTORS = tuple(f'{language}-{utility}' for language in LANGUAGES for utility in UTILITIES)
 PROTOCOL_VERSION = 1
-# TODO: make this a `[benchmark] root` setting (also src/lineage/runner.py::COREUTILS_DIR)
-# so that <root>/<utility>/testcases/{visible,hidden} works for a second benchmark family.
 COREUTILS = 'coreutils'
+
+# Benchmark families: each is a top-level folder with the same per-target layout
+# (<root>/<utility>/{lineage,testcases}). A utility can have its lineage files
+# before it is a registered selector: SELECTORS lists only targets whose test
+# cases, judge and boundary probe exist, because code that loops over every
+# selector needs all three. The 5G core (5g/5gc/) is not registered yet; see
+# 5g/docs/benchmark.md.
+BENCHMARK_ROOTS = {
+    COREUTILS: UTILITIES,
+    '5g': ('5gc',),
+}
+ROOT_OF = {utility: root for root, utilities in BENCHMARK_ROOTS.items() for utility in utilities}
+ALL_UTILITIES = tuple(ROOT_OF)
 
 
 def utility_name(selector):
@@ -42,8 +55,24 @@ def language_name(selector):
     return selector.split('-', 1)[0]
 
 
+def benchmark_root(utility: str) -> str:
+    """The top-level folder of a utility: `cp` -> `coreutils`, `5gc` -> `5g`."""
+    if utility not in ROOT_OF:
+        raise ValueError('not a benchmark utility: ' + utility)
+    return ROOT_OF[utility]
+
+
+def _laid_out(selector: str) -> tuple:
+    """(language, utility) of any selector with a benchmark folder, registered or not."""
+    language, _, utility = selector.partition('-')
+    if language not in LANGUAGES or utility not in ROOT_OF:
+        raise ValueError('not a benchmark selector: ' + selector)
+    return language, utility
+
+
 def utility_root(repo: Path, selector: str) -> Path:
-    return Path(repo) / COREUTILS / utility_name(selector)
+    utility = _laid_out(selector)[1]
+    return Path(repo) / benchmark_root(utility) / utility
 
 
 def lineage_root(repo: Path, selector: str) -> Path:
@@ -51,11 +80,11 @@ def lineage_root(repo: Path, selector: str) -> Path:
 
 
 def manifest_path(repo: Path, selector: str) -> Path:
-    return lineage_root(repo, selector) / 'manifests' / (language_name(selector) + '.json')
+    return lineage_root(repo, selector) / 'manifests' / (_laid_out(selector)[0] + '.json')
 
 
 def judge_path(repo: Path, selector: str) -> Path:
-    return lineage_root(repo, selector) / 'judges' / (language_name(selector) + '.sh')
+    return lineage_root(repo, selector) / 'judges' / (_laid_out(selector)[0] + '.sh')
 
 
 def testcases_root(repo: Path, selector: str) -> Path:

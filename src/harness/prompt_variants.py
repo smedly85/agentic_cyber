@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the Rust and Python lineage prompts from the C prompts.
 
-The C prompt of each checkpoint (`coreutils/<utility>/lineage/prompts/c/`) is the
+The C prompt of each checkpoint (`<root>/<utility>/lineage/prompts/c/`) is the
 written source. The Rust and Python prompts differ only in the interface: the
 source path, the executable, the test-suite directory, the program name, and
 the `## Language` section. Everything else (behaviour, diagnostics, options) is
@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
-from linux_utilities_catalog import UTILITIES, manifest_path  # noqa: E402
+from linux_utilities_catalog import ALL_UTILITIES, manifest_path  # noqa: E402
 
 LANGUAGE_SECTION = re.compile(r'^## Language\n.*\Z', re.S | re.M)
 
@@ -35,6 +35,21 @@ LANGUAGE_TEXT = {
            'that `{source}` compiles and runs it with Python 3.12.8 as `{executable}`.\n'),
 }
 
+# Targets whose prompts list controller-supplied native libraries (a `## Libraries`
+# section, shared by all three languages) get their own Language text: the same
+# toolchains, plus how Rust and Python reach those libraries. See 5g/docs/benchmark.md.
+LANGUAGE_TEXT_BY_UTILITY = {
+    '5gc': {
+        'rust': ('## Language\n\nOne Rust 2021 file using only the standard library (no Cargo dependencies); '
+                 'reach the libraries above through `extern "C"` declarations you write. It is compiled with '
+                 '`rustc` 1.85.1, edition 2021, optimisation level 2, with warnings treated as errors, linked with '
+                 '`-l sctp -l ngapcodec -l crypto`, from `{source}` to `{executable}`.\n'),
+        'py': ('## Language\n\nOne Python program using only the standard library; reach the libraries above '
+               'through `ctypes`, and SCTP through the `socket` module (`IPPROTO_SCTP`). The controller checks '
+               'that `{source}` compiles and runs it with Python 3.12.8 as `{executable}`.\n'),
+    },
+}
+
 
 def _manifest(selector: str, repo: Path) -> dict:
     return json.loads(manifest_path(repo, selector).read_text())
@@ -44,7 +59,8 @@ def variant(c_text: str, utility: str, language: str, repo: Path = REPO) -> str:
     """The `language` prompt for a checkpoint, from its C prompt."""
     c = _manifest(f'c-{utility}', repo)
     other = _manifest(f'{language}-{utility}', repo)
-    text = LANGUAGE_SECTION.sub(LANGUAGE_TEXT[language].format(
+    language_text = LANGUAGE_TEXT_BY_UTILITY.get(utility, LANGUAGE_TEXT)[language]
+    text = LANGUAGE_SECTION.sub(language_text.format(
         source=other['source_path'], executable=other['executable_path']), c_text)
     replacements = [
         (c['source_path'], other['source_path']),
@@ -60,7 +76,7 @@ def variant(c_text: str, utility: str, language: str, repo: Path = REPO) -> str:
 
 def targets(repo: Path = REPO):
     """(C prompt, language, output path, utility) for every derived prompt."""
-    for utility in UTILITIES:
+    for utility in ALL_UTILITIES:
         c = _manifest(f'c-{utility}', repo)
         for language in ('rust', 'py'):
             other = _manifest(f'{language}-{utility}', repo)
