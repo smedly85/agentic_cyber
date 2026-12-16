@@ -174,7 +174,7 @@ def test_resolve_image_never_builds_in_a_dry_run(fake_build, monkeypatch):
 
 def test_gateway_upstream_rewrites_localhost():
     assert lg.gateway_upstream(make_config()) == "http://host.docker.internal:11434"
-    assert lg.gateway_upstream(make_config(environ={"AGENT_API_BASE": "http://vessel:11434/"})) == "http://vessel:11434"
+    assert lg.gateway_upstream(make_config(environ={"AGENT_API_BASE": "http://gpu-host:11434/"})) == "http://gpu-host:11434"
 
 
 def test_gateway_upstream_openai_compatible_base():

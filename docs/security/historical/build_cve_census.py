@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the CVE census artifacts from the hand-transcribed source.
 
-Source of truth: CVE_vulnerabilities.xlsx (Sonja Brown's CVE analysis).
+Source of truth: CVE_vulnerabilities.xlsx (the authors' CVE analysis).
 This script holds a faithful transcription of that sheet, expands every
 multi-function CVE into one tidy row per (utility, function, depth), and
 emits:

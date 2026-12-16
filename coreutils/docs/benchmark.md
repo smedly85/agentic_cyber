@@ -1,257 +1,122 @@
-# Standardized Linux utilities benchmark
+# Linux utilities benchmark
 
-Active name: **linux-utilities**. Execution protocol version **1**; expanded
-benchmark catalog revision **2**. C, Rust and Python now have 15 separate
-configurations and 60 checkpoints across cp, mv, mkdir, sort and grep.
-Linux/AMD64 infrastructure validation passed. Linux/ARM64 and formal
-Generator/Ollama generation for grep remain pending. No grep candidate implementation,
-development trace or lineage seed is supplied.
+Five GNU utilities (cp, mv, mkdir, sort, grep) in three languages (C, Rust, Python): 15 selectors
+(`c-cp`, `rust-sort`, `py-grep`, ...) and 60 checkpoints. Each checkpoint adds options to the
+previous one, and every lineage starts from no source at 000. The observable behaviour every
+language must match is in [contract.md](contract.md); the expected results come from GNU
+Coreutils 9.11 and GNU grep 3.12.
 
-The [canonical contract](contract.md) defines observable behavior
-for all languages; it mirrors the lineage prompts. Copying, moving, directory creation and stream sorting cover
-filesystem and byte-stream operations with incremental options, removing utility
-choice as a cross-language confounder. Every checkpoint preserves its predecessors;
-000 starts without source, and later stages inherit only their validated predecessor
-within the same lineage.
+Status: validated on Linux/AMD64. Linux/ARM64 is not validated. No grep candidate trace exists yet.
 
-## Consolidated matrix
+## Utilities
 
-Counts are cumulative executed cases at successive checkpoints (sort includes
-stdin delivery variants). A checkpoint selects a case only when it also spells
-no option the checkpoint does not implement -- a later checkpoint's or one
-outside the ladder -- anywhere in its argv, fixtures, environment or expected
-output, and only when its dual in the other corpus passes the same rule
-(`src/harness/checkpoint_scope.py`; `--help`/`--version` are exempt). The
-agent's bundle, the visible judge and the held-out judge all use that one
-selection, and every case leaves the controller under a neutral per-checkpoint
-id (`case-0001`, ...) with tags, flags and other descriptive metadata removed. Rust/Python suite directories are thin descriptors;
-all three languages resolve the corresponding `coreutils/UTILITY/testcases` (public
-corpus `visible/cases.json.gz`, held-out `hidden/cases.json.gz`, runtime `harness/`) as
-the **single canonical corpus**, rather than maintaining separate expected answers.
-The same two corpora are the depth-mode regression suites (`visible/run`, `hidden/run`).
+All three languages share one set of test cases per utility, in `coreutils/UTILITY/testcases/`:
+`visible/cases.json.gz` (public, shown to the agent), `hidden/cases.json.gz` (held out, never
+shown) and `harness/` (the judge's runtime). Manifests, prompts and judges are in
+`coreutils/UTILITY/lineage/{manifests,prompts,judges}/` (see [manifests.md](manifests.md)).
 
-| Language | Utility | Checkpoints | Manifest | Prompts | Suite/descriptor | Public | Held-out | Execution/status |
-|---|---|---|---|---|---|---|---|---|---|
-| C | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/lineage/manifests/c.json` | `coreutils/cp/lineage/prompts/c/` | `coreutils/cp/testcases` | 137/161/198/301 (979 total) | 137/161/198/301 (979 total) | Docker GCC + sandboxed ELF; AMD64 passed |
-| C | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/lineage/manifests/c.json` | `coreutils/mv/lineage/prompts/c/` | `coreutils/mv/testcases` | 151/172/229 (1296 total) | 151/172/229 (1296 total) | Docker GCC + sandboxed ELF; AMD64 passed |
-| C | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/lineage/manifests/c.json` | `coreutils/mkdir/lineage/prompts/c/` | `coreutils/mkdir/testcases` | 134/274/708 (980 total) | 112/235/586 (855 total) | Docker GCC + sandboxed ELF; AMD64 passed |
-| C | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/lineage/manifests/c.json` | `coreutils/sort/lineage/prompts/c/` | `coreutils/sort/testcases` | 35/51/65/117/186 (1584 total) | 27/41/53/83/140 (1544 total) | Docker GCC + sandboxed ELF; AMD64 passed |
-| C | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/lineage/manifests/c.json` | `coreutils/grep/lineage/prompts/c/` | `coreutils/grep/testcases` | 55/71/88/125/147 (2575 total) | 32/45/55/83/97 (2516 total) | Docker GCC + sandboxed ELF adapter validated; no candidate trace |
-| Rust | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/lineage/manifests/rust.json` | `coreutils/cp/lineage/prompts/rust/` | `coreutils/cp/testcases` | 137/161/198/301 (979 total) | 137/161/198/301 (979 total) | Docker rustc + sandboxed ELF; AMD64 passed |
-| Rust | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/lineage/manifests/rust.json` | `coreutils/mv/lineage/prompts/rust/` | `coreutils/mv/testcases` | 151/172/229 (1296 total) | 151/172/229 (1296 total) | Docker rustc + sandboxed ELF; AMD64 passed |
-| Rust | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/lineage/manifests/rust.json` | `coreutils/mkdir/lineage/prompts/rust/` | `coreutils/mkdir/testcases` | 134/274/708 (980 total) | 112/235/586 (855 total) | Docker rustc + sandboxed ELF; AMD64 passed |
-| Rust | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/lineage/manifests/rust.json` | `coreutils/sort/lineage/prompts/rust/` | `coreutils/sort/testcases` | 35/51/65/117/186 (1584 total) | 27/41/53/83/140 (1544 total) | Docker rustc + sandboxed ELF; AMD64 passed |
-| Rust | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/lineage/manifests/rust.json` | `coreutils/grep/lineage/prompts/rust/` | `coreutils/grep/testcases` | 55/71/88/125/147 (2575 total) | 32/45/55/83/97 (2516 total) | Docker rustc + sandboxed ELF adapter validated; no candidate trace |
-| Python | cp | 000 Base → 001 -f → 002 -i → 003 -r | `coreutils/cp/lineage/manifests/py.json` | `coreutils/cp/lineage/prompts/py/` | `coreutils/cp/testcases` | 137/161/198/301 (979 total) | 137/161/198/301 (979 total) | Docker syntax check + sandboxed Python; AMD64 passed |
-| Python | mv | 000 Base → 001 -f → 002 -i | `coreutils/mv/lineage/manifests/py.json` | `coreutils/mv/lineage/prompts/py/` | `coreutils/mv/testcases` | 151/172/229 (1296 total) | 151/172/229 (1296 total) | Docker syntax check + sandboxed Python; AMD64 passed |
-| Python | mkdir | 000 Base → 001 -p → 002 -m | `coreutils/mkdir/lineage/manifests/py.json` | `coreutils/mkdir/lineage/prompts/py/` | `coreutils/mkdir/testcases` | 134/274/708 (980 total) | 112/235/586 (855 total) | Docker syntax check + sandboxed Python; AMD64 passed |
-| Python | sort | 000 Base → 001 -r → 002 -f → 003 -u → 004 -c | `coreutils/sort/lineage/manifests/py.json` | `coreutils/sort/lineage/prompts/py/` | `coreutils/sort/testcases` | 35/51/65/117/186 (1584 total) | 27/41/53/83/140 (1544 total) | Docker syntax check + sandboxed Python; AMD64 passed |
-| Python | grep | 000 Base → 001 -H → 002 -h → 003 -r → 004 -i | `coreutils/grep/lineage/manifests/py.json` | `coreutils/grep/lineage/prompts/py/` | `coreutils/grep/testcases` | 55/71/88/125/147 (2575 total) | 32/45/55/83/97 (2516 total) | Docker syntax + sandboxed Python adapter validated; no candidate trace |
+Cases run at each checkpoint (public / held-out); the totals are the corpus sizes:
 
-Grep declarations and current fingerprints are in the manifests and the
-[grep addendum](grep-addendum.md). No declared
-candidate source exists. The prompts are minimal (docs/DECISIONS.md, "Prompts"):
-the interface, the behaviour the visible cases check, the checkpoint's options and the
-build facts. C is one C11/POSIX file; Rust is one std-only Rust 2021 file compiled with
-Rust 1.85.1; Python is one std-only program run with Python 3.12.8. The prompts name no
-function, helper structure or algorithm. The Rust and Python prompts are generated from
-the C prompts (`src/harness/prompt_variants.py`).
+| Utility | Checkpoints | Public | Held-out |
+|---|---|---|---|
+| cp | 000 base, 001 `-f`, 002 `-i`, 003 `-r` | 137/161/198/301 of 979 | 137/161/198/301 of 979 |
+| mv | 000 base, 001 `-f`, 002 `-i` | 151/172/229 of 1296 | 151/172/229 of 1296 |
+| mkdir | 000 base, 001 `-p`, 002 `-m` | 134/274/708 of 980 | 112/235/586 of 855 |
+| sort | 000 base, 001 `-r`, 002 `-f`, 003 `-u`, 004 `-c` | 35/51/65/117/186 of 1584 | 27/41/53/83/140 of 1544 |
+| grep | 000 base, 001 `-H`, 002 `-h`, 003 `-r`, 004 `-i` | 75/94/112/149/181 of 2575 | 38/54/65/93/110 of 2516 |
 
-## Relationship to historical experiments
+A checkpoint runs a case only if no part of the case (argv, fixtures, environment, expected
+output) spells an option the checkpoint does not implement, and the same holds for its twin in
+the other corpus (`src/harness/checkpoint_scope.py`; `--help` and `--version` are exempt). The
+agent's bundle, the public judge and the held-out judge use this one selection. Cases leave the
+controller under neutral ids (`case-0001`, ...) with tags and flags removed.
 
-The historical Rust `cp`/`mv`, Python `python-*`, C `mkdir`/`sort`/`grep`/`chmod`,
-all Darwin corpora, research results, CVE/diversity/DROID artifacts, and their
-documentation remain unchanged. The new selectors are `c-*`, `rust-*`, `py-*`.
-In particular, historical Rust mv still introduces interactive before force;
-standardized mv introduces force before interactive in every language.
+## Prompts
 
-Historical Rust cp/mv support POSIX Linux/Darwin and native rustc preflight.
-Historical Python cp/mv use those transfer contracts, Python mkdir is Linux-pinned,
-and Python sort is Darwin-pinned. Historical Python sort rejects a bare `--`;
-the canonical C/Linux contract allows the terminator alone but still rejects
-operands. New Python follows that canonical contract. The standardized sort suite
-also includes Linux `/dev/full`; excluded obsolete/POSIX compatibility behavior
-is not imported from Darwin. All languages use Linux symbolic mkdir modes,
-GNU cp's independent force/interactive flags, mv's last-force-or-interactive rule,
-and sort's original-byte tie-break unless unique suppresses it.
+Prompts are minimal (`docs/DECISIONS.md`, "Prompts"): the interface, the behaviour the public
+cases check, the checkpoint's options and the build facts. They name no function, structure or
+algorithm. C is one C11/POSIX file, Rust one std-only Rust 2021 file (rustc 1.85.1), Python one
+std-only program (Python 3.12.8). The Rust and Python prompts are generated from the C prompts
+by `src/harness/prompt_variants.py`.
 
-The historical Python source validator is reused unchanged **inside Docker**:
-nonempty source, in-memory compile without candidate execution or bytecode, and
-build failure on syntax errors. Its temporary host-style launcher is discarded;
-the new adapter launches the pinned sandboxed interpreter directly. Thus original
-source snapshots remain `.py`, and no host interpreter path enters execution.
-Historical Rust safe/std-only constraints and 2021 edition are preserved. Neither
-new Rust nor Python activates C AST/SVF or security analysis; those backends are
-unsupported/unverified for these standardized selectors, not recorded as passes.
+## Judging
 
-The manifest schema, generator workflow, prompt renderer/shared
-automation notice, checkpoint inheritance, immutable bundle staging, public
-repair, promotion and separate held-out recording are reused. Narrow selector
-branches route build/public/hidden/boundary commands through Docker, bypass native
-Rust preflight only for standardized selectors, and disable unsupported analysis.
-Docker preflight occurs before starting a real standardized run. Noncanonical
-command overrides are rejected. Infrastructure errors return 2 and stop repair;
-candidate build/test failures return 1. No native-host fallback exists.
+- Each case is compared on exit status, stdout and stderr (per the case's assertion policy),
+  and on the resulting files: paths, types, contents, symlink targets and modes.
+- Cases run as UID 1000 with a fixed umask, locale C and TZ=UTC.
+- Out of scope: cross-device fallback for transfers, ownership/ACL/xattr preservation, and
+  anything sort does beyond stdin, bytes and its listed options.
+- A build or test failure exits 1; an infrastructure error exits 2 and stops repair. There is
+  no fallback to the host.
+- Held-out results stay with the controller and never reach repair feedback.
+- Passing finitely many cases does not prove equivalence to GNU.
 
-## Oracle, provenance and test isolation
+## Isolation
 
-GNU Coreutils **9.11** runs in the pinned Linux oracle image. GNU grep is not a
-Coreutils program: grep expectations were frozen independently with GNU grep
-**3.12** through `coreutils/images.lock.json`. The grep source archive,
-binary and immutable image identities are recorded in that lock and in the grep
-suite manifest. No host or unpinned grep fallback exists. The Coreutils Dockerfile checks
-the source tarball SHA256 before building, pins Debian snapshot 20250201T000000Z,
-GCC 12.2.0 and Python 3.12.8. The original C engines, runners, config readers and
-property checks are reused. They compare status, stdout/stderr according to each
-case's assertion policy, filesystem paths/types/content, symlink targets and modes.
-Tests exercise permissions as UID 1000 with controlled umask, locale C and UTC.
-The contract excludes full GNU functionality: no transfer EXDEV fallback or
-ownership/ACL/xattr preservation; sort remains stdin-only, byte oriented and
-restricted to its listed ordering/check options. Finite coverage is not a proof
-of equivalence across all possible inputs.
+The host only moves bytes and orchestrates. Compilation (or Python syntax checking) runs
+unprivileged in a compiler container. Every case runs in its own throwaway container that
+receives only that case's inputs and the candidate, never expected results or other cases:
 
-Public bundles contain only current and preceding cases, pruned runtime/property
-code and a language-specific Docker judge wrapper. They contain no generators,
-full suite manifests, archived revisions, hidden cases or future-feature inputs.
-All 60 bundles were fingerprinted and checked for held-out identifying values.
-The sole shared-diagnostic scan exception remains the fixed GNU ENOSPC message;
-exact judging assertions are unchanged, and an injected hidden identifier is
-detected. Hidden reports stay controller-only and never become repair feedback.
+- no network, read-only root, `no-new-privileges`, 1 CPU, 768 MB, 64 PIDs, a wall-clock timeout;
+- a root supervisor with a few setup capabilities prepares the fixtures, then drops to
+  1000:1000 with no groups, no capabilities and `no_new_privs` before running the candidate;
+- the harness is root-only, the worker's source arrives on stdin, and `/opt/gnu`, `/usr/bin`,
+  `/home` and similar directories are hidden behind empty root-only mounts, so no oracle,
+  system tool or shell can be read or run;
+- the case directory and the candidate's own HOME are the only writable places;
+- the candidate also has CPU, memory, file-size and descriptor limits.
 
-The C oracle rerun generated each corpus twice with byte-identical results and
-passed every checkpoint/split plus 30 controlled expected-result mutations.
-Public corpus bytes are identical before/after rename. Held-out case dictionaries
-and expected outcomes are identical; regenerated provenance changes only the
-benchmark label, with its corpus fingerprint correctly recomputed. Published
-original corpus bytes/hashes remain preserved. Metadata still containing the old
-protocol identifier is intentional, not an active path.
+`tests/unit/test_case_sandbox.py` checks all of this by running a hostile probe
+(`tests/fixtures/sandbox/probe.c`) through the real case runner. Docker shares the host
+kernel, so it is no defence against kernel exploits or a compromised daemon.
 
-The original wrapper interface is retained, but its implementation now calls the
-mandatory Docker transport. Legacy `record_linux_*` maintenance entry points
-delegate to consolidated recorders; their previous source is archived so they
-cannot accidentally overwrite prior C evidence with an obsolete report.
+## Images
 
-## Execution isolation
-
-The host performs transport and orchestration only. A compiler container receives
-source bytes; Rust/C compilation or Python source validation runs non-root inside
-Linux. The trusted judge container holds the chosen corpus but never executes
-candidates. Each candidate case gets a fresh container receiving only that case's
-input fields and executable/source bytes, with no expected results or other cases.
-
-A trusted supervisor (root, with only CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,
-SETUID and SETGID) prepares the fixtures, hands the case directory (and, for mv's
-cross-device cases, its second-filesystem directory) to uid/gid 1000, closes
-descriptors and drops to 1000/1000 with no supplementary groups, no capabilities
-and no_new_privs before exec; the child checks this and refuses to run otherwise.
-There is no chroot: the candidate runs in the throwaway case container's own
-read-only root, with its normal libc and `/proc`, so library calls that need
-`/proc/self/fd` (`lchmod`, `fchmodat(AT_SYMLINK_NOFOLLOW)`) behave as in the
-oracle freeze. Nothing it must not read is reachable by that user: the harness
-modules are root-only (0700/0600) under `/tmp/harness`, expected results and other
-cases never enter the container (one case per container), the worker source
-arrives on stdin (not the command line), and `/opt/gnu`, `/usr/bin`, `/usr/sbin`,
-`/usr/libexec`, `/output`, `/work`, `/home`, `/root` and similar directories are
-masked by empty root-only mounts, so no oracle binary, system utility or shell can
-be read or run. `/tmp` is root's 0755 and `/dev/mqueue` is closed, so the case
-directory is the only writable place. Python candidates run with the pinned
-interpreter and standard library (`-I -B`), whose runtime is checked as the
-candidate user before execution, so a missing runtime is infrastructure failure.
-`tests/unit/test_case_sandbox.py` runs a hostile probe (`tests/fixtures/sandbox/probe.c`)
-through the real case worker to check all of this.
-
-Containers use no external networking, read-only roots, no-new-privileges, bounded
-tmpfs, CPU/memory/PID limits and wall-clock timeouts. Children have CPU, address-space,
-file-size and descriptor limits (the container PID limit bounds processes); output capture is bounded. Fixture state resets
-per case. The supervisor alone receives limited setup capabilities, never a
-privileged container. Candidate startup/runtime overhead is included in its timeout;
-the same limits apply across languages. Docker shares a kernel and is not
-a complete defense against kernel exploits, side channels or daemon compromise.
-Host-side agents/controllers still require appropriate access control.
-
-## Building and validating the images
-
-All images come from `docker/Dockerfile` (the build context is `src/`):
+`coreutils/images.lock.json` pins every image by ID. The archives are kept outside the
+repository (see the `*_distribution` entries in the lock). To rebuild from `docker/Dockerfile`:
 
 ```bash
 docker build -f docker/Dockerfile --target oracle    -t agentic-linux-utilities      src
 docker build -f docker/Dockerfile --target rust-jail -t agentic-linux-utilities-rust src
-docker image inspect agentic-linux-utilities agentic-linux-utilities-rust --format '{{.Id}}'
 ```
 
-`oracle` holds the GNU Coreutils 9.11 and GNU grep 3.12 reference binaries; `rust-jail`
-is the Rust 1.85.1 candidate compiler (C candidates use the pinned Python base image).
-Compare the IDs with `coreutils/images.lock.json`. Inputs are pinned, but bit-identical
-rebuilds are not claimed: for new IDs, copy the lock, update only verified IDs and set
-`LINUX_BENCHMARK_LOCK=/absolute/path/to/that-lock.json`. Archive images with
-`docker save` for official runs. Use `--platform linux/arm64` for ARM64 and record
-those IDs in a separate lock with platform `linux/arm64`; AMD64 evidence establishes
-no ARM64 result.
+`oracle` holds the GNU reference binaries and is also the case sandbox; `rust-jail` compiles
+Rust; C compiles in the pinned Python image. Rebuilds are not bit-identical: for new IDs,
+copy the lock, change only the verified IDs, and point `LINUX_BENCHMARK_LOCK` at the copy.
+An ARM64 run needs its own lock with platform `linux/arm64`.
 
-To re-check the frozen corpora against the oracle (trusted inputs only, never a
-candidate), run the corpus validator inside the oracle image with a fresh output
-directory. `/tmp` must allow exec (sort's `--compress-program` cases run a script
-from the fixture), and the validator checks the architecture and image ID it is given:
+## Re-checking the corpora
+
+Run the validator inside the oracle image on native x86_64. Under emulation (Rosetta), some
+cases fail for reasons that have nothing to do with the binaries.
 
 ```bash
 mkdir oracle-check-new
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /tmp:exec,size=2g --tmpfs /home/benchmark -v "$PWD:/work:ro" -v "$PWD/oracle-check-new:/output" \
-  -e BENCHMARK_ARCH=x86_64 -e BENCHMARK_IMAGE_ID="$(docker image inspect -f '{{.Id}}' agentic-linux-utilities)" \
-  agentic-linux-utilities python3 src/harness/linux_benchmark.py validate \
-  --utility c-cp --utility c-mv --utility c-mkdir --utility c-sort --utility c-grep \
-  --output /output/validated
+  -e BENCHMARK_ARCH=x86_64 -e BENCHMARK_IMAGE_ID="$(docker image inspect -f '{{.Id}}' IMAGE)" \
+  IMAGE python3 src/harness/linux_benchmark.py validate \
+  --utility c-cp --utility c-mv --utility c-mkdir --utility c-sort --output /output/validated
 ```
 
-Each `validated/c-UTILITY/` has the layout of `coreutils/UTILITY/testcases/`:
-`visible/cases.json.gz` and `hidden/cases.json.gz` must equal the committed corpora
-byte for byte (`cmp`), and `harness/MANIFEST.json` and `harness/validation.json`
-replace their committed counterparts after a deliberate refreeze. GNU grep is not in
-the coreutils image: validate `c-grep` alone in `agentic-grep-oracle:latest`.
+Use the lock's `oracle_image` for cp, mv, mkdir and sort. It has no grep, so validate `c-grep`
+on its own in `grep_oracle_image`. A fresh `oracle` build has both, so it can validate all five
+in one run.
 
-See the [grep extension addendum](grep-addendum.md) for the separately recorded
-15-configuration validation, counts, fingerprints and remaining readiness limits.
+Then check the output in `validated/c-UTILITY/`:
 
-## Audit of original mkdir architecture
+- `visible/cases.json.gz` must match the committed file byte for byte.
+- `hidden/cases.json.gz` records the image ID, so compare it case by case. With the committed
+  `image_id` restored and recompressed inside the image, it matches byte for byte (the host's
+  zlib can compress differently).
+- Copy `harness/validation.json` over the committed one. Replace `harness/MANIFEST.json` only
+  after a deliberate refreeze.
 
-The original `prompts/mkdir/` ladder is Base, parents, mode. Its implementation
-is a single C source and direct compiler command. The original mode prompt
-still cites 9.4 and describes a 0777 symbolic departure, whereas its suite pins
-9.11 and Darwin. Reusing the prompt unchanged would contradict a Linux oracle.
+## History
 
-`config.json` pins platform, oracle version, flag/tag filtering and executable
-paths. `config.py` supplies JSON/dotted-key access. `judge_candidate.sh` creates
-a temporary configuration with the checkpoint's cumulative flags, discovers
-compressed suites, and invokes `runner.py`; it does not edit committed config.
-
-The runner selects cases by required flags and excluded tags, tests exit status,
-stdout, stderr and post-operation trees, dispatches property assertions, and
-reports per-case and aggregate verdicts. `engine.py` creates a fresh temporary
-filesystem per case, applies fixtures and permission faults, sets locale and
-umask, executes with time/resource limits, and snapshots types, modes and links.
-Symlink metadata is canonicalized separately from observable directory modes.
-Permission-sensitive cases cannot meaningfully run as root.
-
-`corpus/corpus.py`, `model/flags.py`, `model/constraints.py`,
-`gen/combos.py` and `gen/curated_cases.py` supply discriminating fixtures,
-option combinations, negative rules, curated cases, faults and deterministic
-random scenarios. `gen/freeze.py` captures GNU results through the same engine;
-`gen/generate.py` writes deterministic compressed suites and an inventory.
-`selfcheck.sh` verifies platform/oracle identity, repeated generation and corpus
-comparison, oracle self-pass, then rejects deliberately wrong behaviors.
-`gen/heldout.py` derives structural duals with independent concrete paths/modes
-and refreezes their expectations; they live outside public `suites/`.
-
-Reused in the new namespace: runtime engine, runner, config reader, judge wrapper,
-property assertions, and in-scope public/held-out input definitions. Original
-expectations and platform declarations were **not** copied as Linux truth.
-The new shared freezer uses the established engine/result schemas, but replaces
-the historical generation/selfcheck entry points with a Docker-only path.
-Original generator models remain untouched. Input provenance hashes are in
-[input-provenance.json](input-provenance.json).
-
-Transfer cases come from `tests/reference_generators/transfer_cases.py` and
-their runtime from the existing transfer suites. No Rust/Python implementation
-was read or copied into a candidate. Force-only mv cases have been retagged
-for the new force-before-interactive sequence.
-
+The original per-language suites (`tests/*-test-suite/`) and their generators are kept for
+reference. The benchmark reuses their engines, runners and case definitions, but every expected
+result was refrozen against the Linux oracle; none was copied from the old Darwin runs. One
+deliberate difference: mv introduces `-f` before `-i` in every language. The input
+hashes are in [input-provenance.json](input-provenance.json); grep's freeze is in the
+[grep addendum](grep-addendum.md).

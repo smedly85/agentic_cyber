@@ -177,7 +177,7 @@ MOUNT_NOT_VISIBLE = "bind source path does not exist"
 
 def run_container(spec: docker.ContainerSpec, timeout: float, attempts: int = 3, wait_s: float = 5.0) -> docker.RunResult:
     """docker.run, retried only when Docker Desktop does not yet see a mount
-    folder the shim just created (seen on vessel after hours of use). Any other
+    folder the shim just created (seen on a Mac host after hours of use). Any other
     failure, and the container itself once started, is never retried."""
     for attempt in range(1, attempts + 1):
         result = docker.run(spec, timeout=timeout)
@@ -206,7 +206,7 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> int:
     # folder has a new name, and agent-work/ itself is never deleted: Docker
     # Desktop can keep a deleted path in its file-sharing view and then refuse
     # to mount a folder recreated at the same path ("bind source path does not
-    # exist"), which broke every repair session on vessel.
+    # exist"), which broke every repair session on that host.
     agent_root = Path(os.environ.get("LINEAGE_AGENT_DIR") or workdir.parent / "agent")
     sdir = next_session_dir(agent_root.parent)
     sdir.mkdir()

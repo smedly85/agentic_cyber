@@ -293,7 +293,7 @@ def test_run_record_has_one_copy_of_every_field(tmp_path):
     state(record, "run", "--plan-json", plan_json(), "--lineage-ids", "lineage-001,",
           "--judging-json", json.dumps({"docker": {"platform": "linux/amd64", "grep_version": "3.12",
                                                    "oracle_amd64_manifest": "sha256:x"},
-                                        "execution_profile": {"mode": "vessel-8g"}}))
+                                        "execution_profile": {"mode": "emulated-8g"}}))
     state(record, "init", "--lineage-id", "lineage-001")
     stage_dir = tmp_path / "out" / "lineage-001" / "000"
     checkpoint(stage_dir, [3, 10], (9, 10))
@@ -304,7 +304,7 @@ def test_run_record_has_one_copy_of_every_field(tmp_path):
     data = json.loads(record.read_text())
     assert data["sampling"]["temperature"] == 0.7 and data["agent"] == {"topology": "single"}
     # Only what applies to this utility: no grep fields, no manifests.
-    assert data["judging"] == {"platform": "linux/amd64", "execution_profile": "vessel-8g"}
+    assert data["judging"] == {"platform": "linux/amd64", "execution_profile": "emulated-8g"}
     assert [c["id"] for c in data["checkpoints"]] == ["000", "001", "002", "003"]
     lineage = data["lineages"]["lineage-001"]
     stage = lineage["stages"][0]
@@ -442,7 +442,7 @@ def test_keys_are_removed_from_kept_copies_even_when_the_original_is_read_only(t
     from src.sandbox import docker
     original = tmp_path / "trajectory-worker.json"
     original.write_text('{"api_key": "sk-secret-123", "msg": "hi"}')
-    original.chmod(0o444)  # as on vessel, where the container's user owns it
+    original.chmod(0o444)  # as on a host where the container's user owns it
     assert docker.scrub_secrets(tmp_path, ["sk-secret-123"]) == 0  # skipped, no crash
     kept = tmp_path / "kept.json"
     docker.copy_scrubbed(original, kept, ["sk-secret-123"])

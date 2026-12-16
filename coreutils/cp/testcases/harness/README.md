@@ -1,70 +1,50 @@
-# Linux utilities: c-cp
+# cp test cases
 
-Linux GNU Coreutils 9.11 frozen expectations are in `../visible/cases.json.gz`
-(shipped to agents as `suites/linux.json.gz`) and the separate controller-only
-`../hidden/cases.json.gz`. `MANIFEST.json` records input, corpus, oracle and
-environment hashes. `validation.json` records
-the oracle job; separate adapter evidence is under `docs/benchmarks/validation-amd64`.
-Inputs and case fragments in `../gen/` are never staged for agents.
-All candidate operations require the Docker adapter and controller `HELDOUT_ROOT`.
-See `coreutils/docs/benchmark.md` for scope and reproduction commands.
+The test cases for `c-cp`, `rust-cp` and `py-cp`, frozen from GNU cp 9.11 on Linux.
+
+| Path | What |
+|---|---|
+| `../visible/cases.json.gz` | public cases; agents get the selected ones as `suites/linux.json.gz` |
+| `../hidden/cases.json.gz` | held-out cases; controller only |
+| `../gen/` | unfrozen inputs, case fragments (`cases/*.json`) and `casekit.py`; never shown to agents |
+| `engine.py`, `runner.py`, `config.json`, `props.py` | the judge's runtime |
+| `MANIFEST.json`, `validation.json` | corpus hashes, and the last oracle check |
 
 ## Corpus
 
-979 public cases and 979 held-out cases. Every public case has exactly one
-held-out dual (`dual_of`): the same options, structure and behaviour under test,
-with different names, contents, sizes, suffixes and answers.
+979 public and 979 held-out cases. Each public case has one held-out twin (`dual_of`) with
+the same options and behaviour but different names, contents and answers.
 
-| Group | Public | Held-out |
-|---|---|---|
-| original -f/-i/-r ladder | 66 | 66 |
-| option grammar, usage and diagnostics | 139 | 139 |
-| overwrite, update, interactive, same-file | 157 | 157 |
-| backups (-b, -S, --backup, environment) | 196 | 196 |
-| directories, --parents, recursion | 90 | 90 |
-| symlinks, hard links, dereference modes | 167 | 167 |
-| attributes, preserve, sparse/reflink, content | 164 | 164 |
-| **total** | **979** | **979** |
+| Group | Cases (each set) |
+|---|---|
+| original `-f`/`-i`/`-r` ladder | 66 |
+| option grammar, usage, diagnostics | 139 |
+| overwrite, update, interactive, same file | 157 |
+| backups (`-b`, `-S`, `--backup`, environment) | 196 |
+| directories, `--parents`, recursion | 90 |
+| symlinks, hard links, dereferencing | 167 |
+| attributes, `--preserve`, sparse/reflink, contents | 164 |
 
-A checkpoint runs only the cases whose `flags` are all implemented (a case
-listing `absent_flags` also needs those options to be unimplemented; the
-current corpus has none). Since the option-spelling rule (`src/harness/checkpoint_scope.py`), a checkpoint
-also drops every case whose argv, fixtures, environment or expected output spell an
-option the checkpoint does not implement (a later checkpoint's, or one outside the
-ladder; `--help`/`--version` exempt), together with its dual in the other corpus.
-Bundle, visible judge and held-out judge share that selection and see cases under
-neutral ids (`case-0001`, ...) without tags or flags. In scope per checkpoint
-(before the rule in brackets):
+How many cases each checkpoint runs is in
+[benchmark.md](../../../docs/benchmark.md#utilities).
 
-| Checkpoint | Implemented | Public | Held-out |
-|---|---|---|---|
-| 000 base | none | 137 [148] | 137 [148] |
-| 001 force | -f | 161 [172] | 161 [172] |
-| 002 interactive | -f -i | 198 [209] | 198 [209] |
-| 003 recursive | -f -i -r | 301 [306] | 301 [306] |
-| GNU cp (`--all-flags`) | all | 979 | 979 |
+## Case format
 
-## Case fields
+A case has `args`, a `fixture`, the `flags` it uses and what to observe. The judge compares
+exit status, stdout, stderr and the resulting tree (each path's type, a file's content
+digest, a symlink's target) with what GNU cp produced.
 
-Each case gives `args`, a `fixture`, the `flags` it uses and what to observe.
-Every observation is compared with what GNU cp 9.11 produced: exit status,
-stdout, stderr and the resulting tree (`expected_tree`: the type of every path, plus a
-file's contents digest and a symlink's target).
+- **Fixture entries:** `file`, `dir`, `symlink`, `fifo`, `socket`, `hardlink`. Files can be
+  sparse (`size`, `extents`), and any entry can set `mtime_ns`/`atime_ns`.
+- **Environment:** `umask` (default `0022`) and `env` (`SIMPLE_BACKUP_SUFFIX`,
+  `VERSION_CONTROL`, `POSIXLY_CORRECT`).
+- **Optional observations:** `mode_paths` (permission bits), `link_paths` (link count and
+  shared inodes), `time_paths`/`atime_paths` (exact or `"fresh"`), `alloc_paths` (holes and
+  extents).
+- **stderr** is checked as empty or not (`stderr_class`), against a required message
+  (`stderr_regex`) or byte for byte (`stderr_b64`).
 
-Fixture entries are `file`, `dir`, `symlink`, `fifo`, `socket` and `hardlink`
-(`target` is the root-relative path of an earlier non-directory entry). Regular
-files may set `size` (unwritten bytes are holes), `dense`, `fill_b64` and
-`extents`; any entry may set `mtime_ns`/`atime_ns`. A case may set `umask`
-(default `0022`) and `env` (`SIMPLE_BACKUP_SUFFIX`, `VERSION_CONTROL`,
-`POSIXLY_CORRECT`).
+## Adding cases
 
-Optional observations:
-
-- `mode_paths`: permission bits of the listed paths.
-- `link_paths`: `nlink` and `inode_peers` (other paths sharing the inode).
-- `time_paths` / `atime_paths`: `mtime_ns` / `atime_ns`, exact or `"fresh"`
-  (set by cp during the run).
-- `alloc_paths`: `allocation` (`empty`, `hole`, `sparse`, `dense`) and
-  `data_extents` (4 KiB granular on tmpfs).
-- stderr: `stderr_class` (empty or not), `stderr_regex` (a required message),
-  or `stderr_b64` (the exact bytes).
+See the "Adding cases" section of `coreutils/mv/testcases/harness/README.md`; cp's
+`../gen/casekit.py` takes the same commands.

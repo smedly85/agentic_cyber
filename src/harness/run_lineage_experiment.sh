@@ -15,7 +15,7 @@
 #   python3 src/harness/analyze_lineages.py --lineage-root <output-dir>
 
 set -uo pipefail
-if [[ "${VESSEL_DIAGNOSTIC_ROSETTA:-0}" != 0 ]]; then
+if [[ "${ROSETTA_DIAGNOSTIC:-0}" != 0 ]]; then
     echo 'error: Rosetta diagnostics cannot run as formal development traces' >&2
     exit 2
 fi

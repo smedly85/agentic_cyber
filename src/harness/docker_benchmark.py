@@ -45,9 +45,9 @@ class InfrastructureError(RuntimeError):
 
 def lock_path():
     path = Path(os.environ.get('LINUX_BENCHMARK_LOCK', os.environ.get('C_BENCHMARK_LOCK', ROOT / 'coreutils/images.lock.json')))
-    if os.environ.get('LINUX_BENCHMARK_PROFILE', 'standard') == 'vessel-8g':
+    if os.environ.get('LINUX_BENCHMARK_PROFILE', 'standard') == 'emulated-8g':
         if not os.environ.get('LINUX_BENCHMARK_LOCK') or not path.is_absolute():
-            raise InfrastructureError('vessel-8g requires an explicit absolute LINUX_BENCHMARK_LOCK')
+            raise InfrastructureError('emulated-8g requires an explicit absolute LINUX_BENCHMARK_LOCK')
         legacy = os.environ.get('C_BENCHMARK_LOCK')
         if legacy and Path(legacy).resolve() != path.resolve():
             raise InfrastructureError('conflicting benchmark locks; unset C_BENCHMARK_LOCK')
@@ -69,25 +69,25 @@ def settings():
 
 def execution_profile():
     profile = os.environ.get('LINUX_BENCHMARK_PROFILE', 'standard')
-    if profile not in ('standard', 'vessel-8g'):
-        raise InfrastructureError('invalid LINUX_BENCHMARK_PROFILE; use standard or vessel-8g')
-    mode = os.environ.get('VESSEL_DIAGNOSTIC_ROSETTA', '0')
+    if profile not in ('standard', 'emulated-8g'):
+        raise InfrastructureError('invalid LINUX_BENCHMARK_PROFILE; use standard or emulated-8g')
+    mode = os.environ.get('ROSETTA_DIAGNOSTIC', '0')
     if mode not in ('0', '1'):
-        raise InfrastructureError('invalid VESSEL_DIAGNOSTIC_ROSETTA value')
+        raise InfrastructureError('invalid ROSETTA_DIAGNOSTIC value')
     if mode == '1':
         if profile != 'standard':
-            raise InfrastructureError('vessel-8g cannot be combined with unlimited diagnostics')
-        return {'mode': 'vessel-rosetta-diagnostic', 'rlimit_as_bytes': None,
+            raise InfrastructureError('emulated-8g cannot be combined with unlimited diagnostics')
+        return {'mode': 'rosetta-diagnostic', 'rlimit_as_bytes': None,
                 'diagnostic_only': True, 'formal_result': False}
-    return {'mode': profile, 'rlimit_as_bytes': 8 * 1024**3 if profile == 'vessel-8g' else 256 * 1024**2}
+    return {'mode': profile, 'rlimit_as_bytes': 8 * 1024**3 if profile == 'emulated-8g' else 256 * 1024**2}
 
 
 def command(action, name, language='c'):
     config = settings()
     profile = execution_profile()
-    if profile.get('diagnostic_only') or profile['mode'] == 'vessel-8g':
+    if profile.get('diagnostic_only') or profile['mode'] == 'emulated-8g':
         if config['platform'] != 'linux/amd64':
-            raise InfrastructureError('Vessel execution requires linux/amd64')
+            raise InfrastructureError('emulated execution requires linux/amd64')
     arch = 'x86_64' if config['platform'] == 'linux/amd64' else 'aarch64'
     args = ['docker', 'run', '--rm', '--name', name, '--platform', config['platform'],
             '--network', 'none', '--read-only', '--cap-drop', 'ALL',
@@ -104,7 +104,7 @@ def command(action, name, language='c'):
     # Always override image ENV defaults; the reported profile must be the one
     # received by the trusted worker, including when standard is selected.
     args += ['-e', 'BENCHMARK_DIAGNOSTIC_ROSETTA=' + ('1' if profile.get('diagnostic_only') else '0'),
-             '-e', 'BENCHMARK_EXECUTION_PROFILE=' + ('vessel-8g' if profile['mode'] == 'vessel-8g' else 'standard')]
+             '-e', 'BENCHMARK_EXECUTION_PROFILE=' + ('emulated-8g' if profile['mode'] == 'emulated-8g' else 'standard')]
     if action == 'case':
         # The supervisor starts as root only to give the case directory to the
         # candidate user, inspect it afterwards and drop to uid/gid 1000 before

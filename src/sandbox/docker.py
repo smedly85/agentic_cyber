@@ -219,7 +219,7 @@ def scrub_secrets(root: Path, secrets: list[str]) -> int:
     container (mini-swe-agent writes its model kwargs into trajectory-*.json) can copy them
     into session outputs. Run after the container exits, so a killed session is covered too.
 
-    A file the container's user wrote may not be writable here (on vessel Docker runs as
+    A file the container's user wrote may not be writable here (on a shared Mac Docker can run as
     another macOS user); it is skipped. Such files live in scratch and are deleted, and
     whatever is kept is copied out with copy_scrubbed, which removes the keys itself.
     """

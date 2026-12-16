@@ -42,7 +42,7 @@ python3 -m src lineage --utility c-cp --lineages 1 --temperature 0.7 --output-di
 
 Lineage judging uses the benchmark images pinned in `coreutils/images.lock.json`
 (`LINUX_BENCHMARK_LOCK` points at another lock). On an Apple Silicon Mac the frozen x86_64 corpora
-run under emulation: use an amd64 oracle lock and `LINUX_BENCHMARK_PROFILE=vessel-8g`. Those
+run under emulation: use an amd64 oracle lock and `LINUX_BENCHMARK_PROFILE=emulated-8g`. Those
 results are plumbing checks, not paper numbers.
 
 Useful settings: `agent.topology` (`single`, `planner_worker`, `orchestrator`), `agent.step_limit`,

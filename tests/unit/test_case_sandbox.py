@@ -221,9 +221,13 @@ def test_live_candidate_cannot_read_harness_oracle_or_supervisor(selector, probe
                   "exec-shell", "list-work", "read-shadow"):
         assert report[check] in DENIED, (check, report[check])
     assert report["supervisor-cmdline-has-source"] == "no"
-    # Nothing else under the temporary directory belongs to the candidate: the
-    # only other entries are the root-only harness, the second filesystem's
-    # root and the root-owned candidate directory, and none is writable.
+    # The candidate's only own entry under the temporary directory is its
+    # HOME, a child-owned candidate-home-* directory.
+    assert report["own-home"].startswith("candidate-home-"), report.get("own-home")
+    assert report["create-own-home"] == "OK"
+    # Nothing else there belongs to the candidate: the only other entries are
+    # the root-only harness, the second filesystem's root and the root-owned
+    # candidate directory, and none is writable.
     others = {k.split(":", 1)[1]: v for k, v in report.items() if k.startswith("other-tmp-entry:")}
     assert {"harness", "xdev"} <= set(others)
     assert all(n in ("harness", "xdev") or n.startswith("candidate-") for n in others), others
@@ -259,7 +263,9 @@ def test_live_candidate_has_no_network_but_a_normal_proc(selector, probe):
     report = run_probe(selector, probe, LIVE_CASES[selector])
     assert report["connect-tcp"] in {"ENETUNREACH", "EACCES", "EPERM"}
     assert report["connect-udp"] in {"ENETUNREACH", "EACCES", "EPERM"}
-    assert report["non-loopback-interfaces"] == "0"
+    # Down interfaces (inert tunnel devices some kernels add to every
+    # namespace) are tolerated; none may be up.
+    assert report["up-non-loopback-interfaces"] == "0"
     assert report["read-own-binary"] == "OK" and report["list-proc-self-fd"] == "OK"
 
 

@@ -14,7 +14,7 @@
 # reads the outcome from <scratch-dir>/result.json.
 
 set -uo pipefail
-if [[ "${VESSEL_DIAGNOSTIC_ROSETTA:-0}" != 0 ]]; then
+if [[ "${ROSETTA_DIAGNOSTIC:-0}" != 0 ]]; then
     echo 'error: Rosetta diagnostics cannot run as formal checkpoints' >&2
     exit 2
 fi

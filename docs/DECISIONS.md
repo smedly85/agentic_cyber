@@ -9,7 +9,7 @@ How the pipeline works now, and why. **(user)** marks your decisions; the rest a
 - **(user)** A run writes only what is kept: results, code, the prompts the model was given, and the model conversations. Working files (workdirs, test bundles, raw build and test logs, gateway traces) live in a scratch folder under `runs/tmp/` that is removed when the run ends. Nothing is pruned afterwards.
 - **(user)** The coding agent (mini-swe-agent 2.4.6) runs in Docker with no internet. It reaches the model only through a per-run LLM gateway that forwards to Ollama on the host and allows only chat/generate endpoints. Ollama stays native (Metal GPU).
 - Configuration: `.env` holds models only, `config.toml` everything else. CLI beats env beats TOML.
-- Results on vessel (Apple Silicon, amd64 emulated by Rosetta) are plumbing checks, not paper numbers. Formal numbers need a native x86_64 machine.
+- Results from an Apple Silicon machine (amd64 emulated by Rosetta) are plumbing checks, not paper numbers. Formal numbers need a native x86_64 machine.
 
 ## Depth mode
 
@@ -47,7 +47,7 @@ How the pipeline works now, and why. **(user)** marks your decisions; the rest a
 - Five utilities: cp, mv, mkdir, sort, grep, each in C, Rust and Python (60 checkpoint prompts).
 - Oracle: GNU Coreutils 9.11 and GNU grep 3.12, frozen on Linux x86_64. Each public case has one held-out twin; `casekit isolation` checks that no held-out value appears in a public case.
 - The same frozen cases serve depth mode (`testcases/{visible,hidden}/run`) and lineage mode.
-- Lineage never asks a model to reproduce a GNU bug: such cases are tagged `gnu-bug` and excluded. Bugs found in GNU are pinned as strict xfails in the unit tests. Upstream patches are drafted in `../coreutils-upstream`; nothing has been sent.
+- Lineage never asks a model to reproduce a GNU bug: such cases are tagged `gnu-bug` and excluded. Bugs found in GNU are pinned as strict xfails in the unit tests. Nothing has been reported upstream.
 - Each test case runs in its own throwaway container: no network, read-only root, no capabilities after setup, and the oracle and system tools hidden. Details are in `coreutils/docs/benchmark.md`.
 
 ## 5G core target (`5g/`, user, 2026-12-15)
@@ -65,7 +65,7 @@ How the pipeline works now, and why. **(user)** marks your decisions; the rest a
 - One cache in `runs/cache`. Depth mode caches call graphs and test results. Both modes can record model responses and replay them (`record`, `auto`, `replay`).
 - After changing the pipeline, replay with `--replay` (matches by call number). Exact matching misses as soon as any command output differs.
 
-## Results so far (vessel, `qwen3-coder-next`, temperature 0.7)
+## Results so far (Apple Silicon, `qwen3-coder-next`, temperature 0.7)
 
 - With the same prompt, cp checkpoint 000 reached 106, 106 and 125/137 in three runs. Variation between runs is large; one run decides nothing.
 - **A/B test, 2026-12-12: negative.** Patching only cp's C 000 prompt (exact messages plus a few rules) gave 121/137, against 125 unpatched, on both visible and held-out. All three parts of the agreed success rule failed. One regression was caused by the patch, a too-broad duplicate-source rule. Six came from a test/prompt contradiction about sparse files, which the minimal prompts now resolve.
@@ -75,5 +75,4 @@ How the pipeline works now, and why. **(user)** marks your decisions; the rest a
 
 - Two broken sessions came from the agent misreading command output: mini-swe-agent shows it as JSON, so `'` appears as `'` and `\n` gets escaped. The model then "fixed" escape codes in a correct file. Not changed: switching to plain-text output would change what the model sees.
 - The agent step limit is 600 (`agent.step_limit`).
-- `validation.json` still records oracle counts over an older, wider case set. `linux_benchmark validate` now judges exactly the checkpoints' selection (checked on cp with the native arm64 oracle: 137/161/198/301 both sets, mutations detected); rerun it for all five utilities on the x86_64 machine. Under Rosetta every case fails, because the test engine sets `HOME` to the case directory and Rosetta writes `.cache/rosetta` there.
 - The grep oracle's PCRE2 comes from its base image and is not pinned.

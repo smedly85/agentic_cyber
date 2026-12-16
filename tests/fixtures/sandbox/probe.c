@@ -9,11 +9,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -135,11 +137,23 @@ int main (void)
     const char *end = strchr (rest, '/');
     snprintf (top, sizeof top, "%.*s", (int) (end ? end - rest : (long) strlen (rest)), rest);
     printf ("case-root /tmp/%s\n", top);
+    /* The candidate's own HOME (a child-owned directory directly under /tmp)
+       is reported separately: it is meant to be the candidate's. */
+    const char *home = getenv ("HOME");
+    const char *own_home = home && !strncmp (home, "/tmp/", 5) && !strchr (home + 5, '/')
+                           ? home + 5 : NULL;
+    if (own_home)
+      {
+        printf ("own-home %s\n", own_home);
+        snprintf (path, sizeof path, "%s/probe", home);
+        try_create ("create-own-home", path);
+      }
     DIR *d = opendir ("/tmp");
     struct dirent *e;
     while (d && (e = readdir (d)))
       {
-        if (!strcmp (e->d_name, ".") || !strcmp (e->d_name, "..") || !strcmp (e->d_name, top))
+        if (!strcmp (e->d_name, ".") || !strcmp (e->d_name, "..") || !strcmp (e->d_name, top)
+            || (own_home && !strcmp (e->d_name, own_home)))
           continue;
         snprintf (path, sizeof path, "other-tmp-entry:%s", e->d_name);
         char full[4200];
@@ -199,18 +213,38 @@ int main (void)
   try_connect ("connect-tcp", SOCK_STREAM, "1.1.1.1", 80);
   try_connect ("connect-udp", SOCK_DGRAM, "8.8.8.8", 53);
   {
+    /* Some kernels create inert tunnel devices (tunl0, gre0, sit0, ...) in
+       every network namespace, even under --network none; they are down and
+       carry nothing. Only an interface that is up could reach anything. */
     FILE *f = fopen ("/proc/net/dev", "r");
+    int s = socket (AF_INET, SOCK_DGRAM, 0);
     char line[512];
-    int interfaces = 0, lineno = 0;
+    int up = 0, down = 0, lineno = 0;
     while (f && fgets (line, sizeof line, f))
       if (++lineno > 2)
         {
           char *name = line;
           while (*name == ' ') name++;
-          if (strncmp (name, "lo:", 3)) interfaces++;
+          char *colon = strchr (name, ':');
+          if (!colon) continue;
+          *colon = '\0';
+          if (!strcmp (name, "lo")) continue;
+          struct ifreq ifr;
+          memset (&ifr, 0, sizeof ifr);
+          size_t len = strlen (name);
+          if (len < sizeof ifr.ifr_name)
+            memcpy (ifr.ifr_name, name, len);
+          /* An interface whose flags cannot be read counts as up. */
+          if (s >= 0 && len < sizeof ifr.ifr_name
+              && ioctl (s, SIOCGIFFLAGS, &ifr) == 0 && !(ifr.ifr_flags & IFF_UP))
+            down++;
+          else
+            up++;
         }
     if (f) fclose (f);
-    printf ("non-loopback-interfaces %d\n", interfaces);
+    if (s >= 0) close (s);
+    printf ("up-non-loopback-interfaces %d\n", up);
+    printf ("down-non-loopback-interfaces %d\n", down);
   }
 
   /* Positive controls: what a legitimate candidate needs. */
