@@ -124,6 +124,8 @@ class MiniSweAgentGenerator:
             "step_limit": cfg["agent"]["step_limit"],
             "wall_time_s": int(timeout),
             "command_timeout_s": int(cfg["agent"].get("command_timeout_s", 900)),
+            "context_tokens": int(cfg["agent"].get("context_tokens", 0) or 0),
+            "lenient_actions": bool(cfg["agent"].get("lenient_actions", False)),
             "token_budget": cfg["retry"]["token_budget"],
             "project": "/work/project",
             "context": "/src/session/context.json",

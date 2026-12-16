@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -39,7 +40,7 @@ from jinja2 import StrictUndefined, Template
 import minisweagent
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.environments.local import LocalEnvironment
-from minisweagent.exceptions import LimitsExceeded
+from minisweagent.exceptions import FormatError, LimitsExceeded
 from minisweagent.models import get_model_class
 
 SESSION = Path("/src/session/session.json")
@@ -97,6 +98,57 @@ def make_model(session: dict[str, Any], role: str):
     model = model_class(model_name=spec["model"], model_kwargs=kwargs, cost_tracking="ignore_errors", **extra)
     if hasattr(model, "_query"):
         model._query = streamed(model._query)
+    if (session.get("lenient_actions") and session["model_class"].endswith("textbased")
+            and hasattr(model, "_parse_actions")):
+        lenient_parsing(model)
+    return model
+
+
+# ------------------------------------------------------------------ lenient actions
+
+_OPENER = re.compile(r"```mswea_bash_command[ \t]*\n")
+TOOL_TAG_CLOSE = re.compile(
+    r"^[ \t]*</(?:function|parameter|invoke|tool_call|mswea_bash_command)>[ \t]*$", re.M)
+
+
+def lenient_actions(content: str) -> list[dict[str, str]] | None:
+    """The one command in a block the model closed with a tool-call tag, or None.
+
+    Some models open ```mswea_bash_command correctly but end the block with a
+    leftover tag such as </function> instead of the closing fence. This accepts
+    exactly that: one opener, then a line holding only such a tag. A reply with
+    no closing line was cut off and is never accepted, since running half a
+    command (say, half of a heredoc that rewrites the source) does damage.
+    """
+    openers = list(_OPENER.finditer(content))
+    if len(openers) != 1:
+        return None
+    body = content[openers[0].end():]
+    close = TOOL_TAG_CLOSE.search(body)
+    if close is None:
+        return None
+    command = body[:close.start()].strip()
+    if not command or "```" in command:
+        return None
+    return [{"command": command}]
+
+
+def lenient_parsing(model: Any) -> Any:
+    """Make `model` fall back to `lenient_actions` when its own parser finds no action."""
+    strict = model._parse_actions
+    model.lenient_parses = 0
+
+    def parse(response, *args, **kwargs):
+        try:
+            return strict(response, *args, **kwargs)
+        except FormatError:
+            actions = lenient_actions(response.choices[0].message.content or "")
+            if actions is None:
+                raise
+            model.lenient_parses += 1
+            return actions
+
+    model._parse_actions = parse
     return model
 
 
@@ -123,6 +175,107 @@ def _obs_template(model_cfg: dict[str, Any]) -> str:
         "observation_template",
         "<returncode>{{output.returncode}}</returncode>\n<output>\n{{output.output}}</output>",
     )
+
+
+# ------------------------------------------------------------------ context window
+
+_RETURNCODE = re.compile(r"<returncode>(-?\d+)</returncode>")
+OBSERVATION_ROLES = ("user", "tool")
+
+
+def _text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if content is None:
+        return ""
+    return content if isinstance(content, str) else json.dumps(content, default=str)
+
+
+def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    """A conservative token estimate: about 3 characters per token for code and output."""
+    return sum(len(_text(m)) for m in messages) // 3
+
+
+def _masked(message: dict[str, Any]) -> dict[str, Any]:
+    text = _text(message)
+    code = _RETURNCODE.search(text)
+    stub = ((f"<returncode>{code.group(1)}</returncode>\n" if code else "")
+            + f"<output omitted: {len(text)} characters from an earlier step; "
+            "rerun the command if you need it again>")
+    if len(stub) >= len(text):
+        return message
+    return {**message, "content": stub}
+
+
+def fit(messages: list[dict[str, Any]], budget_tokens: int,
+        keep_recent: int = 10) -> tuple[list[dict[str, Any]], bool]:
+    """The copy of the conversation sent to the model, and whether it was trimmed.
+
+    The system message, the task (the first user message) and everything the
+    model wrote are kept. Command outputs older than the last `keep_recent`
+    steps are replaced by a stub that keeps the return code; if the request is
+    still over `budget_tokens`, the oldest steps are dropped and one note says
+    so. The task and the last step are never dropped. `messages` itself is
+    never changed. A budget of 0 turns all of this off.
+    """
+    if budget_tokens <= 0:
+        return messages, False
+    task = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
+    if task is None:
+        return messages, False
+    head, rest = list(messages[:task + 1]), messages[task + 1:]
+    # A step is one assistant message and the observations that follow it.
+    steps: list[list[dict[str, Any]]] = []
+    for message in rest:
+        if message.get("role") == "assistant" or not steps:
+            steps.append([])
+        steps[-1].append(message)
+    trimmed = False
+    for step in steps[:-keep_recent] if keep_recent > 0 else steps:
+        for i, message in enumerate(step):
+            if message.get("role") in OBSERVATION_ROLES:
+                masked = _masked(message)
+                if masked is not message:
+                    step[i] = masked
+                    trimmed = True
+    dropped = 0
+    note = lambda n: {"role": "user", "content": (
+        f"<note>{n} earlier steps were removed to fit the context window.</note>")}
+    while len(steps) > 1 and estimate_tokens(
+            head + ([note(dropped)] if dropped else []) + [m for s in steps for m in s]) > budget_tokens:
+        steps.pop(0)
+        dropped += 1
+    if dropped:
+        head.append(note(dropped))
+        trimmed = True
+    return head + [m for s in steps for m in s], trimmed
+
+
+class ContextWindow:
+    """Model wrapper that sends `fit(messages)` instead of the whole conversation.
+
+    The agent keeps its complete history (and its saved trajectory); only the
+    request is trimmed. It sits outside the response cache, so cached entries
+    are keyed on what was actually sent.
+    """
+
+    def __init__(self, inner: Any, budget_tokens: int, keep_recent: int = 10):
+        self.__dict__.update(_inner=inner, budget_tokens=budget_tokens, keep_recent=keep_recent,
+                             trimmed_calls=0)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.__dict__["_inner"], name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self.__dict__:
+            self.__dict__[name] = value
+        else:
+            setattr(self.__dict__["_inner"], name, value)
+
+    def query(self, messages: list[dict[str, Any]], **kwargs) -> dict:
+        sent, trimmed = fit(messages, self.budget_tokens, self.keep_recent)
+        if trimmed:
+            self.__dict__["trimmed_calls"] += 1
+        return self.__dict__["_inner"].query(sent, **kwargs)
 
 
 class SessionAgent(DefaultAgent):
@@ -161,6 +314,9 @@ def make_agent(session: dict[str, Any], role: str, label: str) -> SessionAgent:
     from src.incontainer.llm_cache import wrap
 
     model = wrap(make_model(session, role), session, role, label)
+    context_tokens = int(session.get("context_tokens", 0) or 0)
+    if context_tokens > 0:
+        model = ContextWindow(model, context_tokens)
     return SessionAgent(model, env, token_limit=int(budget.get("limit", 0)) if budget.get("enabled") else 0, **agent_cfg)
 
 
@@ -175,6 +331,9 @@ def agent_record(agent: SessionAgent, result: dict[str, Any], label: str, starte
         "elapsed_s": round(time.time() - started, 3),
         "cache_hits": getattr(agent.model, "hits", 0),
         "cache_misses": getattr(agent.model, "misses", 0),
+        "context_tokens": agent.model.budget_tokens if isinstance(agent.model, ContextWindow) else 0,
+        "trimmed_calls": agent.model.trimmed_calls if isinstance(agent.model, ContextWindow) else 0,
+        "lenient_parses": getattr(agent.model, "lenient_parses", 0),
     }
 
 

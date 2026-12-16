@@ -152,6 +152,8 @@ def build_session(config: dict[str, Any], args: argparse.Namespace, workdir: Pat
         # session finishes cleanly and its work is harvested normally.
         "wall_time_s": agent_wall_time(config["session_timeout_s"]),
         "command_timeout_s": int(config.get("command_timeout_s", 900)),
+        "context_tokens": int(config.get("context_tokens", 0) or 0),
+        "lenient_actions": bool(config.get("lenient_actions", False)),
         "token_budget": config.get("token_budget", {"enabled": False, "limit": 0}),
         "source_path": source,
         "check_command": "agent-build",

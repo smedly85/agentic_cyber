@@ -76,6 +76,8 @@ DEFAULTS: dict[str, Any] = {
         "model_class": "litellm",  # mini-swe-agent model class: litellm | litellm_textbased | litellm_response | module path
         "step_limit": 0,  # 0 = harness default / unlimited
         "command_timeout_s": 900,  # per bash command inside the agent session
+        "context_tokens": 0,  # 0 = send the whole conversation; >0 = trim requests to about this many tokens
+        "lenient_actions": False,  # text models: accept a command block closed by a tool-call tag such as </function>
         "sampling": {role: dict(_SAMPLING_DEFAULTS) for role in ROLES},
     },
     "retry": {
@@ -268,6 +270,11 @@ def validate(config: Mapping[str, Any]) -> None:
                           'internet and the host; use "isolated" (default) or, explicitly, "bridge"')
     if network not in AGENT_NETWORKS:
         raise ConfigError(f"docker.agent_network must be one of {AGENT_NETWORKS}")
+    context_tokens = config["agent"].get("context_tokens", 0)
+    if not isinstance(context_tokens, int) or isinstance(context_tokens, bool) or context_tokens < 0:
+        raise ConfigError("agent.context_tokens must be a non-negative integer (0 = no trimming)")
+    if not isinstance(config["agent"].get("lenient_actions", False), bool):
+        raise ConfigError("agent.lenient_actions must be true or false")
     if config["agent"]["topology"] not in TOPOLOGIES:
         raise ConfigError(f"agent.topology must be one of {TOPOLOGIES}")
     retry = config["retry"]

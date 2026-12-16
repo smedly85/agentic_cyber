@@ -382,3 +382,126 @@ def test_real_lineage_plan_prompts_render(ag, monkeypatch):
     assert "Edit only `src/x.c`" in worker and "Run `agent-build`" in worker and "1. step" in worker
     for text in (planner, worker):
         assert "{{" not in text and "{%" not in text
+
+
+# ------------------------------------------------------------------ context window
+
+def _conversation(steps: int, output_chars: int = 3000) -> list[dict]:
+    messages = [{"role": "system", "content": "system prompt"}, {"role": "user", "content": "the task"}]
+    for i in range(steps):
+        messages.append({"role": "assistant", "content": f"step {i}: run something"})
+        messages.append({"role": "user", "content": f"<returncode>{i % 3}</returncode>\n<output>\n" + "x" * output_chars + "\n</output>"})
+    return messages
+
+
+def test_fit_masks_old_outputs_and_keeps_the_rest(ag):
+    messages = _conversation(15)
+    original = json.loads(json.dumps(messages))
+    sent, trimmed = ag.fit(messages, budget_tokens=10**9, keep_recent=10)
+    assert trimmed and messages == original                      # the agent's own history is untouched
+    assert len(sent) == len(messages)                            # masking drops nothing
+    assert sent[:2] == messages[:2]                              # system prompt and task kept
+    assert [m for m in sent if m["role"] == "assistant"] == [m for m in messages if m["role"] == "assistant"]
+    outputs = [m["content"] for m in sent if m["role"] == "user"][1:]
+    assert all("output omitted" in o for o in outputs[:5])       # the 5 oldest steps are masked
+    assert all("output omitted" not in o for o in outputs[5:])   # the last 10 are whole
+    assert outputs[0].startswith("<returncode>0</returncode>") and "3" in outputs[0]  # return code kept
+
+
+def test_fit_drops_oldest_steps_over_budget_but_never_the_task_or_last_step(ag):
+    messages = _conversation(30, output_chars=20000)
+    sent, trimmed = ag.fit(messages, budget_tokens=20000, keep_recent=10)
+    assert trimmed and ag.estimate_tokens(sent) <= 20000
+    assert sent[:2] == messages[:2]
+    assert sent[2]["role"] == "user" and "earlier steps were removed" in sent[2]["content"]
+    assert sent[-2:] == messages[-2:]                            # the latest step survives whole
+    sent, trimmed = ag.fit(messages, budget_tokens=1, keep_recent=10)
+    assert sent[:2] == messages[:2] and sent[-2:] == messages[-2:]
+    assert sum(m["role"] == "assistant" for m in sent) == 1
+
+
+def test_fit_with_no_budget_changes_nothing(ag):
+    messages = _conversation(20)
+    sent, trimmed = ag.fit(messages, budget_tokens=0)
+    assert sent is messages and not trimmed
+    short = _conversation(3)
+    sent, trimmed = ag.fit(short, budget_tokens=10**9)
+    assert sent == short and not trimmed                         # nothing old enough to mask
+
+
+def test_context_tokens_trims_requests_and_is_recorded(ag):
+    FakeLitellmModel.script = [reply("a" * 300), reply("b" * 300), reply("SUBMIT done")]
+    rec = ag.run_role(session_doc(context_tokens=50), "worker", "worker", "task")
+    assert rec["exit_status"] == "Submitted"
+    assert rec["context_tokens"] == 50 and rec["trimmed_calls"] >= 1
+    last_request = FakeLitellmModel.instances[-1].calls[-1]
+    assert last_request[0]["content"] == "task"                  # the task is always sent
+    assert any("earlier steps were removed" in m["content"] for m in last_request)
+    FakeLitellmModel.script = [reply("SUBMIT done")]
+    rec = ag.run_role(session_doc(), "worker", "worker", "task")
+    assert rec["context_tokens"] == 0 and rec["trimmed_calls"] == 0
+
+
+OPEN = "THOUGHT: look.\n\n```mswea_bash_command\n"
+
+
+@pytest.mark.parametrize("close", ["</function>", "</parameter>\n</invoke>", "  </tool_call>  "])
+def test_lenient_actions_accepts_a_block_closed_by_a_tool_tag(ag, close):
+    content = OPEN + "cd /work && ls\nagent-build\n" + close + "\n\n</function>\n"
+    assert ag.lenient_actions(content) == [{"command": "cd /work && ls\nagent-build"}]
+
+
+@pytest.mark.parametrize("content", [
+    OPEN + "cat > src/c_cp/c_cp.c <<'EOF'\nint main(void) {\n    if",   # cut off: no closing line
+    OPEN + "ls\n</function>\n" + OPEN + "pwd\n</function>",           # two openers
+    "<tool_call>\nls\n</function>",                                   # no opener
+    OPEN + "</function>",                                             # empty command
+    OPEN + "ls\n```\nmore\n</function>",                              # a fence inside
+])
+def test_lenient_actions_rejects_everything_else(ag, content):
+    assert ag.lenient_actions(content) is None
+
+
+class _Strict:
+    """A text model whose own parser accepts only ```-closed blocks."""
+
+    def __init__(self, format_error):
+        self.format_error = format_error
+
+    def _parse_actions(self, response):
+        content = response.choices[0].message.content
+        if content.rstrip().endswith("\n```"):
+            return [{"command": "strict"}]
+        raise self.format_error({"role": "user", "content": "Format error"})
+
+
+def _response(content):
+    from types import SimpleNamespace as NS
+    return NS(choices=[NS(message=NS(content=content), finish_reason="stop")])
+
+
+def test_lenient_parsing_falls_back_and_counts(ag):
+    model = ag.lenient_parsing(_Strict(ag.FormatError))
+    assert model._parse_actions(_response(OPEN + "ls\n```")) == [{"command": "strict"}]
+    assert model.lenient_parses == 0
+    assert model._parse_actions(_response(OPEN + "ls\n</function>")) == [{"command": "ls"}]
+    assert model.lenient_parses == 1
+    with pytest.raises(ag.FormatError):
+        model._parse_actions(_response(OPEN + "cat <<EOF\nhalf"))
+    assert model.lenient_parses == 1
+
+
+def test_lenient_parsing_only_with_the_setting_on_a_text_model(ag, monkeypatch):
+    wrapped = []
+    monkeypatch.setattr(ag, "lenient_parsing", wrapped.append)
+    monkeypatch.setattr(FakeLitellmModel, "_parse_actions", lambda self, r: [], raising=False)
+    ag.make_model(session_doc(model_class="litellm_textbased", lenient_actions=True), "worker")
+    ag.make_model(session_doc(model_class="litellm_textbased"), "worker")
+    ag.make_model(session_doc(model_class="litellm", lenient_actions=True), "worker")
+    assert len(wrapped) == 1
+
+
+def test_lenient_parses_is_recorded(ag):
+    FakeLitellmModel.script = [reply("SUBMIT done")]
+    rec = ag.run_role(session_doc(), "worker", "worker", "task")
+    assert rec["lenient_parses"] == 0

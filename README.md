@@ -46,6 +46,8 @@ run under emulation: use an amd64 oracle lock and `LINUX_BENCHMARK_PROFILE=emula
 results are plumbing checks, not paper numbers.
 
 Useful settings: `agent.topology` (`single`, `planner_worker`, `orchestrator`), `agent.step_limit`,
+`agent.context_tokens` (trim each model request to the server's context window),
+`agent.lenient_actions` (accept command blocks closed by a stray tool-call tag),
 `retry.max_loops` (repair sessions), `retry.session_timeout_s`, and `-j N` to run N sessions or
 lineages at once.
 
