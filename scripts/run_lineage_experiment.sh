@@ -48,9 +48,11 @@ usage() {
     cat <<'EOF'
 Usage:
   run_lineage_experiment.sh --utility NAME --model MODEL [options]
+  run_lineage_experiment.sh --project NAME --model MODEL [options]
 
 Required:
   --utility NAME             Manifest under experiments/utilities/<NAME>.json
+  --project NAME             Registered multi-file project with a Docker adapter
   --model MODEL              Aider architect/reasoning model, e.g.
                              ollama_chat/qwen3.8:27b
   --editor-model MODEL       Aider editor model (default:
@@ -213,6 +215,19 @@ boundary_gate() {
     local work status
     work="$(mktemp -d)" || return 2
     mkdir -p "$work/$(dirname "$SOURCE_PATH")" || { rm -rf "$work"; return 2; }
+    if [[ "$PROJECT_MODE" == true ]]; then
+        (
+            cd "$work" || exit 2
+            export PROJECT_BUILD_DIR="$work/build" PROJECT_CHECKPOINT="$checkpoint"
+            "$PYTHON_BIN" "$TREE_TOOL" copy "$candidate" "$SOURCE_PATH" &&
+                "$PYTHON_BIN" "$PROJECT_TOOL" build "$UTILITY" "$checkpoint" &&
+                "$PYTHON_BIN" "$PROJECT_TOOL" boundary "$UTILITY" "$checkpoint"
+        ) >"$report.log" 2>&1
+        status=$?
+        printf '{"exit_code":%d}\n' "$status" >"$report"
+        rm -rf "$work"
+        return "$status"
+    fi
     cp "$candidate" "$work/$SOURCE_PATH" || { rm -rf "$work"; return 2; }
     if ! ( cd "$work" && eval "$BUILD_CMD" ) >"${report%.json}-build.log" 2>&1; then
         rm -rf "$work"
@@ -230,6 +245,7 @@ boundary_gate() {
 }
 
 UTILITY=""
+PROJECT_REQUESTED=0
 MODEL=""
 EDITOR_MODEL="ollama_chat/qwen3-coder-next:latest"
 EDITOR_EDIT_FORMAT="editor-diff"
@@ -270,7 +286,7 @@ AIDER_BIN="${AIDER_BIN:-aider}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --utility|--model|--editor-model|--temperature|--lineages|--lineage-start|--max-loops| \
+        --project|--utility|--model|--editor-model|--temperature|--lineages|--lineage-start|--max-loops| \
         --top-p|--sampling-seed|--lineage-seed-base|--max-tokens|--num-ctx|--architect-think|--editor-edit-format|--model-provenance-json| \
         --timeout|--repair-prompt|--remote-base-url|--security-fuzz-seconds| \
         --security-seed|--security-timeout|--security-max-inputs| \
@@ -280,6 +296,7 @@ while [[ $# -gt 0 ]]; do
     esac
 
     case "$1" in
+        --project) PROJECT_REQUESTED=1; UTILITY="${2:-}"; shift 2 ;;
         --utility) UTILITY="${2:-}"; shift 2 ;;
         --model) MODEL="${2:-}"; shift 2 ;;
         --editor-model) EDITOR_MODEL="${2:-}"; shift 2 ;;
@@ -519,6 +536,11 @@ print(json.loads(sys.argv[1])[sys.argv[2]])
 PY
 }
 
+PROJECT_MODE=$("$PYTHON_BIN" -c 'import json,sys; print(str("project" in json.loads(sys.argv[1])).lower())' "$PLAN_JSON") || exit 2
+[[ "$PROJECT_REQUESTED" -eq 0 || "$PROJECT_MODE" == true ]] || die "--project requires a registered Docker project"
+PROJECT_TOOL="$REPO/scripts/project_target.py"
+TREE_TOOL="$REPO/scripts/project_tree.py"
+[[ "$PROJECT_MODE" != true ]] || SECURITY_EVALUATION=0
 SOURCE_PATH="$(plan_field source_path)"
 SOURCE_BASENAME="$(plan_field source_basename)"
 BUILD_CMD="$(plan_field build_command)"
@@ -649,6 +671,9 @@ for (( check_index = 0; check_index < STAGE_COUNT; check_index++ )); do
         "stage plan is malformed: checkpoint $checkpoint has a test-bundle fingerprint that is not a SHA-256 hex digest: '$fingerprint'"
 done
 
+if [[ "$PROJECT_MODE" == true && "$DRY_RUN" -eq 0 && "$PRINT_PLAN" -eq 0 ]]; then
+    "$PYTHON_BIN" "$PROJECT_TOOL" preflight "$UTILITY" || exit 4
+fi
 if [[ "$AIDER_AVAILABLE" -eq 0 && "$DRY_RUN" -eq 0 && "$PRINT_PLAN" -eq 0 &&
       ! ( -n "$REQUIRED_PLATFORM" && "$REQUIRED_PLATFORM" != "None" &&
           "$REQUIRED_PLATFORM" != "$HOST_PLATFORM" ) ]]; then
@@ -976,6 +1001,7 @@ record.update(
         "repository_commit": commit,
         "utility": plan["utility"],
         "program": plan["program"],
+        **({"project": plan["project"]} if "project" in plan else {}),
         **{key: plan[key] for key in ("functional_oracle", "historical_vulnerability_source") if key in plan},
         "agent_backend": plan["agent_backend"],
         "aider_version": plan["aider_version"],
@@ -1118,14 +1144,21 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
         # kept next to the stage results as the record of what was visible.
         if [[ "$DRY_RUN" -eq 0 ]]; then
             mkdir -p "$stage_dir"
-            built_fingerprint="$(
+            if [[ "$PROJECT_MODE" == true ]]; then
+                # Recreate from the controller allowlist, including on resume.
+                rm -rf "$stage_bundle"
+                built_fingerprint=$("$PYTHON_BIN" "$PROJECT_TOOL" bundle "$UTILITY" "$stage_id" "$stage_bundle") ||
+                    die "failed to stage project public inputs"
+            else
+                built_fingerprint="$(
                 "$PYTHON_BIN" "$BUNDLE_TOOL" \
                     --repo "$REPO" \
                     --utility "$UTILITY" \
                     --checkpoint "$stage_id" \
                     --output "$stage_bundle" \
                     --emit fingerprint
-            )" || die "failed to build the test bundle for $lineage_id stage $stage_id"
+                )" || die "failed to build the test bundle for $lineage_id stage $stage_id"
+            fi
             # The plan hashed this bundle when the run was configured. A
             # mismatch means the suite changed underneath a running experiment.
             [[ "$built_fingerprint" == "$stage_bundle_fingerprint" ]] || die \
@@ -1149,6 +1182,9 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             --output-dir "$stage_dir"
             --no-analysis
         )
+        if [[ "$PROJECT_MODE" == true ]]; then
+            runner_args+=(--project "$UTILITY" --project-checkpoint "$stage_id")
+        fi
         [[ -n "$MODEL_PROVENANCE_JSON" ]] &&
             runner_args+=(--model-provenance-json "$MODEL_PROVENANCE_JSON")
         # Sampling knobs are forwarded only when requested, so an unset one
@@ -1189,7 +1225,11 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             # silently substituted.
             [[ -n "$seed_absolute" ]] ||
                 die "$lineage_id stage $stage_id has no seed from the previous stage"
-            runner_args+=(--seed-file "$seed_absolute:$SOURCE_PATH")
+            if [[ "$PROJECT_MODE" == true ]]; then
+                runner_args+=(--project-seed "$seed_absolute")
+            else
+                runner_args+=(--seed-file "$seed_absolute:$SOURCE_PATH")
+            fi
         fi
         [[ "$FORCE" -eq 1 ]] && runner_args+=(--force)
 
@@ -1213,6 +1253,11 @@ for (( offset = 0; offset < LINEAGES; offset++ )); do
             # could silently mix generations: an earlier stage regenerated while
             # a later one was left alone.
             if [[ "$stage_mode" == "existing" ]]; then
+                if [[ "$PROJECT_MODE" == true ]]; then
+                    old_hash=$("$PYTHON_BIN" "$TREE_TOOL" hash "$stage_experiment/baseline/$SOURCE_PATH") || exit 2
+                    new_hash=$("$PYTHON_BIN" "$TREE_TOOL" hash "$seed_absolute") || exit 2
+                    [[ "$old_hash" == "$new_hash" ]] || die "previous project seed differs from recorded baseline"
+                else
                 seed_drift="$(
                     "$PYTHON_BIN" - "$stage_experiment/baseline/$SOURCE_BASENAME" \
                         "$seed_absolute" <<'PY'
@@ -1237,6 +1282,7 @@ PY
                 )" || die "cannot compare recorded seed for $lineage_id stage $stage_id"
                 [[ -z "$seed_drift" ]] || die \
                     "$lineage_id stage $stage_id was run from a different seed than the preceding stage now produces; rerun the lineage with --force rather than mixing generations"
+                fi
             fi
             stage_reused=true
             printf '  [%s %s] already complete; reusing\n' "$stage_id" "$stage_name"
@@ -1255,7 +1301,7 @@ PY
                 "$stage_name" "$stage_prompt" "$stage_mode" "$stage_cmd" \
                 "$stage_flags" "${seed_recorded:-}" "${seed_absolute:-}" "$stage_reused" \
                 "$SOURCE_BASENAME" "$stage_bundle" "$stage_bundle_fingerprint" \
-                "$stage_runner_status" \
+                "$stage_runner_status" "$PROJECT_MODE" "$REPO/scripts" \
                 <<'PY'
 import hashlib
 import json
@@ -1278,6 +1324,8 @@ from pathlib import Path
     test_bundle_dir,
     test_bundle_fingerprint,
     stage_runner_status,
+    project_mode,
+    scripts_dir,
 ) = sys.argv[1:]
 
 attempt = Path(attempt_dir)
@@ -1299,7 +1347,15 @@ if security_path.is_file():
         security = {}
 
 candidate_sha = None
-if candidate.is_file():
+if project_mode == "true":
+    sys.path.insert(0, scripts_dir)
+    from project_tree import digest as tree_digest, validated_digest
+    if candidate.is_dir() and (attempt / "COMPLETE").is_file():
+        try:
+            candidate_sha = validated_digest(attempt, source_basename)
+        except (ValueError, KeyError, IndexError, OSError) as error:
+            raise SystemExit(str(error)) from error
+elif candidate.is_file():
     digest = hashlib.sha256()
     with candidate.open("rb") as handle:
         for chunk in iter(lambda: handle.read(65536), b""):
@@ -1453,7 +1509,9 @@ if seed:
     # repository-relative, which only resolves when the controller happens to be
     # running from the repository root.
     seed_file = Path(seed_absolute or seed)
-    if seed_file.is_file():
+    if project_mode == "true":
+        record["seed_sha256"] = tree_digest(seed_file)
+    elif seed_file.is_file():
         digest = hashlib.sha256()
         with seed_file.open("rb") as handle:
             for chunk in iter(lambda: handle.read(65536), b""):
@@ -1557,7 +1615,11 @@ print(json.dumps(record, separators=(",", ":")))
     rm -rf "$final_dir"
     if [[ "$public_checkpoint_completion" == true ]]; then
         mkdir -p "$final_dir"
-        cp -p "$seed_absolute" "$final_dir/$SOURCE_BASENAME"
+        if [[ "$PROJECT_MODE" == true ]]; then
+            "$PYTHON_BIN" "$TREE_TOOL" copy "$seed_absolute" "$final_dir/$SOURCE_PATH" || exit 2
+        else
+            cp -p "$seed_absolute" "$final_dir/$SOURCE_BASENAME"
+        fi
         completed_lineages=$((completed_lineages + 1))
     fi
 

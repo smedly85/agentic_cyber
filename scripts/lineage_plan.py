@@ -42,6 +42,7 @@ import prompt_render  # noqa: E402
 import aider_settings  # noqa: E402
 import stage_test_bundle  # noqa: E402
 import temperature_value  # noqa: E402
+import project_target
 
 SCHEMA_VERSION = 1
 
@@ -85,6 +86,11 @@ def require_repo_file(repo: Path, value: str, label: str) -> Path:
 
 
 def load_manifest(repo: Path, utility: str) -> tuple[Path, dict[str, Any]]:
+    if utility in project_target.PROJECTS:
+        try:
+            return repo / project_target.PROJECTS[utility], project_target.for_lineage(repo, utility)
+        except (OSError, ValueError, KeyError) as error:
+            raise ManifestError(str(error)) from error
     if "/" in utility or "\\" in utility or utility.startswith("."):
         raise ManifestError(f"--utility must be a bare manifest name: {utility!r}")
     path = repo / "experiments" / "utilities" / f"{utility}.json"
@@ -225,7 +231,8 @@ def resolve_plan(
         manifest["executable_path"], "executable_path"
     )
     test_dir = require_workdir_relative(manifest["test_dir"], "test_dir")
-    if not (repo / test_dir).is_dir():
+    project = manifest.get("project")
+    if not project and not (repo / test_dir).is_dir():
         raise ManifestError(f"test_dir not found: {repo / test_dir}")
     judge = manifest["judge"]
     judge_file = require_repo_file(repo, judge, "judge")
@@ -326,9 +333,11 @@ def resolve_plan(
         # flags, so hashing it covers all three: regenerated goldens, an edited
         # allowlist and a changed flag list each move the fingerprint, and a
         # resume across any of them is refused rather than silently mixed.
-        entry["test_bundle_fingerprint"] = stage_test_bundle.fingerprint(
-            repo, test_dir, entry, utility
-        )
+        if project:
+            entry["implemented_procedures"] = checkpoint["implemented_procedures"]
+            entry["test_bundle_fingerprint"] = project_target.public_bundle(repo, project, checkpoint_id)
+        else:
+            entry["test_bundle_fingerprint"] = stage_test_bundle.fingerprint(repo, test_dir, entry, utility)
         resolved.append(entry)
 
     # Long-form spellings of the checkpoint flags. The boundary gate probes
@@ -486,6 +495,16 @@ def resolve_plan(
         # exactly as editing a checkpoint prompt does.
         "automation_notice_sha256": prompt_render.notice_sha256(repo),
     }
+    if project:
+        plan["project"] = project
+        plan["source_basename"] = source_path
+        plan["execution_environment"] = {"backend": "docker", "infrastructure_sha256": {
+            name: sha256_file(repo / name) for name in [
+                "scripts/project_tree.py", "scripts/project_target.py", "scripts/run_experiment.sh",
+                "scripts/run_lineage_experiment.sh", "scripts/capture_candidate.py", "scripts/repair_prompt.py",
+                *project.get("adapter_inputs", []),
+            ]
+        }}
     if schedule is not None:
         plan["sampling_seed_schedule"] = schedule
         # A protocol template, never an executable settings file. Explicit
@@ -603,7 +622,9 @@ def emit_stages(plan: dict[str, Any]) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path("."))
-    parser.add_argument("--utility")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--utility")
+    target.add_argument("--project", choices=sorted(project_target.PROJECTS))
     parser.add_argument("--model", default="")
     parser.add_argument("--editor-model", default="")
     parser.add_argument("--aider-version", default="unknown")
@@ -640,12 +661,12 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(available_utilities(repo)))
         return 0
 
-    if not args.utility:
-        raise ManifestError("--utility is required")
+    if not (args.utility or args.project):
+        raise ManifestError("--utility or --project is required")
 
     plan = resolve_plan(
         repo,
-        args.utility,
+        args.project or args.utility,
         args.model,
         args.temperature,
         None,

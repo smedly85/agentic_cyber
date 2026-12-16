@@ -303,7 +303,9 @@ PY
 
 file_sha256() {
     local path="$1"
-    if [[ -f "$path" ]]; then
+    if [[ -n "$PROJECT" && "$path" == "$workdir/$SOURCE_PATH" ]]; then
+        "$PYTHON_BIN" "$TREE_TOOL" hash "$path"
+    elif [[ -f "$path" ]]; then
         "$PYTHON_BIN" - "$path" <<'PY'
 import hashlib
 import sys
@@ -316,6 +318,14 @@ print(digest.hexdigest())
 PY
     else
         printf 'absent'
+    fi
+}
+
+candidate_present() {
+    if [[ -n "$PROJECT" ]]; then
+        "$PYTHON_BIN" "$TREE_TOOL" present "$workdir/$SOURCE_PATH"
+    else
+        [[ -s "$workdir/$SOURCE_PATH" ]]
     fi
 }
 
@@ -344,7 +354,15 @@ run_logged_command() {
     (
         set +e
         export PYTHONDONTWRITEBYTECODE=1
-        eval "$command"
+        if [[ -n "$PROJECT" ]]; then
+            case "$stage" in
+                BUILD) "$PYTHON_BIN" "$PROJECT_TOOL" build "$PROJECT" "$PROJECT_CHECKPOINT" ;;
+                "CHECKPOINT TESTS") "$PYTHON_BIN" "$PROJECT_TOOL" public "$PROJECT" "$PROJECT_CHECKPOINT" ;;
+                *) exit 2 ;;
+            esac
+        else
+            eval "$command"
+        fi
     ) >>"$logfile" 2>&1
     status=$?
     end_ns="$(monotonic_ns)"
@@ -368,7 +386,11 @@ run_final_command() {
     (
         set +e
         export PYTHONDONTWRITEBYTECODE=1
-        eval "$command"
+        if [[ -n "$PROJECT" ]]; then
+            "$PYTHON_BIN" "$PROJECT_TOOL" heldout "$PROJECT" "$PROJECT_CHECKPOINT"
+        else
+            eval "$command"
+        fi
     ) >"$logfile" 2>&1
     status=$?
     end_ns="$(monotonic_ns)"
@@ -427,10 +449,20 @@ run_aider() {
         fi
     fi
 
-    # --message-file makes this one-shot. The only editable path is SOURCE_PATH;
-    # every other visible text file is added with --read. No --yes-always is
+    # --message-file makes this one-shot. Pass the utility source or each
+    # project source with --file and public context with --read. No --yes-always is
     # needed, and stdin is closed so an unexpected prompt fails instead of
     # hanging an unattended experiment.
+    local -a editable_args=(--file "$SOURCE_PATH")
+    if [[ -n "$PROJECT" ]]; then
+        editable_args=()
+        local paths path
+        paths="$(cd "$workdir" && "$PYTHON_BIN" "$TREE_TOOL" files "$SOURCE_PATH")" || return 2
+        if [[ -z "$paths" ]]; then
+            paths="$("$PYTHON_BIN" "$PROJECT_TOOL" edit-paths "$PROJECT")" || return 2
+        fi
+        while IFS= read -r path; do editable_args+=(--file "$path"); done <<<"$paths"
+    fi
     aider_command=(
         "$AIDER_BIN"
         --architect
@@ -441,7 +473,7 @@ run_aider() {
         --editor-edit-format "$EDITOR_EDIT_FORMAT"
         --model-settings-file "$AIDER_MODEL_SETTINGS_FILE"
         --message-file "$prompt"
-        --file "$SOURCE_PATH"
+        "${editable_args[@]}"
         --no-git
         --no-gitignore
         --map-tokens 0
@@ -654,6 +686,9 @@ EDITOR_MODEL="ollama_chat/qwen3-coder-next:latest"
 EDITOR_EDIT_FORMAT="editor-diff"
 PROMPT=""
 SOURCE_PATH=""
+PROJECT=""
+PROJECT_CHECKPOINT=""
+PROJECT_SEED=""
 SOURCE_MODE="existing"
 TEMPERATURE=""
 TEMP_MIN="0"
@@ -715,7 +750,7 @@ while [[ $# -gt 0 ]]; do
     # guard a trailing `--flag` leaves `shift 2` unable to shift, so the loop
     # re-reads the same argument forever.
     case "$1" in
-        --model|--editor-model|--prompt|--source|--source-mode|--temperature|--temp-min| \
+        --project|--project-checkpoint|--project-seed|--model|--editor-model|--prompt|--source|--source-mode|--temperature|--temp-min| \
         --temp-max|--temp-points|--temp-list|--runs|--max-loops| \
         --top-p|--sampling-seed|--max-tokens|--num-ctx|--architect-think|--editor-edit-format|--model-provenance-json| \
         --repair-prompt| \
@@ -734,6 +769,9 @@ while [[ $# -gt 0 ]]; do
         --model) MODEL="${2:-}"; shift 2 ;;
         --editor-model) EDITOR_MODEL="${2:-}"; shift 2 ;;
         --prompt) PROMPT="${2:-}"; shift 2 ;;
+        --project) PROJECT="${2:?missing project selector}"; shift 2 ;;
+        --project-checkpoint) PROJECT_CHECKPOINT="${2:?missing checkpoint}"; shift 2 ;;
+        --project-seed) PROJECT_SEED="${2:?missing seed tree}"; shift 2 ;;
         --source) SOURCE_PATH="${2:-}"; shift 2 ;;
         --source-mode) SOURCE_MODE="${2:-}"; shift 2 ;;
         --temperature) TEMPERATURE="${2:-}"; shift 2 ;;
@@ -1185,7 +1223,25 @@ PY
     TEST_DIR_DESTINATIONS+=("$test_dir_dest")
 done
 
-SEED_SOURCE=""
+PROJECT_TOOL="$REPO/scripts/project_target.py"
+TREE_TOOL="$REPO/scripts/project_tree.py"
+source_owner=$("$PYTHON_BIN" "$PROJECT_TOOL" source-owner "$SOURCE_PATH") || exit 4
+[[ "$source_owner" == "$PROJECT" ]] || die "project source requires its registered Docker project"
+if [[ -n "$PROJECT" ]]; then
+    [[ -z "$BASE_TEST_CMD$SECURITY_CMD" && ${#SEED_FILES[@]} -eq 0 ]] ||
+        die "project rejects command overrides and individual seed files"
+    "$PYTHON_BIN" "$PROJECT_TOOL" check "$PROJECT" "$PROJECT_CHECKPOINT" "$SOURCE_PATH" \
+        "$BUILD_CMD" "$FEATURE_TEST_CMD" "$EXTRA_TEST_CMD" || exit 4
+    "$PYTHON_BIN" "$PROJECT_TOOL" preflight "$PROJECT" "$PROJECT_CHECKPOINT" || exit 4
+    [[ ${#TEST_DIR_SOURCES[@]} -eq 1 ]] || die "project requires its checkpoint public bundle"
+    "$PYTHON_BIN" "$PROJECT_TOOL" context "$PROJECT" "$PROJECT_CHECKPOINT" "$SOURCE_MODE" "$PROMPT_ABS" \
+        "$(resolve_repo_path "${TEST_DIR_SOURCES[0]}")" "${TEST_DIR_DESTINATIONS[0]}" || exit 4
+    [[ -z "$PROJECT_SEED" || -d "$PROJECT_SEED" ]] || die "missing project seed"
+    NO_ANALYSIS=1
+elif [[ -n "$PROJECT_SEED$PROJECT_CHECKPOINT" ]]; then
+    die "project options require --project"
+fi
+SEED_SOURCE="$PROJECT_SEED"
 for seed_spec in "${SEED_FILES[@]+"${SEED_FILES[@]}"}"; do
     seed_src="${seed_spec%%:*}"
     if [[ "$seed_spec" == *:* ]]; then
@@ -1235,6 +1291,9 @@ fi
 
 ANALYZER_PATH="$REPO/scripts/analyze_experiment.py"
 DOCKER_EXECUTION_JSON=""
+if [[ -n "$PROJECT" ]]; then
+    DOCKER_EXECUTION_JSON="{\"backend\":\"docker\",\"project\":\"$PROJECT\",\"checkpoint\":\"$PROJECT_CHECKPOINT\"}"
+fi
 case "$SOURCE_PATH" in
     src/c_cp/*|src/c_mv/*|src/c_mkdir/*|src/c_sort/*|src/c_grep/*|src/rust_cp/*|src/rust_mv/*|src/rust_mkdir/*|src/rust_sort/*|src/rust_grep/*|src/py_cp/*|src/py_mv/*|src/py_mkdir/*|src/py_sort/*|src/py_grep/*)
         NO_ANALYSIS=1
@@ -1295,6 +1354,7 @@ MODEL_SLUG="$(slugify "$MODEL")"
 PROMPT_SLUG="$(slugify "$(basename "${PROMPT_ABS%.*}")")"
 SOURCE_FLAT="$(basename "$SOURCE_PATH")"
 PROGRAM_NAME="${SOURCE_FLAT%.*}"
+[[ -z "$PROJECT" ]] || SOURCE_FLAT="$SOURCE_PATH"
 
 if [[ -z "$OUTPUT_DIR" ]]; then
     OUTPUT_DIR="$REPO/runs/experiments/$MODEL_SLUG/$PROMPT_SLUG"
@@ -1513,7 +1573,24 @@ PY
     # Baseline the analyzer diffs every candidate against.
     baseline_dir="$experiment_dir/baseline"
     mkdir -p "$baseline_dir"
-    if [[ "$SOURCE_MODE" == "existing" ]]; then
+    if [[ -n "$PROJECT" ]]; then
+        baseline_kind=project_tree
+        if [[ -d "$baseline_dir/$SOURCE_PATH" && "$FORCE" -eq 0 ]]; then
+            if [[ -n "$PROJECT_SEED" ]]; then
+                stored=$("$PYTHON_BIN" "$TREE_TOOL" hash "$baseline_dir/$SOURCE_PATH") || exit 2
+                current=$("$PYTHON_BIN" "$TREE_TOOL" hash "$PROJECT_SEED") || exit 2
+                [[ "$stored" == "$current" ]] || die "project baseline drift"
+            else
+                [[ -z "$(ls -A "$baseline_dir/$SOURCE_PATH")" ]] || die "expected empty project baseline"
+            fi
+        else
+            rm -rf "$baseline_dir/$SOURCE_PATH"
+            mkdir -p "$baseline_dir/$SOURCE_PATH" || exit 2
+            if [[ -n "$PROJECT_SEED" ]]; then
+                "$PYTHON_BIN" "$TREE_TOOL" copy "$PROJECT_SEED" "$baseline_dir/$SOURCE_PATH" || exit 2
+            fi
+        fi
+    elif [[ "$SOURCE_MODE" == "existing" ]]; then
         cp -p "$SEED_SOURCE" "$baseline_dir/$SOURCE_FLAT"
         baseline_kind="existing_source_snapshot"
     else
@@ -1586,6 +1663,9 @@ PY
         workdir="$attempt_dir/workdir"
 
         if [[ -f "$attempt_dir/COMPLETE" && "$FORCE" -eq 0 ]]; then
+            if [[ -n "$PROJECT" ]]; then
+                "$PYTHON_BIN" "$TREE_TOOL" verify-attempt "$attempt_dir" "$SOURCE_PATH" >/dev/null || exit 2
+            fi
             printf '[%s/%s] %s already complete; skipping\n' \
                 "$attempt_number" "$RUNS" "$attempt_id"
             continue
@@ -1623,6 +1703,18 @@ PY
         # A new-source checkpoint starts without a candidate. The experiment
         # agent creates the named editable file; the controller supplies no seed.
         mkdir -p "$(dirname "$workdir/$SOURCE_PATH")"
+        if [[ -n "$PROJECT" ]]; then
+            "$PYTHON_BIN" "$TREE_TOOL" copy "$baseline_dir/$SOURCE_PATH" "$workdir/$SOURCE_PATH" || exit 2
+            export PROJECT_BUILD_DIR="$attempt_dir/docker-build"
+            export PROJECT_CHECKPOINT
+            mkdir -p "$PROJECT_BUILD_DIR"
+            if [[ "$SOURCE_MODE" == new ]]; then
+                paths=$("$PYTHON_BIN" "$PROJECT_TOOL" edit-paths "$PROJECT") || exit 2
+                while IFS= read -r path; do
+                    mkdir -p "$workdir/$(dirname "$path")" && touch "$workdir/$path" || exit 2
+                done <<<"$paths"
+            fi
+        fi
 
         # Reject config-shaped files at the workspace root. Aider searches CWD
         # during early startup, before all command-line options are applied.
@@ -1663,6 +1755,7 @@ PY
         AIDER_READ_ARGS=()
         while IFS= read -r visible_file; do
             [[ "$visible_file" == "$SOURCE_PATH" ]] && continue
+            [[ -n "$PROJECT" && "$visible_file" == "$SOURCE_PATH/"* ]] && continue
             # --message-file already supplies the rendered task. Keeping its
             # durable workspace copy out of --read avoids duplicating the full
             # task in both models' contexts.
@@ -1729,7 +1822,7 @@ PY
         # Loop 0 is the initial generation; loops 1..MAX_LOOPS are repairs, so
         # the budget bounds the iteration count directly.
         for (( validation_loop = 0; validation_loop <= MAX_LOOPS; validation_loop++ )); do
-            if [[ -n "${linux_selector:-}" || "$SOURCE_PATH" == *.py || "$SOURCE_PATH" == src/c_cp/* ||
+            if [[ -n "$PROJECT${linux_selector:-}" || "$SOURCE_PATH" == *.py || "$SOURCE_PATH" == src/c_cp/* ||
                   "$SOURCE_PATH" == src/c_mv/* || "$SOURCE_PATH" == src/c_mkdir/* ||
                   "$SOURCE_PATH" == src/c_sort/* ]]; then
                 # Durable reports stay outside both the agent worktree and the
@@ -1746,9 +1839,9 @@ PY
                 repair_loops=$((repair_loops + 1))
             fi
 
-            source_before="$(file_sha256 "$workdir/$SOURCE_PATH")"
+            source_before="$(file_sha256 "$workdir/$SOURCE_PATH")" || exit 2
             candidate_before=false
-            [[ -s "$workdir/$SOURCE_PATH" ]] && candidate_before=true
+            candidate_present && candidate_before=true
             invocation_prompt_sha="$(file_sha256 "$current_prompt")"
             read -r agent_exit agent_ms invocation_isolation_rejected \
                 invocation_token_limit invocation_invalid_editor_output \
@@ -1764,7 +1857,12 @@ PY
                     "$validation_loop" \
                     "$invocation_kind"
             )
-            source_sha="$(file_sha256 "$workdir/$SOURCE_PATH")"
+            source_sha="$(file_sha256 "$workdir/$SOURCE_PATH")" || exit 2
+            if [[ -n "$PROJECT" ]]; then
+                "$PYTHON_BIN" "$PROJECT_TOOL" context "$PROJECT" "$PROJECT_CHECKPOINT" "$SOURCE_MODE" \
+                    "$PROMPT_ABS" "$workdir/${TEST_DIR_DESTINATIONS[0]}" "${TEST_DIR_DESTINATIONS[0]}" ||
+                    die "project public context changed during editing"
+            fi
             total_agent_ms=$((total_agent_ms + agent_ms))
             if [[ "$validation_loop" -eq 0 ]]; then
                 initial_agent_ms="$agent_ms"
@@ -1782,7 +1880,7 @@ PY
             # Availability is not production: repairs already have a source.
             # Only changed, nonempty source qualifies for timeout recovery.
             invocation_candidate_present=false
-            if [[ -s "$workdir/$SOURCE_PATH" ]]; then
+            if candidate_present; then
                 invocation_candidate_present=true
             fi
             invocation_new_candidate=false
@@ -1942,7 +2040,7 @@ PY
                 stop_reason="agent_execution_failure"
                 break
             fi
-            if [[ -n "${linux_selector:-}" &&
+            if [[ -n "$PROJECT${linux_selector:-}" &&
                   ( "$build_exit" -eq 2 || ( "$build_exit" -eq 0 && "$feature_test_exit" -eq 2 ) ) ]]; then
                 validation_infrastructure_failure=true
                 validation_infrastructure_stage_json='"docker_public_validation"'
@@ -1972,7 +2070,7 @@ PY
             repair_prompt_file="$attempt_dir/repair-prompt-$next_loop.md"
             candidate_state=missing
             [[ -f "$workdir/$SOURCE_PATH" ]] && candidate_state=empty
-            [[ -s "$workdir/$SOURCE_PATH" ]] && candidate_state=available
+            candidate_present && candidate_state=available
 
             repair_args=(
                 --template "$REPAIR_TEMPLATE"
@@ -1996,6 +2094,9 @@ PY
                 --feature-test-log "$attempt_dir/feature-tests.log"
                 --feature-test-exit "$feature_test_exit"
             )
+            if [[ -n "$PROJECT" ]]; then
+                repair_args+=(--project-root "$workdir/$SOURCE_PATH")
+            fi
             for test_dir_dest in "${TEST_DIR_DESTINATIONS[@]+"${TEST_DIR_DESTINATIONS[@]}"}"; do
                 repair_args+=(--test-dir "$test_dir_dest")
             done
@@ -2081,7 +2182,7 @@ PY
             cd "$workdir" &&
             run_final_command "$attempt_dir/extra-tests.log" "$EXTRA_TEST_CMD"
         )
-        if [[ -n "${linux_selector:-}" && "$public_validation_success" == true && "$extra_test_exit" -eq 2 ]]; then
+        if [[ -n "$PROJECT${linux_selector:-}" && "$public_validation_success" == true && "$extra_test_exit" -eq 2 ]]; then
             validation_infrastructure_failure=true
             validation_infrastructure_stage_json='"docker_heldout_validation"'
         fi
@@ -2144,6 +2245,7 @@ PY
             --baseline-dir "$baseline_dir"
             --repository "$REPO"
         )
+        [[ -z "$PROJECT" ]] || capture_args+=(--project-root "$SOURCE_PATH")
         for glob in "${KEEP_GLOBS[@]}"; do
             capture_args+=(--keep-glob "$glob")
         done
@@ -2156,6 +2258,7 @@ PY
 
         capture_json="$("$PYTHON_BIN" "$CAPTURE_TOOL" "${capture_args[@]}")" || {
             warn "capture failed for $attempt_id"
+            [[ -z "$PROJECT" ]] || exit 2
             capture_json='{}'
             overall_status=1
         }

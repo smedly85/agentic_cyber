@@ -103,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
     candidate_available = bool(
         args.candidate and args.candidate.is_file() and args.candidate.stat().st_size
     )
+    if args.candidate and args.candidate.is_dir():
+        from project_tree import files
+        candidate_available = any((args.candidate / name).stat().st_size for name in files(args.candidate))
     return 0 if has_invalid_editor_output(
         text, args.editor_edit_format, agent_exit_code=args.agent_exit_code,
         candidate_available=candidate_available,

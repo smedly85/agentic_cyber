@@ -296,6 +296,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workdir", type=Path)
     parser.add_argument("--attempt-dir", type=Path)
     parser.add_argument("--baseline-dir", type=Path, default=None)
+    parser.add_argument("--project-root", help="Capture paths below this C project root verbatim")
     parser.add_argument("--repository", type=Path, default=Path("."))
     parser.add_argument("--keep-glob", action="append", default=[])
     parser.add_argument(
@@ -329,13 +330,21 @@ def main() -> int:
         raise SystemExit(f"working directory not found: {args.workdir}")
 
     keep_globs = args.keep_glob or ["*.c", "*.h", "*.rs"]
-    result = capture(
-        args.workdir,
-        args.attempt_dir,
-        args.baseline_dir,
-        keep_globs,
-        args.test_dir,
-    )
+    if args.project_root:
+        from project_tree import copy_tree, digest, files, relative_name
+        root = relative_name(args.project_root)
+        tree = args.workdir / root
+        snapshot = args.attempt_dir / "candidate" / root
+        copy_tree(tree, snapshot)
+        names = files(snapshot)
+        (args.attempt_dir / "candidate" / "manifest.json").write_text(
+            json.dumps({"source_root": root, "files": names, "tree_sha256": digest(snapshot)},
+                       indent=2) + "\n", encoding="utf-8")
+        result = {"files_captured": len(names), "collisions_mangled": []}
+    else:
+        result = capture(
+            args.workdir, args.attempt_dir, args.baseline_dir, keep_globs, args.test_dir,
+        )
     integrity = check_test_dirs(
         args.workdir, args.attempt_dir, args.repository, args.test_dir
     )

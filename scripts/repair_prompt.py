@@ -297,6 +297,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--original-prompt", required=True, type=Path)
     parser.add_argument("--program", default="the implementation")
     parser.add_argument("--source-path", required=True)
+    parser.add_argument("--project-root", type=Path)
     parser.add_argument("--candidate-state", choices=("available", "missing", "empty"),
                         default="available")
     parser.add_argument("--base-json-report", type=Path)
@@ -363,6 +364,12 @@ def main() -> int:
             "This file is your own previous work, already on disk in this directory. It is\nnot a baseline and not a reference solution.\n\nRead its contents supplied through Aider before changing it.",
             f"The source is {args.candidate_state}. There is no previous nonempty implementation to continue.",
         )
+
+    if args.project_root:
+        from project_tree import files
+        names = [str(Path(args.source_path, name)) for name in files(args.project_root)]
+        template = template.replace("This file is your own previous work", "This tree is your own previous work")
+        args.source_path += "/ (C sources and headers)\n" + "\n".join("    " + n for n in names)
 
     stages = [
         (
