@@ -6,7 +6,7 @@ research question. Correctness and completion are measured by
 `src/harness/analyze_experiment.py` and `src/harness/analyze_lineages.py`;
 implementation diversity among functionally valid outputs is measured by
 `src/harness/analyze_experiment.py` plus `src/harness/analysis/diversity_metrics.py`,
-documented in `docs/diversity_methodology.md`.
+documented in `docs/methodology/experiment_analysis_reference.md`.
 
 The gap
 -------

@@ -73,7 +73,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 sys.path.insert(0, str(REPO_ROOT / "src" / "harness"))
 
-from analysis.security_results import aggregate_security_results  # noqa: E402
 
 # Reused, never reimplemented: the interval formula lives with the other
 # diversity statistics. It is imported on first use rather than at module
@@ -114,7 +113,6 @@ def wilson(successes: int, total: int) -> dict[str, Any] | None:
 # BASELINE_DEPENDENT_METRICS.
 VIEW_ATTEMPT_FILES = (
     "heldout-validation.json",
-    "security_results.json",
 )
 # Plus every public-validation-*.json (the judges' per-loop reports) and a link
 # to the stage's agent/ conversations, from which analyze_experiment.py takes
@@ -805,20 +803,6 @@ def build_stage_rows(lineages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "agent_exit_code": stage.get("agent_exit_code"),
                     "initial_agent_exit_code": stage.get("initial_agent_exit_code"),
                     "total_agent_runtime_ms": stage.get("total_agent_runtime_ms"),
-                    "security_evaluation_completed": stage.get(
-                        "security_evaluation_completed", False
-                    ),
-                    "security_clean": stage.get("security_clean"),
-                    "security_finding_count": stage.get("security_finding_count", 0),
-                    "unique_security_findings": stage.get(
-                        "unique_security_findings", []
-                    ),
-                    "unique_crash_signatures": stage.get(
-                        "unique_crash_signatures", []
-                    ),
-                    "time_to_first_security_finding_seconds": stage.get(
-                        "time_to_first_security_finding_seconds"
-                    ),
                 }
             )
     return rows
@@ -2074,14 +2058,6 @@ def main(argv: list[str] | None = None) -> int:
     checkpoints_detail = build_checkpoint_rows(lineages, order)
     lineage_outcome_rows = build_lineage_outcome_rows(lineages)
     stage_rows = build_stage_rows(lineages)
-    dynamic_security_summary = aggregate_security_results(stage_rows)
-    dynamic_security_summary["lineages_with_security_findings"] = len({
-        str(row.get("lineage_id"))
-        for row in stage_rows
-        if row.get("lineage_id") is not None
-        and row.get("security_evaluation_completed") is True
-        and int(row.get("security_finding_count") or 0) > 0
-    })
     provenance_problems = check_seed_provenance(lineages)
     transitions = [] if args.skip_change else build_transitions(lineages)
     transition_summary = build_transition_summary(transitions)
@@ -2198,8 +2174,6 @@ def main(argv: list[str] | None = None) -> int:
         "seed_provenance_problems": provenance_problems,
         "populations": populations,
         "security_analysis": security_report,
-        "dynamic_security_evaluation": dynamic_security_summary,
-        **dynamic_security_summary,
         "paper_facing_result": (
             "lineage_paper_metrics_row.json" if parent_paper_row else None
         ),
@@ -2261,10 +2235,6 @@ def main(argv: list[str] | None = None) -> int:
             "repair_eligibility_reason",
             "seed", "seed_sha256", "candidate", "candidate_sha256",
             "total_agent_runtime_ms",
-            "security_evaluation_completed", "security_clean",
-            "security_finding_count", "unique_security_findings",
-            "unique_crash_signatures",
-            "time_to_first_security_finding_seconds",
         ],
     )
     if transitions:

@@ -20,6 +20,7 @@ The lineage files exist; nothing runs yet (`5g/docs/benchmark.md`, "Status").
 
 ## Smaller open items
 
+- Redo the diversity analysis (`docs/methodology/experiment_analysis_reference.md`).
 - No sanitizer (ASan) target in the unit Makefiles; a few memory-safety mutants are only detectable
   with one.
 - The GNU bugs pinned as unit-test xfails (cp 8, mv 10, mkdir 3, sort 9, grep 21; listed in each
