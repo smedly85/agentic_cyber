@@ -90,7 +90,8 @@ def environment(required_utilities=('cp', 'mv', 'mkdir', 'sort')):
             if not lock_path.is_file():
                 raise RuntimeError('GNU grep oracle lock is unavailable')
             grep_lock = read(lock_path)
-            if grep_lock.get('platform') != 'linux/amd64' or actual != 'x86_64':
+            expected_arch = {'linux/amd64': 'x86_64', 'linux/arm64': 'aarch64'}.get(grep_lock.get('platform'))
+            if expected_arch != actual:
                 raise RuntimeError('GNU grep oracle lock/architecture mismatch')
             if binary_sha256 != grep_lock.get('grep_binary_sha256'):
                 raise RuntimeError('GNU grep oracle binary SHA-256 mismatch')

@@ -41,9 +41,10 @@ python3 -m src lineage --utility c-cp --lineages 1 --temperature 0.7 --output-di
 ```
 
 Lineage judging uses the benchmark images pinned in `coreutils/images.lock.json`
-(`LINUX_BENCHMARK_LOCK` points at another lock). On an Apple Silicon Mac the frozen x86_64 corpora
-run under emulation: use an amd64 oracle lock and `LINUX_BENCHMARK_PROFILE=emulated-8g`. Those
-results are plumbing checks, not paper numbers.
+(`LINUX_BENCHMARK_LOCK` points at another lock). The default lock is native `linux/arm64`, so an
+Apple Silicon Mac needs no extra settings. The earlier x86_64 key's lock
+(`coreutils/images.amd64.lock.json`) pairs with the corpora at commit `84dae45b`; judging
+refuses a lock whose platform differs from the corpora's.
 
 Useful settings: `agent.topology` (`single`, `planner_worker`, `orchestrator`), `agent.step_limit`,
 `agent.context_tokens` (trim each model request to the server's context window),

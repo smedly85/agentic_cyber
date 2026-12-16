@@ -11,7 +11,7 @@ How the pipeline works now, and why. **(user)** marks your decisions; the rest a
 - Configuration: `.env` holds models only, `config.toml` everything else. CLI beats env beats TOML.
 - (2026-12-16) Requests are trimmed to `agent.context_tokens` (50,000; the CRC vLLM server's window is 65,536, and `num_ctx` is an Ollama option it ignores). Command outputs older than the last 10 steps become a stub that keeps the return code, and the oldest steps are dropped if a request is still too big (`src/incontainer/agent_session.py`, `fit`). The saved trajectory stays complete. Before this, sessions hit the window after about 60 steps and every request failed with HTTP 400. This changes what the model sees, so runs before and after are not directly comparable.
 - (2026-12-16) With `agent.lenient_actions` on, a text model's command block that opens with ```` ```mswea_bash_command ```` but ends with a leftover tool-call tag (`</function>`, `</parameter>`, `</invoke>`, ...) is accepted instead of counted as a format error (`lenient_actions` in `src/incontainer/agent_session.py`). Replies cut off with no closing line are still rejected, so half a command never runs. Rescues are recorded as `lenient_parses`. In runs 1–3, 33 of 52 format errors were this kind; three in a row end a session with `RepeatedFormatError`. Runs before and after are not directly comparable.
-- Results from an Apple Silicon machine (amd64 emulated by Rosetta) are plumbing checks, not paper numbers. Formal numbers need a native x86_64 machine.
+- (2026-12-16) The answer key is now native `linux/arm64`, built and validated on the arm64 machine that runs the benchmark, so judging no longer depends on Rosetta or on images built elsewhere. All five corpora were re-frozen and validated in a fresh `oracle` build (`coreutils/images.lock.json`); its GNU binaries are byte-identical to an independent arm64 build of the same Dockerfile. Every expected result matches the x86_64 key: the public corpora are byte-identical and all held-out cases match, with only the recorded provenance (architecture, image ID, binary hashes) different. It is still a different answer key and platform, so results are not directly comparable with earlier x86_64 or emulated runs (including lineage runs 1–3). The x86_64 lock is kept as `coreutils/images.amd64.lock.json`; emulated runs remain plumbing checks only.
 
 ## Depth mode
 
@@ -47,7 +47,7 @@ How the pipeline works now, and why. **(user)** marks your decisions; the rest a
 ## Benchmark (`coreutils/`)
 
 - Five utilities: cp, mv, mkdir, sort, grep, each in C, Rust and Python (60 checkpoint prompts).
-- Oracle: GNU Coreutils 9.11 and GNU grep 3.12, frozen on Linux x86_64. Each public case has one held-out twin; `casekit isolation` checks that no held-out value appears in a public case.
+- Oracle: GNU Coreutils 9.11 and GNU grep 3.12, frozen on Linux arm64 (2026-12-16; earlier on x86_64, with identical expected results). Each public case has one held-out twin; `casekit isolation` checks that no held-out value appears in a public case.
 - The same frozen cases serve depth mode (`testcases/{visible,hidden}/run`) and lineage mode.
 - Lineage never asks a model to reproduce a GNU bug: such cases are tagged `gnu-bug` and excluded. Bugs found in GNU are pinned as strict xfails in the unit tests. Nothing has been reported upstream.
 - Each test case runs in its own throwaway container: no network, read-only root, no capabilities after setup, and the oracle and system tools hidden. Details are in `coreutils/docs/benchmark.md`.

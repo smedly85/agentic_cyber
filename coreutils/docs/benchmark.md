@@ -6,7 +6,8 @@ previous one, and every lineage starts from no source at 000. The observable beh
 language must match is in [contract.md](contract.md); the expected results come from GNU
 Coreutils 9.11 and GNU grep 3.12.
 
-Status: validated on Linux/AMD64. Linux/ARM64 is not validated. No grep candidate trace exists yet.
+Status: validated on Linux/ARM64 (native). The earlier Linux/AMD64 key had identical expected
+results; its lock is `coreutils/images.amd64.lock.json`. No grep candidate trace exists yet.
 
 ## Utilities
 
@@ -83,25 +84,25 @@ docker build -f docker/Dockerfile --target rust-jail -t agentic-linux-utilities-
 `oracle` holds the GNU reference binaries and is also the case sandbox; `rust-jail` compiles
 Rust; C compiles in the pinned Python image. Rebuilds are not bit-identical: for new IDs,
 copy the lock, change only the verified IDs, and point `LINUX_BENCHMARK_LOCK` at the copy.
-An ARM64 run needs its own lock with platform `linux/arm64`.
+The default lock is `linux/arm64`. The earlier x86_64 key's lock is kept as
+`coreutils/images.amd64.lock.json`; it pairs with the corpora at commit `84dae45b`.
 
 ## Re-checking the corpora
 
-Run the validator inside the oracle image on native x86_64. Under emulation (Rosetta), some
-cases fail for reasons that have nothing to do with the binaries.
+Run the validator inside the oracle image, natively (arm64 here). Under emulation (Rosetta),
+some cases fail for reasons that have nothing to do with the binaries.
 
 ```bash
 mkdir oracle-check-new
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /tmp:exec,size=2g --tmpfs /home/benchmark -v "$PWD:/work:ro" -v "$PWD/oracle-check-new:/output" \
-  -e BENCHMARK_ARCH=x86_64 -e BENCHMARK_IMAGE_ID="$(docker image inspect -f '{{.Id}}' IMAGE)" \
+  -e BENCHMARK_ARCH=aarch64 -e BENCHMARK_IMAGE_ID="$(docker image inspect -f '{{.Id}}' IMAGE)" \
   IMAGE python3 src/harness/linux_benchmark.py validate \
-  --utility c-cp --utility c-mv --utility c-mkdir --utility c-sort --output /output/validated
+  --utility c-cp --utility c-mv --utility c-mkdir --utility c-sort --utility c-grep \
+  --output /output/validated
 ```
 
-Use the lock's `oracle_image` for cp, mv, mkdir and sort. It has no grep, so validate `c-grep`
-on its own in `grep_oracle_image`. A fresh `oracle` build has both, so it can validate all five
-in one run.
+Use the lock's `oracle_image`; it holds all five GNU binaries.
 
 Then check the output in `validated/c-UTILITY/`:
 

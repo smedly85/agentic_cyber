@@ -219,7 +219,7 @@ def test_judge_sends_the_checkpoint_selection(monkeypatch, hidden):
         raise Stop
 
     monkeypatch.setattr(cs, "checkpoint_cases", fake_cases)
-    monkeypatch.setattr(db, "settings", lambda: {"platform": "linux/amd64"})
+    monkeypatch.setattr(db, "settings", lambda: {"platform": "linux/arm64"})  # the committed corpora's
     with pytest.raises(Stop):
         db.judge("c-mkdir", Path("/nonexistent"), ["-p"], hidden=hidden)
     assert seen == {"selector": "c-mkdir", "flags": ["-p"], "set": "hidden" if hidden else "visible"}

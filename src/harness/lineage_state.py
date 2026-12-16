@@ -130,7 +130,7 @@ def judging(condition: dict[str, Any], utility: str) -> dict[str, Any]:
               if (utility.endswith("grep") or not k.startswith("grep_"))
               and (language == "rust" or not k.startswith("rust"))
               and (language == "py" or k != "python")
-              and not k.endswith("_manifest") and k not in ("schema_version", "grep_distribution", "oracle_distribution")}
+              and not k.endswith(("_manifest", "_distribution")) and k != "schema_version"}
     profile = condition.get("execution_profile") or {}
     if profile:
         docker["execution_profile"] = profile.get("mode")

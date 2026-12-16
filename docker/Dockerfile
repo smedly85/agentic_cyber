@@ -61,10 +61,13 @@ FROM agent-base AS agent-rust
 ARG RUST_VERSION=1.93.0
 ARG RUPTA_NIGHTLY=nightly-2024-02-03
 ARG RUPTA_COMMIT=b19f187e9cbe37b5afb1103d88b663253e1f0a03
+ARG TARGETARCH
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init \
+    && case "$TARGETARCH" in amd64) triple=x86_64-unknown-linux-gnu ;; arm64) triple=aarch64-unknown-linux-gnu ;; \
+         *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac \
+    && curl -fsSL https://static.rust-lang.org/rustup/dist/$triple/rustup-init -o /tmp/rustup-init \
     && chmod +x /tmp/rustup-init \
     && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain ${RUST_VERSION} \
     && rm /tmp/rustup-init \
@@ -82,10 +85,11 @@ RUN git init /opt/rupta \
 # The repository's rustc_private tools: MIR call-graph probe and item inventory.
 COPY analyzers/mir_driver.rs incontainer/rs_items.rs /opt/mir/
 RUN SYSROOT=$(rustc +${RUST_VERSION} --print sysroot) \
+    && HOST=$(rustc +${RUST_VERSION} -vV | sed -n 's/^host: //p') \
     && for tool in mir_driver:mir-probe rs_items:rs-items; do \
          RUSTC_BOOTSTRAP=1 rustc +${RUST_VERSION} /opt/mir/${tool%%:*}.rs --edition=2021 -C prefer-dynamic \
            -L "$SYSROOT/lib" -o /usr/local/bin/${tool##*:}; done \
-    && printf '%s\n' "$SYSROOT/lib" "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib" > /etc/ld.so.conf.d/rust-sysroot.conf \
+    && printf '%s\n' "$SYSROOT/lib" "$SYSROOT/lib/rustlib/$HOST/lib" > /etc/ld.so.conf.d/rust-sysroot.conf \
     && ldconfig \
     && chmod -R a+rwX /opt/rustup /opt/cargo
 ENV AGENT_IMAGE_LANGUAGE=rust AGENT_RUST_VERSION=${RUST_VERSION} AGENT_RUPTA_TOOLCHAIN=${RUPTA_NIGHTLY}

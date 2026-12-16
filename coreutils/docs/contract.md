@@ -1,6 +1,6 @@
 # Canonical Linux utilities contract
 
-Execution protocol version: 1. Benchmark catalog revision: 2. Oracle: GNU Coreutils 9.11 (GNU grep 3.12) on Linux/AMD64; Linux/ARM64 is not validated.
+Execution protocol version: 1. Benchmark catalog revision: 2. Oracle: GNU Coreutils 9.11 (GNU grep 3.12) on Linux/ARM64 (the earlier Linux/AMD64 key had identical expected results).
 
 This is the language-neutral behaviour every candidate must show, in any language. It mirrors the lineage prompts (`coreutils/<utility>/lineage/prompts/c/`, docs/DECISIONS.md, "Prompts"), which are written from the visible test cases; paths, build commands and the language section are left out. Checkpoints are cumulative: a checkpoint's prompt states the behaviour below plus the options introduced up to that checkpoint, and nothing later.
 
