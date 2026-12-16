@@ -1,4 +1,4 @@
-"""Decision (b) audit: nothing a C lineage agent sees at a checkpoint -- the
+"""Decision (b) audit: nothing a lineage agent (C, Rust or Python) sees at a checkpoint -- the
 staged bundle, the rendered prompt, judge feedback and the repair prompt --
 names a later or out-of-ladder option, a GNU source path or
 a corpus case name (src/harness/checkpoint_audit.py)."""
@@ -16,10 +16,9 @@ sys.path.insert(0, str(REPO / "src" / "harness"))
 
 import checkpoint_audit  # noqa: E402
 import checkpoint_scope  # noqa: E402
-from linux_utilities_catalog import manifest_path  # noqa: E402
+from linux_utilities_catalog import SELECTORS, manifest_path  # noqa: E402
 
-C_SELECTORS = ("c-cp", "c-mkdir", "c-mv", "c-sort", "c-grep")
-ALL = [(selector, checkpoint) for selector in C_SELECTORS
+ALL = [(selector, checkpoint) for selector in SELECTORS
        for checkpoint in json.loads(manifest_path(REPO, selector).read_text())["checkpoints"]]
 
 

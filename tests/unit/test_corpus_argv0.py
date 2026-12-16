@@ -43,6 +43,19 @@ def test_no_selectable_assertion_names_the_oracle_path(utility):
     assert not offenders
 
 
+def test_no_cp_case_names_the_oracle_path_even_outside_the_ladder():
+    # The in-scope check above skips cases no checkpoint selects today; those
+    # still ship in the corpora and count under GNU cp (--all-flags).
+    offenders = []
+    for split in ("visible", "hidden"):
+        path = REPO / f"coreutils/cp/testcases/{split}/cases.json.gz"
+        for case in json.loads(gzip.decompress(path.read_bytes()))["cases"]:
+            regex = case.get("stderr_regex", "")
+            if "/opt/gnu" in regex or "Try\\ '/" in regex:
+                offenders.append((split, case["name"]))
+    assert not offenders
+
+
 def test_cp_usage_dual_is_argv0_independent():
     path = REPO / "coreutils/cp/testcases/hidden/cases.json.gz"
     case = next(c for c in json.loads(gzip.decompress(path.read_bytes()))["cases"]

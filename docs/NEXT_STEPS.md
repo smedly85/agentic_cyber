@@ -21,11 +21,6 @@ The lineage files exist; nothing runs yet (`5g/docs/benchmark.md`, "Status").
 ## Smaller open items
 
 - Rerun `linux_benchmark validate` for all five utilities on the native x86_64 machine, so `validation.json` records the current selection (the code already judges it; under Rosetta every case fails).
-- Three cp cases outside the ladder assert the oracle's program path in the usage hint
-  (`usage-extra-operand-try`, `heldout-usage-extra-operand-try`, `heldout-usage-parents-try`); make
-  them argv0-independent at the next cp refreeze.
-- mv's `excluded_tags` does not list `gnu-bug` (its two such cases are out of the ladder by flags).
-- `checkpoint_audit.py` covers the C prompts only; extend it to the Rust and Python prompts.
 - The pinned oracle image digests in `coreutils/images.lock.json` are not on this host; judges ran
   with scratch locks pointing at the local `agentic-linux-utilities:latest` and
   `agentic-grep-oracle:latest`. Publish or re-pin the images.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Audit everything a C lineage agent sees at each checkpoint (user decision b).
+"""Audit everything a lineage agent sees at each checkpoint (user decision b).
 
-For every C selector and checkpoint this stages the bundle
+For every selector (C, Rust and Python) and checkpoint this stages the bundle
 (stage_test_bundle.build_payload), renders the checkpoint prompt as the
 controller does (prompt_render), produces a sample of judge feedback and
 checks all of it:
@@ -216,7 +216,7 @@ def findings(selectors: Iterable[str] | None = None, repo: Path = REPO,
              *, feedback: bool = True) -> list[str]:
     repo = Path(repo).resolve()
     out: list[str] = []
-    for selector in selectors or [s for s in SELECTORS if s.startswith("c-")]:
+    for selector in selectors or SELECTORS:
         manifest = json.loads(manifest_path(repo, selector).read_text())
         for checkpoint in manifest["checkpoints"]:
             out += checkpoint_findings(selector, checkpoint, repo, feedback=feedback)
