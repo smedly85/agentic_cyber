@@ -31,6 +31,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,7 @@ def make_model(session: dict[str, Any], role: str):
         kwargs["num_ctx"] = int(kwargs["num_ctx"])
     if spec.get("api_base"):
         kwargs["api_base"] = spec["api_base"]
+    effort_dropped = drop_unsupported_thinking(spec["model"], kwargs)
     key = os.environ.get(f"AGENT_{role.upper()}_API_KEY")
     if key:
         kwargs["api_key"] = key
@@ -98,10 +100,51 @@ def make_model(session: dict[str, Any], role: str):
     model = model_class(model_name=spec["model"], model_kwargs=kwargs, cost_tracking="ignore_errors", **extra)
     if hasattr(model, "_query"):
         model._query = streamed(model._query)
+    model.reasoning_effort_dropped = effort_dropped
     if (session.get("lenient_actions") and session["model_class"].endswith("textbased")
             and hasattr(model, "_parse_actions")):
         lenient_parsing(model)
     return model
+
+
+# ------------------------------------------------------------------ thinking
+
+OLLAMA_PREFIXES = ("ollama_chat/", "ollama/")
+OLLAMA_DEFAULT_BASE = "http://localhost:11434"
+
+
+def ollama_capabilities(model: str, api_base: str | None, timeout: float = 30.0) -> list[str] | None:
+    """The capabilities Ollama reports for a model (e.g. "tools", "thinking"),
+    or None when they can't be read."""
+    name = next(model[len(p):] for p in OLLAMA_PREFIXES if model.startswith(p))
+    request = urllib.request.Request(
+        (api_base or OLLAMA_DEFAULT_BASE).rstrip("/") + "/api/show",
+        data=json.dumps({"model": name}).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            capabilities = json.loads(response.read()).get("capabilities")
+    except (OSError, ValueError):
+        return None
+    return capabilities if isinstance(capabilities, list) else None
+
+
+def drop_unsupported_thinking(model: str, kwargs: dict[str, Any]) -> bool:
+    """Remove reasoning_effort for an Ollama model that has no thinking mode.
+
+    LiteLLM sends low/medium/high to Ollama as think=true, which such a model
+    rejects ("does not support thinking"); "none" (think=false) is accepted
+    but means nothing to it. If the capabilities can't be read the setting is
+    kept, so a real problem still shows up as Ollama's own error. Returns
+    whether the setting was removed (recorded in agents.jsonl).
+    """
+    if kwargs.get("reasoning_effort") is None or not model.startswith(OLLAMA_PREFIXES):
+        return False
+    capabilities = ollama_capabilities(model, kwargs.get("api_base"))
+    if capabilities is None or "thinking" in capabilities:
+        return False
+    del kwargs["reasoning_effort"]
+    print(f"{model} has no thinking mode; reasoning_effort is not sent to it")
+    return True
 
 
 # ------------------------------------------------------------------ lenient actions
@@ -334,6 +377,7 @@ def agent_record(agent: SessionAgent, result: dict[str, Any], label: str, starte
         "context_tokens": agent.model.budget_tokens if isinstance(agent.model, ContextWindow) else 0,
         "trimmed_calls": agent.model.trimmed_calls if isinstance(agent.model, ContextWindow) else 0,
         "lenient_parses": getattr(agent.model, "lenient_parses", 0),
+        "reasoning_effort_dropped": getattr(agent.model, "reasoning_effort_dropped", False),
     }
 
 

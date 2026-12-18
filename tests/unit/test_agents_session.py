@@ -115,6 +115,61 @@ def test_make_model_passes_reasoning_effort_to_litellm(ag):
     assert ag.make_model(doc, "worker").model_kwargs["reasoning_effort"] == "none"
 
 
+def _ollama_doc(effort="low"):
+    return session_doc(models={"worker": {"model": "ollama_chat/m:1", "api_base": "http://gw:11434"}},
+                       sampling={"worker": {"reasoning_effort": effort}})
+
+
+@pytest.fixture
+def show(ag, monkeypatch):
+    """Fake Ollama /api/show: set show.capabilities (None = request fails)."""
+    class Show:
+        capabilities: list | None = []
+        requests: list = []
+
+    class Response:
+        def __init__(self, body): self.body = body
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def read(self): return self.body
+
+    def urlopen(request, timeout):
+        Show.requests.append((request.full_url, json.loads(request.data)))
+        if Show.capabilities is None:
+            raise OSError("connection refused")
+        return Response(json.dumps({"capabilities": Show.capabilities}).encode())
+
+    monkeypatch.setattr(ag.urllib.request, "urlopen", urlopen)
+    Show.requests = []
+    return Show
+
+
+def test_reasoning_effort_kept_for_an_ollama_model_that_thinks(ag, show):
+    show.capabilities = ["completion", "tools", "thinking"]
+    model = ag.make_model(_ollama_doc(), "worker")
+    assert model.model_kwargs["reasoning_effort"] == "low" and model.reasoning_effort_dropped is False
+    assert show.requests == [("http://gw:11434/api/show", {"model": "m:1"})]
+
+
+def test_reasoning_effort_dropped_for_an_ollama_model_without_thinking(ag, show):
+    show.capabilities = ["completion", "tools"]
+    model = ag.make_model(_ollama_doc(), "worker")
+    assert "reasoning_effort" not in model.model_kwargs and model.reasoning_effort_dropped is True
+
+
+def test_reasoning_effort_kept_when_capabilities_cannot_be_read(ag, show):
+    show.capabilities = None
+    model = ag.make_model(_ollama_doc(), "worker")
+    assert model.model_kwargs["reasoning_effort"] == "low" and model.reasoning_effort_dropped is False
+
+
+def test_no_capability_check_without_the_setting_or_for_other_providers(ag, show):
+    assert ag.make_model(_ollama_doc(effort=None), "worker").reasoning_effort_dropped is False
+    doc = session_doc(sampling={"worker": {"reasoning_effort": "low"}, "planner": {}})  # openai/w
+    assert ag.make_model(doc, "worker").model_kwargs["reasoning_effort"] == "low"
+    assert show.requests == []
+
+
 def test_make_model_per_role_key_and_no_endpoint(ag, monkeypatch):
     monkeypatch.setenv("AGENT_WORKER_API_KEY", KEY)
     planner = ag.make_model(session_doc(), "planner")
