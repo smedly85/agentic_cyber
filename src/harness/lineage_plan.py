@@ -38,6 +38,8 @@ import stage_test_bundle  # noqa: E402
 import temperature_value  # noqa: E402
 
 SCHEMA_VERSION = 1
+# LiteLLM's reasoning_effort (kept in step with src/config.py; this script runs standalone).
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high")
 
 # ASCII unit separator. Chosen for `--emit stages` because it is not IFS
 # whitespace in Bash: adjacent separators therefore delimit an empty field
@@ -162,6 +164,7 @@ def resolve_plan(
     generator_version: str = "unknown",
     lineage_seed_base: Any = None,
     top_k: Any = None,
+    reasoning_effort: Any = None,
 ) -> dict[str, Any]:
     # `agent` is a positional slot kept for the bundle-only callers
     # (stage_test_bundle, linux_benchmark, check_heldout_isolation).
@@ -370,12 +373,15 @@ def resolve_plan(
         "seed": optional_int(sampling_seed, "sampling_seed"),
         "max_tokens": optional_int(max_tokens, "max_tokens"),
         "num_ctx": optional_int(num_ctx, "num_ctx"),
+        "reasoning_effort": reasoning_effort or None,
     }
     if sampling["top_p"] is not None and not 0.0 <= sampling["top_p"] <= 1.0:
         raise ManifestError("top_p must be between 0 and 1")
     for key in ("top_k", "max_tokens", "num_ctx"):
         if sampling[key] is not None and sampling[key] < 1:
             raise ManifestError(f"{key} must be a positive integer")
+    if sampling["reasoning_effort"] not in (None, *REASONING_EFFORTS):
+        raise ManifestError(f"reasoning_effort must be one of {REASONING_EFFORTS}")
     if sampling["seed"] is not None and sampling["seed"] < 0:
         raise ManifestError("sampling_seed must be a non-negative integer")
 
@@ -524,6 +530,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lineage-seed-base", default="")
     parser.add_argument("--max-tokens", default="")
     parser.add_argument("--num-ctx", default="")
+    parser.add_argument("--reasoning-effort", default="")
     parser.add_argument("--model-provenance-json", default="")
     parser.add_argument(
         "--emit",
@@ -558,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
         lineage_seed_base=args.lineage_seed_base,
         max_tokens=args.max_tokens,
         num_ctx=args.num_ctx,
+        reasoning_effort=args.reasoning_effort,
         model_provenance_json=args.model_provenance_json,
         generator_version=args.generator_version,
     )

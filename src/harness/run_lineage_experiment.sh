@@ -30,6 +30,7 @@ Usage:
   --temperature T            Sampling temperature (default: 0)
   --top-p P / --top-k N / --max-tokens N / --num-ctx N
                              Optional sampling values; unset uses the server default
+  --reasoning-effort E       none|minimal|low|medium|high (Ollama: none = think off)
   --sampling-seed N          Token-selection seed for every lineage
   --lineage-seed-base N      Seed = N + lineage number - 1 (excludes --sampling-seed)
   --model-provenance-json J  The pipeline's agent settings, recorded in lineages.json
@@ -66,6 +67,7 @@ SAMPLING_SEED=""
 LINEAGE_SEED_BASE=""
 MAX_TOKENS=""
 NUM_CTX=""
+REASONING_EFFORT=""
 MODEL_PROVENANCE_JSON=""
 LINEAGES=1
 LINEAGE_START=1
@@ -101,6 +103,7 @@ while [[ $# -gt 0 ]]; do
         --lineage-seed-base) LINEAGE_SEED_BASE="$2" ;;
         --max-tokens) MAX_TOKENS="$2" ;;
         --num-ctx) NUM_CTX="$2" ;;
+        --reasoning-effort) REASONING_EFFORT="$2" ;;
         --model-provenance-json) MODEL_PROVENANCE_JSON="$2" ;;
         --lineages) LINEAGES="$2" ;;
         --lineage-start) LINEAGE_START="$2" ;;
@@ -143,7 +146,7 @@ plan_args=(--repo "$REPO" --utility "$UTILITY" --model "$MODEL"
            --generator-version "$GENERATOR_VERSION" --temperature "$TEMPERATURE"
            --top-p "$TOP_P" --top-k "$TOP_K" --sampling-seed "$SAMPLING_SEED"
            --lineage-seed-base "$LINEAGE_SEED_BASE" --max-tokens "$MAX_TOKENS"
-           --num-ctx "$NUM_CTX" --model-provenance-json "$MODEL_PROVENANCE_JSON"
+           --num-ctx "$NUM_CTX" --reasoning-effort "$REASONING_EFFORT" --model-provenance-json "$MODEL_PROVENANCE_JSON"
            --max-loops "$MAX_LOOPS" --timeout-seconds "$TIMEOUT_SECONDS")
 PLAN_JSON="$("$PYTHON_BIN" "$PLAN_TOOL" "${plan_args[@]}" --emit plan)" || exit 2
 STAGE_TABLE="$("$PYTHON_BIN" "$PLAN_TOOL" "${plan_args[@]}" --emit stages)" || exit 2

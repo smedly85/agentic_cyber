@@ -65,7 +65,8 @@ def test_models_rejected_in_toml(tmp_path):
 
 @pytest.mark.parametrize(
     "snippet",
-    ['[depth]\nrule = "lt"\n', '[depth]\ndepth = -1\n', '[agent]\ntopology = "swarm"\n', "[retry]\nmax_loops = -2\n"],
+    ['[depth]\nrule = "lt"\n', '[depth]\ndepth = -1\n', '[agent]\ntopology = "swarm"\n', "[retry]\nmax_loops = -2\n",
+     '[lineage.sampling]\nreasoning_effort = "off"\n', '[agent.sampling.worker]\nreasoning_effort = false\n'],
 )
 def test_validation_errors(tmp_path, snippet):
     with pytest.raises(ConfigError):
@@ -97,3 +98,9 @@ def test_repo_config_toml_loads():
 
     cfg = load_config(DEFAULT_CONFIG_PATH, None, environ={}, require_config_file=True)
     assert cfg["agent"]["generator"] == "minisweagent"
+
+
+def test_reasoning_effort_is_unset_by_default_and_accepts_none(tmp_path):
+    assert load_config(None, None, environ={})["lineage"]["sampling"]["reasoning_effort"] is None
+    toml = write(tmp_path / "g.toml", '[lineage.sampling]\nreasoning_effort = "none"\n')
+    assert load_config(toml, None, environ={})["lineage"]["sampling"]["reasoning_effort"] == "none"

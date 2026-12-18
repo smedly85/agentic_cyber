@@ -35,6 +35,7 @@ ORDERS = ("shallow_first", "deep_first", "source", "random")
 ACCUMULATIONS = ("cumulative", "independent")
 TOPOLOGIES = ("single", "planner_worker", "orchestrator")
 LANGUAGES = ("c", "rust", "python")
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high")  # LiteLLM's reasoning_effort
 
 _SAMPLING_DEFAULTS: dict[str, Any] = {
     "temperature": None,
@@ -43,6 +44,7 @@ _SAMPLING_DEFAULTS: dict[str, Any] = {
     "seed": None,
     "max_tokens": None,
     "num_ctx": None,
+    "reasoning_effort": None,
 }
 
 DEFAULTS: dict[str, Any] = {
@@ -117,6 +119,8 @@ DEFAULTS: dict[str, Any] = {
             "lineage_seed_base": None,
             "max_tokens": None,
             "num_ctx": None,
+            # "none" turns thinking off on Ollama (think=false); None sends nothing.
+            "reasoning_effort": None,
         },
         "model_provenance": {},  # extra metadata recorded in lineages.json, never sent
     },
@@ -275,6 +279,8 @@ def validate(config: Mapping[str, Any]) -> None:
         raise ConfigError("agent.context_tokens must be a non-negative integer (0 = no trimming)")
     if not isinstance(config["agent"].get("lenient_actions", False), bool):
         raise ConfigError("agent.lenient_actions must be true or false")
+    for role, values in config["agent"].get("sampling", {}).items():
+        check_reasoning_effort(values.get("reasoning_effort"), f"agent.sampling.{role}.reasoning_effort")
     if config["agent"]["topology"] not in TOPOLOGIES:
         raise ConfigError(f"agent.topology must be one of {TOPOLOGIES}")
     retry = config["retry"]
@@ -304,8 +310,14 @@ def validate_lineage(lineage: Mapping[str, Any]) -> None:
     sampling = lineage["sampling"]
     if sampling["sampling_seed"] is not None and sampling["lineage_seed_base"] is not None:
         raise ConfigError("lineage.sampling.sampling_seed and lineage_seed_base are mutually exclusive")
+    check_reasoning_effort(sampling.get("reasoning_effort"), "lineage.sampling.reasoning_effort")
     if not isinstance(lineage["model_provenance"], Mapping):
         raise ConfigError("lineage.model_provenance must be a table")
+
+
+def check_reasoning_effort(value: Any, label: str) -> None:
+    if value is not None and value not in REASONING_EFFORTS:
+        raise ConfigError(f"{label} must be one of {REASONING_EFFORTS} (or unset)")
 
 
 def required_roles(topology: str) -> tuple[str, ...]:

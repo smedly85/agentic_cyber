@@ -83,6 +83,13 @@ def test_script_args_minisweagent(tmp_path):
     assert prov["image"] == {"tag": "agent-c:latest", "id": "sha256:abc"}
 
 
+def test_script_args_pass_reasoning_effort_only_when_set(tmp_path):
+    env = {"AGENT_WORKER_MODEL": "ollama_chat/w"}
+    assert "--reasoning-effort" not in runner.script_args(cfg(environ=env), tmp_path)[0]
+    args, _ = runner.script_args(cfg(**{"lineage.sampling.reasoning_effort": "none"}, environ=env), tmp_path)
+    assert flag(args, "--reasoning-effort") == "none"
+
+
 def test_script_args_never_pass_an_endpoint_or_key(tmp_path):
     c = cfg(environ={"AGENT_WORKER_MODEL": "ollama_chat/w", "AGENT_API_BASE": "http://h:11434", "AGENT_API_KEY": "sekret"})
     args, env = runner.script_args(c, tmp_path)
@@ -231,6 +238,7 @@ def test_parse_generator_args():
     # Unset values are left to the server.
     assert shim.sampling_from_json(a.sampling_json) == {"temperature": 0.4, "top_p": 0.9, "num_ctx": 8192}
     assert shim.sampling_from_json(None) == {}
+    assert shim.sampling_from_json('{"reasoning_effort": "none"}') == {"reasoning_effort": "none"}
 
 
 def test_parse_generator_args_rejects_unknown_flags():
@@ -447,3 +455,10 @@ def test_keys_are_removed_from_kept_copies_even_when_the_original_is_read_only(t
     kept = tmp_path / "kept.json"
     docker.copy_scrubbed(original, kept, ["sk-secret-123"])
     assert "sk-secret-123" not in kept.read_text() and '"msg": "hi"' in kept.read_text()
+
+
+def test_plan_records_reasoning_effort():
+    assert json.loads(plan_json())["sampling"]["reasoning_effort"] is None
+    assert json.loads(plan_json(reasoning_effort="none"))["sampling"]["reasoning_effort"] == "none"
+    with pytest.raises(subprocess.CalledProcessError):
+        plan_json(reasoning_effort="off")

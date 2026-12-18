@@ -49,7 +49,7 @@ from src.output import scratch
 from src.sandbox import docker
 
 MSWEA_VERSION = "2.4.6"
-SAMPLING_KEYS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "num_ctx")
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "num_ctx", "reasoning_effort")
 AGENT_BUILD = """#!/bin/sh
 exec python3 -m src.incontainer.lineage_build "$@"
 """

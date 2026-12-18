@@ -130,9 +130,10 @@ def script_args(config: Mapping[str, Any], output_dir: Path, image: str | None =
         "lineage_seed_base": "--lineage-seed-base",
         "max_tokens": "--max-tokens",
         "num_ctx": "--num-ctx",
+        "reasoning_effort": "--reasoning-effort",
     }
     for key, flag in flag_for.items():
-        value = sampling[key]
+        value = sampling.get(key)
         if value is not None:
             args += [flag, str(value).lower() if isinstance(value, bool) else str(value)]
     prov = provenance(config, image, image_id)

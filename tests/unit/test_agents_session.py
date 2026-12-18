@@ -110,6 +110,11 @@ def test_make_model_passes_sampling_endpoint_and_env_key(ag, monkeypatch):
     assert FakeLitellmModel.requested == ("openai/w", "litellm")
 
 
+def test_make_model_passes_reasoning_effort_to_litellm(ag):
+    doc = session_doc(sampling={"worker": {"reasoning_effort": "none"}, "planner": {}})
+    assert ag.make_model(doc, "worker").model_kwargs["reasoning_effort"] == "none"
+
+
 def test_make_model_per_role_key_and_no_endpoint(ag, monkeypatch):
     monkeypatch.setenv("AGENT_WORKER_API_KEY", KEY)
     planner = ag.make_model(session_doc(), "planner")

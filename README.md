@@ -49,6 +49,8 @@ refuses a lock whose platform differs from the corpora's.
 Useful settings: `agent.topology` (`single`, `planner_worker`, `orchestrator`), `agent.step_limit`,
 `agent.context_tokens` (trim each model request to the server's context window),
 `agent.lenient_actions` (accept command blocks closed by a stray tool-call tag),
+`lineage.sampling.reasoning_effort` (`"none"` turns thinking off on Ollama; leave it unset for
+other servers),
 `retry.max_loops` (repair sessions), `retry.session_timeout_s`, and `-j N` to run N sessions or
 lineages at once.
 
