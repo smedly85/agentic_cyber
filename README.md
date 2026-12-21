@@ -277,6 +277,10 @@ coreutils/run-tests mkdir build                            # build the vendored 
 coreutils/run-tests mkdir unit [T='test_savewd_*.c']       # function-level unit tests (--set visible|hidden: one set)
 coreutils/run-tests mkdir coverage                         # unit tests + per-function line coverage
 coreutils/run-tests mkdir regression [--heldout|--all] [--project DIR | --oracle]
+coreutils/run-tests mkdir flags                            # options the cases use, with counts
+coreutils/run-tests mkdir regression --flag -p             # only the cases that use -p
+coreutils/run-tests mkdir regression --flag -p,-m          # cases that use both -p and -m
+coreutils/run-tests mkdir regression --flag -p --exact     # cases that use -p and nothing else
 coreutils/run-tests mkdir contract [--set S] [--checkpoint N] [--candidate FILE]
                                                            # lineage contract tests (GNU by default)
 coreutils/run-tests mkdir all                              # build, unit, coverage, contract, regression --all

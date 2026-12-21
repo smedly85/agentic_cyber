@@ -28,7 +28,9 @@ usage: coreutils/run-tests list
        coreutils/run-tests <util> build
        coreutils/run-tests <util> unit [T='glob'] [--set S] [--project DIR] [--user|--root] [-v]
        coreutils/run-tests <util> coverage [T='glob'] [--set S] [--project DIR] [--user|--root]
-       coreutils/run-tests <util> regression [--set S|--heldout|--all] [--project DIR | --oracle] [-v]
+       coreutils/run-tests <util> regression [--set S|--heldout|--all] [--project DIR | --oracle]
+                                             [--flag F ... [--exact]] [-v]
+       coreutils/run-tests <util> flags [--set S]
        coreutils/run-tests <util> contract [--set S] [--checkpoint N] [--candidate FILE]
                                            [T='glob'] [--project DIR] [-v]
        coreutils/run-tests <util> all [-v]
@@ -42,6 +44,8 @@ usage: coreutils/run-tests list
                the shared tests when the Makefile merges them)
   regression   judge a binary on the public cases (default), --heldout or --all;
                default binary: the vendored GNU build
+  flags        the options the regression cases use (each case's "flags" field) and
+               how many cases use each: the names --flag accepts
   contract     lineage function-contract tests (make test in testcases/harness/contract):
                the vendored GNU source through its contract adapter (default; every
                test of both sets), or a lineage candidate (--candidate: one C11 file
@@ -72,6 +76,13 @@ options:
                  tree it must pass, and GNU-only pins (TEST_GNU_PIN) SKIP
                  regression: a directory holding <util> or c_<util>; a directory with a
                  Makefile and no binary is built first (in a copy)
+  --flag F       regression: only the cases that use option F, spelled as in the cases'
+                 "flags" field (see `run-tests <util> flags`; e.g. -p, --backup). Repeat
+                 it, or give a comma list, for a combination: --flag -p --flag -m (or
+                 --flag -p,-m) selects the cases that use both -p and -m, with or
+                 without other options. --flag none selects the cases with no option.
+  --exact        regression with --flag: only the cases whose options are exactly the
+                 given set (--flag -p --exact: -p and nothing else)
   --oracle       regression: judge /opt/gnu/bin/<util> in the oracle image (see ORACLE_IMAGE)
   --image IMG    image for regression with --project (default: agent-c)
   --user, --root unit/coverage (and all): run only the normal-user pass or only the root
@@ -510,7 +521,54 @@ REG_SUITES=(visible)
 REG_PROJECT=""
 REG_ORACLE=0
 REG_IMAGE=""
+REG_FLAGS=()     # --flag: only the cases that use every one of these options
+REG_EXACT=0      # --exact: ... and no other option
 BUILT=""
+
+# Each case's "flags" field lists the options it uses, in the util's canonical spelling.
+select_cases() {  # select_cases <cases.json.gz> <out.json.gz>: apply --flag/--exact; prints "kept total"
+  python3 - "$1" "$2" "$REG_EXACT" "${REG_FLAGS[@]}" <<'EOF'
+import gzip, json, sys
+src, dst, exact, want = sys.argv[1], sys.argv[2], sys.argv[3] == "1", set(sys.argv[4:])
+data = json.loads(gzip.decompress(open(src, "rb").read()))
+cases = data["cases"] if isinstance(data, dict) else data
+known = {f for c in cases for f in c.get("flags", [])}
+if "none" in want:
+    if len(want) > 1:
+        sys.exit("run-tests: --flag none cannot be combined with other options")
+    pick = [c for c in cases if not c.get("flags")]
+else:
+    unknown = sorted(want - known)
+    if unknown:
+        sys.exit(f"run-tests: no case uses {', '.join(unknown)} "
+                 f"(the options these cases use: {' '.join(sorted(known))})")
+    pick = [c for c in cases if want <= set(c.get("flags", []))
+            and (not exact or set(c.get("flags", [])) == want)]
+data = dict(data, cases=pick) if isinstance(data, dict) else pick
+with gzip.open(dst, "wt") as fh:
+    json.dump(data, fh)
+print(len(pick), len(cases))
+EOF
+}
+
+cmd_flags() {  # cmd_flags <util>: the options the regression cases use, with case counts
+  local util=$1 suite suites=(visible hidden)
+  case $TEST_SET in visible) suites=(visible);; hidden) suites=(hidden);; esac
+  for suite in "${suites[@]}"; do
+    require_layout "$util" "$suite"
+    python3 - "$HERE/$util/testcases/$suite/cases.json.gz" "$suite" <<'EOF'
+import collections, gzip, json, sys
+data = json.loads(gzip.decompress(open(sys.argv[1], "rb").read()))
+cases = data["cases"] if isinstance(data, dict) else data
+counts = collections.Counter(f for c in cases for f in c.get("flags", []))
+kind = "held-out" if sys.argv[2] == "hidden" else "public"
+print(f"== {kind} cases ({sys.argv[2]}): {len(cases)}; cases using each option")
+for flag, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+    print(f"  {flag:<28} {n}")
+print(f"  {'none (no option)':<28} {sum(1 for c in cases if not c.get('flags'))}")
+EOF
+  done
+}
 
 print_failures() {  # print_failures <report.json>
   command -v python3 >/dev/null || return 0
@@ -534,14 +592,30 @@ regression_suite() {  # regression_suite <util> <suite> <project dir or ""> <lab
   local report="$reports/$suite.json" out rc=0
   rm -f "$report"
   local kind="public"; [ "$suite" = hidden ] && kind="held-out"
-  note "$util: regression, $kind cases ($suite) against $label"
+  local suite_dir="$HERE/$util/testcases/$suite" scope=""
+  if [ ${#REG_FLAGS[@]} -gt 0 ]; then
+    # A copy of the suite (its runner and the selected cases) under the output root.
+    suite_dir="$OUT_ROOT/$util/selected/$suite"
+    rm -rf "$suite_dir"
+    mkdir -p "$suite_dir"
+    cp "$HERE/$util/testcases/$suite/run" "$suite_dir/run"
+    local counts
+    counts=$(select_cases "$HERE/$util/testcases/$suite/cases.json.gz" "$suite_dir/cases.json.gz") || exit 2
+    scope="; --flag ${REG_FLAGS[*]}$([ "$REG_EXACT" = 1 ] && echo ' --exact'): ${counts% *} of ${counts#* } cases"
+    if [ "${counts% *}" = 0 ]; then
+      note "$util: regression, $kind cases ($suite)$scope"
+      add_summary "regression  SKIP  $kind: no case matches --flag ${REG_FLAGS[*]}"
+      return 0
+    fi
+  fi
+  note "$util: regression, $kind cases ($suite) against $label$scope"
   set +e
   if [ "$REG_ORACLE" = 1 ]; then
-    out=$(docker_run "$ORACLE_IMAGE" -v "$HERE/$util/testcases/$suite:/s:ro" -v "$reports:/out" -- \
+    out=$(docker_run "$ORACLE_IMAGE" -v "$suite_dir:/s:ro" -v "$reports:/out" -- \
       sh -c 'mkdir /tmp/o && ln -s "/opt/gnu/bin/$1" "/tmp/o/$1" && python3 /s/run /tmp/o --report "/out/$2.json"' \
       sh "$util" "$suite" 2>&1)
   else
-    out=$(docker_run "${REG_IMAGE:-$AGENT_IMAGE}" -v "$HERE/$util/testcases/$suite:/s:ro" -v "$project:/p:ro" \
+    out=$(docker_run "${REG_IMAGE:-$AGENT_IMAGE}" -v "$suite_dir:/s:ro" -v "$project:/p:ro" \
       -v "$reports:/out" -- python3 /s/run /p --report "/out/$suite.json" 2>&1)
   fi
   rc=$?
@@ -623,6 +697,10 @@ while [ $# -gt 0 ]; do
     --user) UNIT_PASSES=(user);;
     --no-shared) NO_SHARED=1;;
     --no-group) GROUP_ADD="";;
+    --flag|--flags) [ $# -ge 2 ] || die "--flag needs an option name (see: run-tests $UTIL flags)"
+                    IFS=, read -ra _f <<< "$2"; REG_FLAGS+=("${_f[@]}"); shift;;
+    --flag=*|--flags=*) IFS=, read -ra _f <<< "${1#*=}"; REG_FLAGS+=("${_f[@]}");;
+    --exact) REG_EXACT=1;;
     -v|--verbose) VERBOSE=1;;
     *=*) UNIT_MAKEVARS+=("$1");;
     *) die "unknown option: $1 (see coreutils/run-tests help)";;
@@ -633,6 +711,10 @@ case $TEST_SET in ""|visible|hidden|all) ;; *) die "--set must be visible, hidde
 case $CMD in contract) ;; *)
   [ -z "$CON_CHECKPOINT" ] && [ -z "$CON_CANDIDATE" ] || die "--checkpoint/--candidate apply to contract only";;
 esac
+case $CMD in regression) ;; *)
+  [ ${#REG_FLAGS[@]} -eq 0 ] && [ "$REG_EXACT" = 0 ] || die "--flag/--exact apply to regression only";;
+esac
+[ "$REG_EXACT" = 0 ] || [ ${#REG_FLAGS[@]} -gt 0 ] || die "--exact needs --flag"
 case $CMD in
   unit|coverage|contract) [ "$REG_ORACLE" = 0 ] || die "--oracle applies to regression only";;
   regression) [ ${#UNIT_MAKEVARS[@]} -eq 0 ] || die "VAR=value applies to unit/coverage/contract only"
@@ -648,6 +730,7 @@ case $CMD in
         if run_shared "$UTIL"; then cmd_shared "$UTIL" || status=1; fi;;
   coverage) cmd_coverage "$UTIL" || status=1;;
   regression) cmd_regression "$UTIL" || status=1;;
+  flags) cmd_flags "$UTIL";;
   contract) cmd_contract "$UTIL" || status=1;;
   all)
     [ -z "$REG_PROJECT" ] && [ "$REG_ORACLE" = 0 ] || die "all always uses the vendored GNU source"
@@ -660,7 +743,7 @@ case $CMD in
     if has_contract "$UTIL"; then cmd_contract "$UTIL" || status=1; fi
     if [ -n "$BUILT" ]; then cmd_regression "$UTIL" || status=1; fi
     ;;
-  *) die "unknown subcommand: $CMD (build, unit, coverage, regression, contract, all)";;
+  *) die "unknown subcommand: $CMD (build, unit, coverage, regression, flags, contract, all)";;
 esac
 print_summary
 exit $status
