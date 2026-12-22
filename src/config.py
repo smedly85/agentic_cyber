@@ -77,6 +77,7 @@ DEFAULTS: dict[str, Any] = {
         "topology": "single",
         "model_class": "litellm",  # mini-swe-agent model class: litellm | litellm_textbased | litellm_response | module path
         "step_limit": 0,  # 0 = harness default / unlimited
+        "planner_step_limit": 0,  # planner_worker only: the planner's own cap; 0 = step_limit
         "command_timeout_s": 900,  # per bash command inside the agent session
         "context_tokens": 0,  # 0 = send the whole conversation; >0 = trim requests to about this many tokens
         "lenient_actions": False,  # text models: accept a command block closed by a tool-call tag such as </function>
@@ -277,6 +278,9 @@ def validate(config: Mapping[str, Any]) -> None:
     context_tokens = config["agent"].get("context_tokens", 0)
     if not isinstance(context_tokens, int) or isinstance(context_tokens, bool) or context_tokens < 0:
         raise ConfigError("agent.context_tokens must be a non-negative integer (0 = no trimming)")
+    planner_steps = config["agent"].get("planner_step_limit", 0)
+    if not isinstance(planner_steps, int) or isinstance(planner_steps, bool) or planner_steps < 0:
+        raise ConfigError("agent.planner_step_limit must be a non-negative integer (0 = agent.step_limit)")
     if not isinstance(config["agent"].get("lenient_actions", False), bool):
         raise ConfigError("agent.lenient_actions must be true or false")
     for role, values in config["agent"].get("sampling", {}).items():

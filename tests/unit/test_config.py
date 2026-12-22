@@ -66,7 +66,8 @@ def test_models_rejected_in_toml(tmp_path):
 @pytest.mark.parametrize(
     "snippet",
     ['[depth]\nrule = "lt"\n', '[depth]\ndepth = -1\n', '[agent]\ntopology = "swarm"\n', "[retry]\nmax_loops = -2\n",
-     '[lineage.sampling]\nreasoning_effort = "off"\n', '[agent.sampling.worker]\nreasoning_effort = false\n'],
+     '[lineage.sampling]\nreasoning_effort = "off"\n', '[agent.sampling.worker]\nreasoning_effort = false\n',
+     '[agent]\nplanner_step_limit = -1\n', '[agent]\nplanner_step_limit = true\n'],
 )
 def test_validation_errors(tmp_path, snippet):
     with pytest.raises(ConfigError):

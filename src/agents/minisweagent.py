@@ -122,6 +122,7 @@ class MiniSweAgentGenerator:
             "models": models,
             "sampling": cfg["agent"]["sampling"],
             "step_limit": cfg["agent"]["step_limit"],
+            "planner_step_limit": cfg["agent"].get("planner_step_limit", 0),
             "wall_time_s": int(timeout),
             "command_timeout_s": int(cfg["agent"].get("command_timeout_s", 900)),
             "context_tokens": int(cfg["agent"].get("context_tokens", 0) or 0),

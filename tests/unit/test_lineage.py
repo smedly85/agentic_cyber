@@ -176,41 +176,12 @@ def test_runner_lists_exactly_the_registered_selectors():
     assert runner.manifest_path("c-cp") == REPO_ROOT / "coreutils" / "cp" / "lineage" / "manifests" / "c.json"
 
 
-def test_5g_lives_next_to_coreutils_but_is_not_registered_yet():
+def test_benchmark_roots_map_utilities_to_their_folder():
     assert catalog.benchmark_root("cp") == "coreutils"
-    assert catalog.benchmark_root("5gc") == "5g"
-    assert catalog.manifest_path(REPO_ROOT, "rust-5gc") == REPO_ROOT / "5g/5gc/lineage/manifests/rust.json"
-    assert not any(s.endswith("-5gc") for s in catalog.SELECTORS)
-    with pytest.raises(ConfigError):
-        runner.load_manifest("c-5gc")
+    with pytest.raises(ValueError):
+        catalog.benchmark_root("nosuch")
     with pytest.raises(ValueError):
         catalog.utility_root(REPO_ROOT, "c-nosuch")
-
-
-def test_5g_prompts_name_no_later_checkpoint():
-    """The 5G counterpart of test_prompt_coverage's "names no later option" rule, until
-    5gc has visible cases: a prompt names no configuration key a later checkpoint adds."""
-    later_keys = {"001": ["subscriber_file", "state_dir", "integrity", "ciphering"],
-                  "003": ["n4_addr", "peer_node_id", "ipv4_pool", "five_qi", "n3_addr", "role=upf"],
-                  "004": ["n6_fd", "mtu"]}
-    for language in ("c", "rust", "py"):
-        manifest = json.loads(catalog.manifest_path(REPO_ROOT, f"{language}-5gc").read_text())
-        for checkpoint in manifest["checkpoints"]:
-            text = (REPO_ROOT / checkpoint["prompt"]).read_text()
-            for introduced_at, keys in later_keys.items():
-                for key in keys:
-                    named = f"`{key}`" in text
-                    assert named == (checkpoint["id"] >= introduced_at), (checkpoint["prompt"], key)
-
-
-def test_5g_files_carry_nothing_from_the_superseded_proposal():
-    stale = ("aider", "asnfuzz", "experiments/", "prompts/5g-core", "--project", "design_version")
-    for path in (REPO_ROOT / "5g").rglob("*"):
-        if path.is_file() and path.suffix in {".md", ".json", ".sh"}:
-            text = path.read_text().lower()
-            if path.name == "benchmark.md":  # names the superseded proposal once, to say it is replaced
-                text = text.split("## scope", 1)[1]
-            assert not [word for word in stale if word in text], path
 
 
 def test_write_shim_is_private(tmp_path):

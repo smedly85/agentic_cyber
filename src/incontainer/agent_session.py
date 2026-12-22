@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -41,7 +42,7 @@ from jinja2 import StrictUndefined, Template
 import minisweagent
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.environments.local import LocalEnvironment
-from minisweagent.exceptions import FormatError, LimitsExceeded
+from minisweagent.exceptions import FormatError, LimitsExceeded, Submitted
 from minisweagent.models import get_model_class
 
 SESSION = Path("/src/session/session.json")
@@ -227,10 +228,18 @@ OBSERVATION_ROLES = ("user", "tool")
 
 
 def _text(message: dict[str, Any]) -> str:
-    content = message.get("content")
-    if content is None:
-        return ""
-    return content if isinstance(content, str) else json.dumps(content, default=str)
+    """Everything in a message that is sent to the model.
+
+    With native tool calls the commands the model writes are in `tool_calls`,
+    not `content`, and a thinking model's reasoning may come back as
+    `reasoning_content`; both count toward the request's size.
+    """
+    parts = []
+    for key in ("content", "reasoning_content", "tool_calls"):
+        value = message.get(key)
+        if value:
+            parts.append(value if isinstance(value, str) else json.dumps(value, default=str))
+    return "\n".join(parts)
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
@@ -249,6 +258,49 @@ def _masked(message: dict[str, Any]) -> dict[str, Any]:
     return {**message, "content": stub}
 
 
+def _split(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]] | None:
+    """(system + task, steps), or None without a task. A step is one assistant
+    message and the observations that follow it."""
+    task = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
+    if task is None:
+        return None
+    steps: list[list[dict[str, Any]]] = []
+    for message in messages[task + 1:]:
+        if message.get("role") == "assistant" or not steps:
+            steps.append([])
+        steps[-1].append(message)
+    return list(messages[:task + 1]), steps
+
+
+def _note(dropped: int) -> dict[str, Any]:
+    return {"role": "user", "content": f"<note>{dropped} earlier steps were removed to fit the context window.</note>"}
+
+
+def _window(head: list[dict[str, Any]], steps: list[list[dict[str, Any]]],
+            masked: int, dropped: int) -> list[dict[str, Any]]:
+    """The request: head, a note if steps were dropped, then the steps after the
+    first `dropped`, with the outputs of the first `masked` steps stubbed."""
+    sent = list(head) + ([_note(dropped)] if dropped else [])
+    for n, step in enumerate(steps):
+        if n < dropped:
+            continue
+        for message in step:
+            sent.append(_masked(message) if n < masked and message.get("role") in OBSERVATION_ROLES else message)
+    return sent
+
+
+def _cut(head: list[dict[str, Any]], steps: list[list[dict[str, Any]]], target_tokens: int,
+         keep_recent: int, masked: int = 0, dropped: int = 0) -> tuple[int, int]:
+    """(masked, dropped) that bring the request to about `target_tokens`: stub the
+    outputs of all but the last `keep_recent` steps, then drop the oldest steps
+    until it fits. Never undoes an earlier cut, and never drops the last step."""
+    masked = max(masked, len(steps) - keep_recent if keep_recent > 0 else len(steps))
+    dropped = min(dropped, max(len(steps) - 1, 0))
+    while dropped < len(steps) - 1 and estimate_tokens(_window(head, steps, masked, dropped)) > target_tokens:
+        dropped += 1
+    return masked, dropped
+
+
 def fit(messages: list[dict[str, Any]], budget_tokens: int,
         keep_recent: int = 10) -> tuple[list[dict[str, Any]], bool]:
     """The copy of the conversation sent to the model, and whether it was trimmed.
@@ -258,52 +310,44 @@ def fit(messages: list[dict[str, Any]], budget_tokens: int,
     steps are replaced by a stub that keeps the return code; if the request is
     still over `budget_tokens`, the oldest steps are dropped and one note says
     so. The task and the last step are never dropped. `messages` itself is
-    never changed. A budget of 0 turns all of this off.
+    never changed. A budget of 0 turns all of this off. (A one-off cut;
+    ContextWindow cuts in steps so the request stays a stable prefix.)
     """
-    if budget_tokens <= 0:
+    split = _split(messages) if budget_tokens > 0 else None
+    if split is None:
         return messages, False
-    task = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
-    if task is None:
-        return messages, False
-    head, rest = list(messages[:task + 1]), messages[task + 1:]
-    # A step is one assistant message and the observations that follow it.
-    steps: list[list[dict[str, Any]]] = []
-    for message in rest:
-        if message.get("role") == "assistant" or not steps:
-            steps.append([])
-        steps[-1].append(message)
-    trimmed = False
-    for step in steps[:-keep_recent] if keep_recent > 0 else steps:
-        for i, message in enumerate(step):
-            if message.get("role") in OBSERVATION_ROLES:
-                masked = _masked(message)
-                if masked is not message:
-                    step[i] = masked
-                    trimmed = True
-    dropped = 0
-    note = lambda n: {"role": "user", "content": (
-        f"<note>{n} earlier steps were removed to fit the context window.</note>")}
-    while len(steps) > 1 and estimate_tokens(
-            head + ([note(dropped)] if dropped else []) + [m for s in steps for m in s]) > budget_tokens:
-        steps.pop(0)
-        dropped += 1
-    if dropped:
-        head.append(note(dropped))
-        trimmed = True
-    return head + [m for s in steps for m in s], trimmed
+    head, steps = split
+    masked, dropped = _cut(head, steps, budget_tokens, keep_recent)
+    sent = _window(head, steps, masked, dropped)
+    return sent, sent != messages
 
 
 class ContextWindow:
-    """Model wrapper that sends `fit(messages)` instead of the whole conversation.
+    """Model wrapper that sends a trimmed copy of the conversation.
 
-    The agent keeps its complete history (and its saved trajectory); only the
-    request is trimmed. It sits outside the response cache, so cached entries
-    are keyed on what was actually sent.
+    Requests are trimmed in steps, not a little on every call: until a request
+    would pass `budget_tokens`, new steps are only appended to the copy sent last
+    time, so the server can reuse its prompt cache (a model with recurrent
+    layers can only resume from the end of an earlier prompt, and any change
+    further back makes it reprocess the whole prompt). When the budget is
+    reached, old outputs are stubbed and the oldest steps dropped in one cut,
+    down to `refill` of the budget, and the new copy again only grows at the
+    end. The agent keeps its complete history (and its saved trajectory); only
+    the request is trimmed. It sits outside the response cache, so cached
+    entries are keyed on what was actually sent.
+
+    Sizes are `estimate_tokens` (characters / 3) times `scale`: after every call
+    the server's real prompt token count is compared with the estimate of what
+    was sent, and `scale` becomes their ratio (never below 1). Hashes, hex and
+    test-failure listings take far more tokens per character than prose, and a
+    request over the server's real window is silently cut at the front (for
+    Ollama: the task goes, and the call fails).
     """
 
-    def __init__(self, inner: Any, budget_tokens: int, keep_recent: int = 10):
+    def __init__(self, inner: Any, budget_tokens: int, keep_recent: int = 10, refill: float = 0.6):
         self.__dict__.update(_inner=inner, budget_tokens=budget_tokens, keep_recent=keep_recent,
-                             trimmed_calls=0)
+                             refill=refill, trimmed_calls=0, cuts=0, scale=1.0, max_scale=1.0,
+                             _masked=0, _dropped=0, _steps=0)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.__dict__["_inner"], name)
@@ -314,11 +358,46 @@ class ContextWindow:
         else:
             setattr(self.__dict__["_inner"], name, value)
 
+    def window(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The request for this call (and the cut state for the next)."""
+        state = self.__dict__
+        split = _split(messages) if state["budget_tokens"] > 0 else None
+        if split is None:
+            return messages
+        head, steps = split
+        if len(steps) < state["_steps"]:  # a new conversation: start uncut
+            state.update(_masked=0, _dropped=0)
+        state["_steps"] = len(steps)
+        sent = _window(head, steps, state["_masked"], state["_dropped"])
+        if estimate_tokens(sent) * state["scale"] > state["budget_tokens"]:
+            target = int(state["budget_tokens"] * state["refill"] / state["scale"])
+            state["_masked"], state["_dropped"] = _cut(head, steps, target, state["keep_recent"],
+                                                       state["_masked"], state["_dropped"])
+            state["cuts"] += 1
+            sent = _window(head, steps, state["_masked"], state["_dropped"])
+        if state["_masked"] or state["_dropped"]:
+            state["trimmed_calls"] += 1
+        return sent
+
     def query(self, messages: list[dict[str, Any]], **kwargs) -> dict:
-        sent, trimmed = fit(messages, self.budget_tokens, self.keep_recent)
-        if trimmed:
-            self.__dict__["trimmed_calls"] += 1
-        return self.__dict__["_inner"].query(sent, **kwargs)
+        sent = self.window(messages)
+        message = self.__dict__["_inner"].query(sent, **kwargs)
+        self.calibrate(sent, message)
+        return message
+
+    def calibrate(self, sent: list[dict[str, Any]], message: Any) -> None:
+        """Set `scale` from the real prompt size the server reported for `sent`."""
+        extra = message.get("extra") if isinstance(message, dict) else None
+        usage = ((extra or {}).get("response") or {}).get("usage") or {}
+        try:
+            real = int(usage.get("prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            return
+        estimate = estimate_tokens(sent)
+        if real > 0 and estimate > 0:
+            state = self.__dict__
+            state["scale"] = max(1.0, real / estimate)
+            state["max_scale"] = max(state["max_scale"], state["scale"])
 
 
 class SessionAgent(DefaultAgent):
@@ -342,17 +421,76 @@ class SessionAgent(DefaultAgent):
         return message
 
 
+def protected_source(session: dict[str, Any]) -> Path | None:
+    """The file the worker edits, which the planner must leave alone."""
+    if session.get("function_file"):
+        return Path(session["function_file"])
+    if session.get("source_path"):
+        return Path(session.get("cwd", "/work")) / session["source_path"]
+    return None
+
+
+PLANNER_UNDO_NOTICE = ("\n[harness] {path} is read-only for the planner: the change this command "
+                       "made to it was undone. Write your plan to /src/session/plan.md instead.\n")
+
+
+class SourceGuard(LocalEnvironment):
+    """LocalEnvironment that puts one file back after every command.
+
+    File modes are no real lock (the agent runs as the file's owner, and some
+    Docker file sharing ignores them), so the planner's commands may change
+    the source; each change is undone as soon as the command ends, and the
+    command's output says so.
+    """
+
+    def __init__(self, path: Path, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.guarded = path
+        self.original = path.read_bytes() if path.is_file() else None
+        self.undone = 0
+
+    def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
+        try:
+            output = super().execute(action, cwd, timeout=timeout)
+        except Submitted:
+            self.restore()
+            raise
+        if self.restore():
+            output["output"] = output.get("output", "") + PLANNER_UNDO_NOTICE.format(path=self.guarded)
+        return output
+
+    def restore(self) -> bool:
+        """Undo any change to the guarded file; True if there was one."""
+        path = self.guarded
+        current = path.read_bytes() if path.is_file() else None
+        if current == self.original and (current is not None or not path.exists()):
+            return False
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+        if self.original is not None:
+            path.write_bytes(self.original)
+        self.undone += 1
+        return True
+
+
 def make_agent(session: dict[str, Any], role: str, label: str) -> SessionAgent:
     cfg = mini_config(session["model_class"])
     agent_cfg = dict(cfg["agent"])
+    step_limit = session.get("step_limit", 0)
+    if role == "planner" and session.get("planner_step_limit"):
+        step_limit = session["planner_step_limit"]
     agent_cfg.update(
-        step_limit=session.get("step_limit", 0),
+        step_limit=step_limit,
         cost_limit=0,
         wall_time_limit_seconds=int(session.get("wall_time_s", 0)),
         output_path=OUT / f"trajectory-{label}.json",
     )
     env_cfg = dict(cfg.get("environment", {}).get("env", {}))
-    env = LocalEnvironment(cwd=session.get("cwd", "/src/edit"), env=env_cfg, timeout=int(session.get("command_timeout_s", 900)))
+    env_kwargs = dict(cwd=session.get("cwd", "/src/edit"), env=env_cfg, timeout=int(session.get("command_timeout_s", 900)))
+    guarded = protected_source(session) if role == "planner" else None
+    env = SourceGuard(guarded, **env_kwargs) if guarded is not None else LocalEnvironment(**env_kwargs)
     budget = session.get("token_budget", {})
     from src.incontainer.llm_cache import wrap
 
@@ -376,8 +514,11 @@ def agent_record(agent: SessionAgent, result: dict[str, Any], label: str, starte
         "cache_misses": getattr(agent.model, "misses", 0),
         "context_tokens": agent.model.budget_tokens if isinstance(agent.model, ContextWindow) else 0,
         "trimmed_calls": agent.model.trimmed_calls if isinstance(agent.model, ContextWindow) else 0,
+        "context_cuts": agent.model.cuts if isinstance(agent.model, ContextWindow) else 0,
+        "context_scale": round(agent.model.max_scale, 2) if isinstance(agent.model, ContextWindow) else 0,
         "lenient_parses": getattr(agent.model, "lenient_parses", 0),
         "reasoning_effort_dropped": getattr(agent.model, "reasoning_effort_dropped", False),
+        **({"source_edits_undone": agent.env.undone} if isinstance(agent.env, SourceGuard) else {}),
     }
 
 

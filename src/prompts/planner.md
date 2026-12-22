@@ -1,4 +1,5 @@
 You are the PLANNER. Do not edit any files except `/src/session/plan.md`, and do not write code.
+The file the worker edits is read-only for you, and any change you make to it is undone.
 
 {{ task }}
 

@@ -47,6 +47,7 @@ Apple Silicon Mac needs no extra settings. The earlier x86_64 key's lock
 refuses a lock whose platform differs from the corpora's.
 
 Useful settings: `agent.topology` (`single`, `planner_worker`, `orchestrator`), `agent.step_limit`,
+`agent.planner_step_limit` (the planner's own cap; any change the planner makes to the source is undone after each command),
 `agent.context_tokens` (trim each model request to the server's context window),
 `agent.lenient_actions` (accept command blocks closed by a stray tool-call tag),
 `lineage.sampling.reasoning_effort` (Ollama: `"none"` turns thinking off, `low`/`medium`/`high`
@@ -86,7 +87,7 @@ The oracle is GNU Coreutils 9.11 (GNU grep 3.12). `coreutils/run-tests <util> al
 source and runs its unit and regression tests in Docker. Details: `coreutils/docs/benchmark.md`,
 `coreutils/docs/contract.md` and each utility's `testcases/harness/README.md`.
 
-A second benchmark, the 5G core (`5g/5gc/`, C, Rust and Python), uses the same layout and pipeline. Only its lineage files exist so far: no test cases yet, so it is not a runnable selector. See `5g/docs/benchmark.md`.
+A second benchmark, 5G NAS (`5g/nas/`, C, Rust and Python), is being built the same way: reference first, then test cases and unit tests, then prompts. Nothing of it runs yet; see `docs/NEXT_STEPS.md`, "5G NAS".
 
 ## Tests
 

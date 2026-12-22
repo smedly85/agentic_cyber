@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from test_agents_fakes import FakeLitellmModel, LimitsExceeded, have_jinja2, install, reply
+from test_agents_fakes import (FakeLitellmModel, FakeLocalEnvironment, LimitsExceeded, Submitted, have_jinja2,
+                               install, reply)
 
 REPO_PROMPTS = Path(__file__).resolve().parents[2] / "src" / "prompts"
 KEY = "sk-test-SECRET-123"
@@ -234,6 +235,59 @@ def test_step_limit_reaches_agent(ag):
     FakeLitellmModel.script = [reply("x")] * 10
     record = ag.run_role(session_doc(step_limit=3), "worker", "worker", "task")
     assert record["exit_status"] == "LimitsExceeded" and record["api_calls"] == 3
+
+
+def test_planner_step_limit_caps_only_the_planner(ag):
+    doc = session_doc(step_limit=5, planner_step_limit=2)
+    assert ag.make_agent(doc, "planner", "planner").config["step_limit"] == 2
+    assert ag.make_agent(doc, "worker", "worker").config["step_limit"] == 5
+    assert ag.make_agent(session_doc(step_limit=5), "planner", "planner").config["step_limit"] == 5  # unset: step_limit
+
+
+@pytest.fixture
+def shell_env(monkeypatch):
+    """Give the fake LocalEnvironment a real shell, like mini-swe-agent's (submit included)."""
+    import subprocess
+
+    def execute(self, action, cwd="", *, timeout=None):
+        done = subprocess.run(action["command"], shell=True, text=True, cwd=cwd or self.cwd,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if done.stdout.lstrip().startswith("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT") and done.returncode == 0:
+            raise Submitted({"role": "exit", "content": "", "extra": {"exit_status": "Submitted"}})
+        return {"output": done.stdout, "returncode": done.returncode, "exception_info": ""}
+
+    monkeypatch.setattr(FakeLocalEnvironment, "execute", execute, raising=False)
+
+
+def test_planner_source_edits_are_undone_after_each_command(ag, shell_env, tmp_path):
+    work = tmp_path / "work"
+    (work / "src").mkdir(parents=True)
+    source = work / "src" / "x.c"
+    source.write_text("good\n")
+    doc = session_doc(cwd=str(work), source_path="src/x.c")
+    planner = ag.make_agent(doc, "planner", "planner")
+    out = planner.env.execute({"command": "echo edit > src/x.c && cat src/x.c"})
+    assert out["output"].startswith("edit\n") and "was undone" in out["output"]
+    assert source.read_text() == "good\n"
+    out = planner.env.execute({"command": "rm src/x.c; mkdir src/x.c"})  # replaced by a directory
+    assert "was undone" in out["output"] and source.read_text() == "good\n"
+    out = planner.env.execute({"command": "cat src/x.c"})  # reading is untouched
+    assert out["output"] == "good\n" and planner.env.undone == 2
+    with pytest.raises(Submitted):  # the edit is undone when the planner submits, too
+        planner.env.execute({"command": "echo x >> src/x.c; echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
+    assert source.read_text() == "good\n" and planner.env.undone == 3
+    assert type(ag.make_agent(doc, "worker", "worker").env) is FakeLocalEnvironment  # the worker edits freely
+
+
+def test_planner_guard_removes_a_source_it_creates_and_records_undone_edits(ag, shell_env, tmp_path):
+    source = tmp_path / "new.c"
+    FakeLitellmModel.script = [reply("SUBMIT")]
+    planner = ag.make_agent(session_doc(function_file=str(source), cwd=str(tmp_path)), "planner", "planner")
+    planner.env.execute({"command": f"echo code > {source}"})
+    assert not source.exists()
+    record = ag.agent_record(planner, {"exit_status": "Submitted"}, "planner", 0.0)
+    assert record["source_edits_undone"] == 1
+    assert "source_edits_undone" not in ag.agent_record(ag.make_agent(session_doc(), "worker", "worker"), {}, "worker", 0.0)
 
 
 def test_run_role_record_and_error_capture(ag):
@@ -480,6 +534,36 @@ def test_fit_drops_oldest_steps_over_budget_but_never_the_task_or_last_step(ag):
     assert sum(m["role"] == "assistant" for m in sent) == 1
 
 
+def _tool_call_conversation(steps: int, command_chars: int = 9000) -> list[dict]:
+    """Native tool calls: the commands (here whole-file heredocs) are in tool_calls, not content."""
+    messages = [{"role": "system", "content": "system prompt"}, {"role": "user", "content": "the task"}]
+    for i in range(steps):
+        call = {"id": f"c{i}", "type": "function",
+                "function": {"name": "bash", "arguments": json.dumps({"command": "cat > f.c <<'EOF'\n" + "y" * command_chars})}}
+        messages.append({"role": "assistant", "content": "", "reasoning_content": "z" * 300, "tool_calls": [call]})
+        messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": '{"returncode": 0, "output": ""}'})
+    return messages
+
+
+def test_estimate_counts_tool_calls_and_reasoning(ag):
+    message = _tool_call_conversation(1)[2]
+    assert ag.estimate_tokens([message]) >= (9000 + 300) // 3
+
+
+def test_fit_trims_a_tool_call_conversation_and_keeps_calls_paired(ag):
+    messages = _tool_call_conversation(40)                       # ~120K tokens, nearly all in tool_calls
+    sent, trimmed = ag.fit(messages, budget_tokens=20000, keep_recent=10)
+    assert trimmed and ag.estimate_tokens(sent) <= 20000
+    assert sent[:2] == messages[:2] and sent[-2:] == messages[-2:]
+    assert "earlier steps were removed" in sent[2]["content"]
+    open_ids: set = set()
+    for m in sent[3:]:                                           # every tool result follows its call
+        if m["role"] == "assistant":
+            open_ids = {c["id"] for c in m["tool_calls"]}
+        else:
+            assert m["tool_call_id"] in open_ids
+
+
 def test_fit_with_no_budget_changes_nothing(ag):
     messages = _conversation(20)
     sent, trimmed = ag.fit(messages, budget_tokens=0)
@@ -489,11 +573,79 @@ def test_fit_with_no_budget_changes_nothing(ag):
     assert sent == short and not trimmed                         # nothing old enough to mask
 
 
+class _Recorder:
+    def __init__(self):
+        self.requests = []
+
+    def query(self, messages, **kwargs):
+        self.requests.append(messages)
+        return {"role": "assistant", "content": "ok"}
+
+
+def test_context_window_cuts_in_steps_and_otherwise_only_appends(ag):
+    inner = _Recorder()
+    window = ag.ContextWindow(inner, budget_tokens=20000, keep_recent=10)
+    full = _conversation(80, output_chars=3000)                  # ~80K tokens in all
+    for n in range(4, len(full) + 1, 2):                          # one call per step, as the agent makes them
+        window.query(full[:n])
+    sizes = [ag.estimate_tokens(r) for r in inner.requests]
+    assert max(sizes) <= 20000
+    cut_calls = [i for i, (a, b) in enumerate(zip(inner.requests, inner.requests[1:]), 1) if b[:len(a)] != a]
+    assert len(cut_calls) == window.cuts and 1 <= window.cuts <= 8   # a few cuts, not one per call
+    for i in cut_calls:                                           # each cut goes down to about 60% of the budget
+        assert sizes[i] <= 12000
+    for request in inner.requests:
+        assert request[:2] == full[:2]                            # system prompt and task always sent
+    assert window.trimmed_calls >= len(inner.requests) - cut_calls[0] - 1
+
+
+def test_context_window_under_budget_sends_everything_unchanged(ag):
+    inner = _Recorder()
+    window = ag.ContextWindow(inner, budget_tokens=10**9)
+    messages = _conversation(30)
+    window.query(messages)
+    assert inner.requests[-1] == messages and window.cuts == 0 and window.trimmed_calls == 0
+    window.query(_conversation(2))                                # a new, shorter conversation starts uncut
+    assert inner.requests[-1] == _conversation(2)
+
+
+class _Counting(_Recorder):
+    """Reports a real prompt size of `ratio` times the estimate, like a server would."""
+
+    def __init__(self, ag, ratio):
+        super().__init__()
+        self.ag, self.ratio = ag, ratio
+
+    def query(self, messages, **kwargs):
+        self.requests.append(messages)
+        real = int(self.ag.estimate_tokens(messages) * self.ratio)
+        return {"role": "assistant", "content": "ok", "extra": {"response": {"usage": {"prompt_tokens": real}}}}
+
+
+def test_context_window_scales_its_estimate_by_the_real_token_count(ag):
+    inner = _Counting(ag, ratio=1.3)                              # token-dense content: 30% more than estimated
+    window = ag.ContextWindow(inner, budget_tokens=20000, keep_recent=10)
+    full = _conversation(80, output_chars=3000)
+    for n in range(4, len(full) + 1, 2):
+        window.query(full[:n])
+    assert window.scale == pytest.approx(1.3, abs=0.01) and window.max_scale == pytest.approx(1.3, abs=0.01)
+    real = [ag.estimate_tokens(r) * 1.3 for r in inner.requests[1:]]  # the first call is before any count
+    assert max(real) <= 20000                                     # the real size stays inside the budget
+    unscaled = ag.ContextWindow(_Recorder(), budget_tokens=20000, keep_recent=10)
+    for n in range(4, len(full) + 1, 2):
+        unscaled.query(full[:n])
+    assert max(ag.estimate_tokens(r) * 1.3 for r in unscaled.__dict__["_inner"].requests) > 20000
+    loose = ag.ContextWindow(_Counting(ag, ratio=0.5), budget_tokens=20000)
+    loose.query(full[:10])
+    assert loose.scale == 1.0                                     # never trusts the estimate less than as is
+
+
 def test_context_tokens_trims_requests_and_is_recorded(ag):
     FakeLitellmModel.script = [reply("a" * 300), reply("b" * 300), reply("SUBMIT done")]
     rec = ag.run_role(session_doc(context_tokens=50), "worker", "worker", "task")
     assert rec["exit_status"] == "Submitted"
-    assert rec["context_tokens"] == 50 and rec["trimmed_calls"] >= 1
+    assert rec["context_tokens"] == 50 and rec["trimmed_calls"] >= 1 and rec["context_cuts"] >= 1
+    assert rec["context_scale"] >= 1.0
     last_request = FakeLitellmModel.instances[-1].calls[-1]
     assert last_request[0]["content"] == "task"                  # the task is always sent
     assert any("earlier steps were removed" in m["content"] for m in last_request)

@@ -37,18 +37,9 @@ LANGUAGE_TEXT = {
 
 # Targets whose prompts list controller-supplied native libraries (a `## Libraries`
 # section, shared by all three languages) get their own Language text: the same
-# toolchains, plus how Rust and Python reach those libraries. See 5g/docs/benchmark.md.
-LANGUAGE_TEXT_BY_UTILITY = {
-    '5gc': {
-        'rust': ('## Language\n\nOne Rust 2021 file using only the standard library (no Cargo dependencies); '
-                 'reach the libraries above through `extern "C"` declarations you write. It is compiled with '
-                 '`rustc` 1.85.1, edition 2021, optimisation level 2, with warnings treated as errors, linked with '
-                 '`-l sctp -l ngapcodec -l crypto`, from `{source}` to `{executable}`.\n'),
-        'py': ('## Language\n\nOne Python program using only the standard library; reach the libraries above '
-               'through `ctypes`, and SCTP through the `socket` module (`IPPROTO_SCTP`). The controller checks '
-               'that `{source}` compiles and runs it with Python 3.12.8 as `{executable}`.\n'),
-    },
-}
+# toolchains, plus how Rust and Python reach those libraries (none yet; the 5G NAS
+# target adds one, see docs/NEXT_STEPS.md).
+LANGUAGE_TEXT_BY_UTILITY: dict[str, dict[str, str]] = {}
 
 
 def _manifest(selector: str, repo: Path) -> dict:

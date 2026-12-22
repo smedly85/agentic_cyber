@@ -5,12 +5,18 @@
 #   docker build -f docker/Dockerfile --target agent-rust -t agent-rust src
 #   docker build -f docker/Dockerfile --target oracle     -t agentic-linux-utilities      src
 #   docker build -f docker/Dockerfile --target rust-jail  -t agentic-linux-utilities-rust src
+#   docker build -f docker/Dockerfile --target nas-oracle -t agentic-5g-nas 5g/nas/open5gs
+#   docker build -f docker/Dockerfile --target nas-crosscheck -t agentic-5g-nas-tshark 5g/nas/open5gs
 #
 # agent-*: toolchain + call-graph backend + mini-swe-agent for the agent sessions.
 # oracle:  GNU Coreutils 9.11 and GNU grep 3.12 reference binaries (never given candidates).
 # rust-jail: the Rust compiler the benchmark builds candidates with (C uses PYTHON_IMAGE).
-# Benchmark image IDs are pinned in coreutils/images.lock.json; agent image IDs are
-# recorded in each run's manifest.
+# nas-oracle: the nas reference, the `nas` driver over vendored Open5GS v2.8.0 lib/nas
+#   (its context is 5g/nas/open5gs, not src/).
+# nas-crosscheck: tshark from the same Debian snapshot, the nas validation's second decoder
+#   (controller-only; it reads the frozen corpora and never sees a candidate).
+# Benchmark image IDs are pinned in coreutils/images.lock.json and 5g/images.lock.json;
+# agent image IDs are recorded in each run's manifest.
 
 ARG UBUNTU_IMAGE=ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
 ARG PYTHON_IMAGE=python:3.12.8-bookworm@sha256:68ca65265c466f4b64f8ddab669e13bcba8d4ba77ec4c26658d36f2b9d1b1cad
@@ -141,3 +147,55 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/ca
 RUN rustc --version | grep '^rustc 1.85.1 ' && test "$(python3 --version)" = 'Python 3.12.8'
 USER 1000:1000
 WORKDIR /tmp
+
+# ---------------------------------------------------------------- nas reference
+# Same base and Debian snapshot as `oracle`, so the same gcc 12.2.0; meson builds the
+# vendored Open5GS libraries and the driver exactly as 5g/nas/open5gs/README.md says.
+FROM ${PYTHON_IMAGE} AS nas-oracle
+ARG PYTHON_IMAGE
+ARG TARGETARCH
+ENV LC_ALL=C LANG=C LANGUAGE=C TZ=UTC PYTHONDONTWRITEBYTECODE=1
+RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
+ && printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20250201T000000Z bookworm main' > /etc/apt/sources.list \
+ && apt-get -o Acquire::Check-Valid-Until=false update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev meson ninja-build pkg-config libtalloc-dev \
+ && test "$(gcc -dumpfullversion)" = 12.2.0 \
+ && test "$(python3 --version)" = 'Python 3.12.8' \
+ && rm -rf /var/lib/apt/lists/*
+COPY . /tmp/open5gs
+RUN set -e; cd /tmp/open5gs; \
+    meson setup --prefix=/opt/ref --libdir=lib --buildtype=debugoptimized build; \
+    ninja -C build driver/nas; meson install -C build --quiet; \
+    echo /opt/ref/lib > /etc/ld.so.conf.d/opt-ref.conf; ldconfig; \
+    printf '7e005b01\n' | /opt/ref/bin/nas | grep -qx '5gmm identity-request identity-type=01'; \
+    printf '075501\n' | /opt/ref/bin/nas -E | grep -qx 'emm identity-request identity-type=01'; \
+    useradd --uid 1000 --create-home benchmark; \
+    mkdir /output /provenance; chown 1000:1000 /output; \
+    cp open5gs.toml /provenance/open5gs.toml; \
+    dpkg-query -W > /provenance/packages.txt; \
+    printf '%s\n' "$PYTHON_IMAGE" > /provenance/base-image.txt; \
+    printf '%s\n' "$TARGETARCH" > /provenance/build-architecture.txt; \
+    gcc --version > /provenance/compiler.txt; meson --version > /provenance/meson-version.txt; \
+    sha256sum /opt/ref/bin/nas /opt/ref/lib/libogs*.so* > /provenance/reference-sha256.txt; \
+    cd / && rm -rf /tmp/open5gs
+USER 1000:1000
+VOLUME ["/output"]
+WORKDIR /work
+
+# ---------------------------------------------------------------- nas cross-check
+# Wireshark's nas-5gs/nas-eps dissectors as an independent decoder for the frozen decode
+# cases (5g/nas/testcases/gen/casekit.py tshark). Same base and snapshot as nas-oracle.
+FROM ${PYTHON_IMAGE} AS nas-crosscheck
+ARG PYTHON_IMAGE
+ENV LC_ALL=C LANG=C LANGUAGE=C TZ=UTC PYTHONDONTWRITEBYTECODE=1
+RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
+ && printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20250201T000000Z bookworm main' > /etc/apt/sources.list \
+ && apt-get -o Acquire::Check-Valid-Until=false update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark \
+ && test "$(python3 --version)" = 'Python 3.12.8' \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir /provenance && tshark --version | head -1 > /provenance/tshark-version.txt \
+ && dpkg-query -W tshark libwireshark16 > /provenance/packages.txt \
+ && useradd --uid 1000 --create-home benchmark
+USER 1000:1000
+WORKDIR /work

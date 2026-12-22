@@ -2,8 +2,7 @@
 
 A selector is `<language>-<utility>` (e.g. `c-sort`). Everything a selector needs
 lives under `<root>/<utility>/`, where the root is the utility's benchmark family
-(`coreutils/` for cp, mv, mkdir, sort and grep; `5g/` for the 5G core, see
-BENCHMARK_ROOTS):
+(`coreutils/` for cp, mv, mkdir, sort and grep; see BENCHMARK_ROOTS):
 
     gnu/                         vendored GNU source (depth-mode target) and gnu.toml (coreutils only)
     testcases/                   regression cases shared by depth mode and lineage mode
@@ -34,11 +33,10 @@ COREUTILS = 'coreutils'
 # (<root>/<utility>/{lineage,testcases}). A utility can have its lineage files
 # before it is a registered selector: SELECTORS lists only targets whose test
 # cases, judge and boundary probe exist, because code that loops over every
-# selector needs all three. The 5G core (5g/5gc/) is not registered yet; see
-# 5g/docs/benchmark.md.
+# selector needs all three. The 5G NAS target (5g/nas/) is added here once its
+# lineage manifests exist; see docs/NEXT_STEPS.md, "5G NAS".
 BENCHMARK_ROOTS = {
     COREUTILS: UTILITIES,
-    '5g': ('5gc',),
 }
 ROOT_OF = {utility: root for root, utilities in BENCHMARK_ROOTS.items() for utility in utilities}
 ALL_UTILITIES = tuple(ROOT_OF)
@@ -56,7 +54,7 @@ def language_name(selector):
 
 
 def benchmark_root(utility: str) -> str:
-    """The top-level folder of a utility: `cp` -> `coreutils`, `5gc` -> `5g`."""
+    """The top-level folder of a utility: `cp` -> `coreutils`."""
     if utility not in ROOT_OF:
         raise ValueError('not a benchmark utility: ' + utility)
     return ROOT_OF[utility]

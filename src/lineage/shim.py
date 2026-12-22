@@ -148,6 +148,7 @@ def build_session(config: dict[str, Any], args: argparse.Namespace, workdir: Pat
         "models": {r: {"model": config["models"][r]["model"] or REPLAY_MODEL, "api_base": config["models"][r].get("api_base")} for r in roles},
         "sampling": {r: dict(sampling) for r in roles},
         "step_limit": config.get("step_limit", 0),
+        "planner_step_limit": config.get("planner_step_limit", 0),
         # End the agent before run_experiment.sh's `timeout` fires, so the
         # session finishes cleanly and its work is harvested normally.
         "wall_time_s": agent_wall_time(config["session_timeout_s"]),
