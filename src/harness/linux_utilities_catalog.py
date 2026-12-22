@@ -2,7 +2,7 @@
 
 A selector is `<language>-<utility>` (e.g. `c-sort`). Everything a selector needs
 lives under `<root>/<utility>/`, where the root is the utility's benchmark family
-(`coreutils/` for cp, mv, mkdir, sort and grep; see BENCHMARK_ROOTS):
+(`coreutils/` for cp, mv, mkdir, sort and grep; `5g/` for nas; see BENCHMARK_ROOTS):
 
     gnu/                         vendored GNU source (depth-mode target) and gnu.toml (coreutils only)
     testcases/                   regression cases shared by depth mode and lineage mode
@@ -25,21 +25,22 @@ from pathlib import Path
 
 UTILITIES = ('cp', 'mv', 'mkdir', 'sort', 'grep')
 LANGUAGES = ('c', 'rust', 'py')
-SELECTORS = tuple(f'{language}-{utility}' for language in LANGUAGES for utility in UTILITIES)
 PROTOCOL_VERSION = 1
 COREUTILS = 'coreutils'
 
 # Benchmark families: each is a top-level folder with the same per-target layout
 # (<root>/<utility>/{lineage,testcases}). A utility can have its lineage files
-# before it is a registered selector: SELECTORS lists only targets whose test
+# before it is a registered selector: REGISTERED lists only targets whose test
 # cases, judge and boundary probe exist, because code that loops over every
-# selector needs all three. The 5G NAS target (5g/nas/) is added here once its
-# lineage manifests exist; see docs/NEXT_STEPS.md, "5G NAS".
+# selector needs all three.
 BENCHMARK_ROOTS = {
     COREUTILS: UTILITIES,
+    '5g': ('nas',),
 }
 ROOT_OF = {utility: root for root, utilities in BENCHMARK_ROOTS.items() for utility in utilities}
 ALL_UTILITIES = tuple(ROOT_OF)
+REGISTERED = UTILITIES + ('nas',)
+SELECTORS = tuple(f'{language}-{utility}' for language in LANGUAGES for utility in REGISTERED)
 
 
 def utility_name(selector):
@@ -54,7 +55,7 @@ def language_name(selector):
 
 
 def benchmark_root(utility: str) -> str:
-    """The top-level folder of a utility: `cp` -> `coreutils`."""
+    """The top-level folder of a utility: `cp` -> `coreutils`, `nas` -> `5g`."""
     if utility not in ROOT_OF:
         raise ValueError('not a benchmark utility: ' + utility)
     return ROOT_OF[utility]
@@ -66,6 +67,13 @@ def _laid_out(selector: str) -> tuple:
     if language not in LANGUAGES or utility not in ROOT_OF:
         raise ValueError('not a benchmark selector: ' + selector)
     return language, utility
+
+
+def benchmark_utility(selector: str) -> str:
+    """The utility of any selector with a benchmark folder (`c-nas` -> `nas`), registered
+    or not. Case selection and the prompt checks use it, so a target's prompts are
+    checked before it is registered; everything that runs a candidate uses utility_name."""
+    return _laid_out(selector)[1]
 
 
 def utility_root(repo: Path, selector: str) -> Path:
@@ -91,9 +99,11 @@ def testcases_root(repo: Path, selector: str) -> Path:
 
 def suite_root(repo: Path, selector: str, fallback: str = '') -> Path:
     """The runtime judging directory (runner.py, engine.py, config.json, ...)."""
-    if selector in SELECTORS:
-        return testcases_root(repo, selector) / 'harness'
-    return Path(repo) / fallback
+    try:
+        _laid_out(selector)
+    except ValueError:
+        return Path(repo) / fallback
+    return testcases_root(repo, selector) / 'harness'
 
 
 # The public corpus's file name inside an agent bundle (`suites/<name>`) and in
@@ -135,3 +145,9 @@ def visible_suite_files(suite: Path) -> list:
 
 def available_selectors(repo: Path) -> list:
     return [s for s in SELECTORS if manifest_path(repo, s).is_file()]
+
+
+def laid_out_selectors(repo: Path) -> list:
+    """Every selector with a manifest, registered or not (registered ones: available_selectors)."""
+    return [f'{language}-{utility}' for utility in ALL_UTILITIES for language in LANGUAGES
+            if manifest_path(repo, f'{language}-{utility}').is_file()]

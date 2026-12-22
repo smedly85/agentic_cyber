@@ -178,6 +178,11 @@ def test_runner_lists_exactly_the_registered_selectors():
 
 def test_benchmark_roots_map_utilities_to_their_folder():
     assert catalog.benchmark_root("cp") == "coreutils"
+    assert catalog.benchmark_root("nas") == "5g"
+    assert catalog.manifest_path(REPO_ROOT, "rust-nas") == REPO_ROOT / "5g/nas/lineage/manifests/rust.json"
+    assert {"c-nas", "rust-nas", "py-nas"} <= set(catalog.SELECTORS)
+    assert catalog.utility_name("py-nas") == "nas"
+    assert runner.load_manifest("c-nas")["utility"] == "c-nas"
     with pytest.raises(ValueError):
         catalog.benchmark_root("nosuch")
     with pytest.raises(ValueError):

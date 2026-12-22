@@ -158,12 +158,13 @@ def invoke(action, request, timeout=90):
         cleanup(name)
 
 
-def compile_source(source, executable):
+def compile_source(source, executable, libraries=()):
     language = {'.c':'c','.rs':'rust','.py':'py'}.get(source.suffix)
     if language is None:
         raise InfrastructureError('unsupported source extension')
     result = invoke('compile', {'source': base64.b64encode(source.read_bytes()).decode(),
                                'language':language,
+                               'libraries': list(libraries) if language in ('c', 'rust') else [],
                                'python_validator': (ROOT/'src/harness/python_candidate.py').read_text() if language == 'py' else None})
     if result['stderr']:
         print(result['stderr'], file=sys.stderr)
@@ -192,7 +193,9 @@ CONTROLLER_ONLY = frozenset({
     'name', 'tags', 'flags', 'check', 'dual_of', 'schema', '_reason', '_suite', '_case_ordinal',
     'exit_code', 'stdout_b64', 'stderr_b64', 'stdout', 'stderr', 'stderr_class', 'stderr_regex',
     'stdout_sha256', 'stdout_size', 'tree', 'expected_tree', 'golden', 'targets', 'targets_ok',
-    'preserve_mode', 'allow_signals', 'absent_flags', 'scope'})
+    'preserve_mode', 'allow_signals', 'absent_flags', 'scope',
+    # nas: its cases always compare stderr byte for byte; the flag only documents it.
+    'exact_stderr'})
 # Nested input fields reduced to what the engine needs to locate them.
 NESTED_INPUTS = {'output_file': ('path',)}
 
@@ -308,10 +311,21 @@ def execute_case(selector, binary, case, mode='pipe', *, executable_kind=None):
                   timeout=max(60, int(case.get('timeout', 10)) + 45))
 
 
+# nas: for each later option, input that the option would process successfully, so a
+# candidate that implements it ahead of its checkpoint writes output instead of refusing.
+NAS_PROBE_KEYS = '2b7e151628aed2a6abf7158809cf4f3c,000102030405060708090a0b0c0d0e0f,0,ul'
+NAS_PROBE_INPUT = {'-e': b'5gmm identity-request identity-type=01\n',
+                   '-k': b'7e005b01\n',
+                   '-E': b'075501\n'}
+
+
 def boundary_probe(executable, selector, option, flag):
     utility = utility_name(selector)
     case = {'args': [option], 'fixture': [], 'stdin_b64': 'YgphCg=='}
-    if option == '@existing-file-operand':
+    if utility == 'nas':
+        case = {'args': [option] + ([NAS_PROBE_KEYS] if flag == '-k' else []),
+                'stdin_b64': base64.b64encode(NAS_PROBE_INPUT[flag]).decode()}
+    elif option == '@existing-file-operand':
         case['args'] = ['input']
         case['fixture'] = []
         case['files_b64'] = {'input': 'YgphCg=='}
@@ -458,7 +472,7 @@ def main(argv=None):
         settings()
         return 0
     if args.action == 'build':
-        return compile_source(Path(manifest['source_path']), candidate)
+        return compile_source(Path(manifest['source_path']), candidate, manifest.get('link_libraries', ()))
     report = args.report or (Path(os.environ['VALIDATION_JSON_REPORT']) if os.environ.get('VALIDATION_JSON_REPORT') else None)
     return judge(args.utility, candidate, args.flags, args.hidden, report)['status']
 

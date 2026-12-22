@@ -20,12 +20,29 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+
+
+# A target's controller-supplied native libraries (manifest `link_libraries`, e.g.
+# nas's libcrypto): linked by name, after the source, for C and Rust.
+LIBRARY_NAME = re.compile(r'[a-z][a-z0-9_]*')
+
+
+def build_command(language, source, binary, libraries=()):
+    for name in libraries:
+        if not isinstance(name, str) or not LIBRARY_NAME.fullmatch(name):
+            raise RuntimeError('invalid link library name')
+    if language == 'rust':
+        return (['rustc', '--edition=2021', '-C', 'opt-level=2', '-D', 'warnings', str(source),
+                 '-o', str(binary)] + [arg for name in libraries for arg in ('-l', name)])
+    return (['gcc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror',
+             '-pedantic', '-O2', str(source), '-o', str(binary)] + ['-l' + name for name in libraries])
 
 
 def wire(value):
@@ -407,10 +424,7 @@ def main():
                 except (SyntaxError,ValueError) as error:
                     print(json.dumps({'status':1,'stderr':str(error),'binary':None})); return
                 print(json.dumps({'status':0,'stderr':'','binary':base64.b64encode(source.read_bytes()).decode()})); return
-            build = (['rustc','--edition=2021','-C','opt-level=2','-D','warnings',str(source),'-o',str(binary)]
-                     if language == 'rust' else ['gcc', '-std=c11', '-D_POSIX_C_SOURCE=200809L',
-                                     '-Wall', '-Wextra', '-Werror', '-pedantic', '-O2',
-                                     str(source), '-o', str(binary)])
+            build = build_command(language, source, binary, request.get('libraries') or ())
             result = subprocess.run(build, capture_output=True, timeout=60)
             check_compiler_result(result)
             print(json.dumps({'status': result.returncode, 'stderr': result.stderr.decode(errors='replace'),

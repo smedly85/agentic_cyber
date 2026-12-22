@@ -29,13 +29,15 @@ import checkpoint_scope  # noqa: E402
 import prompt_inventory  # noqa: E402
 import prompt_render  # noqa: E402
 import prompt_variants  # noqa: E402
-from linux_utilities_catalog import SELECTORS, manifest_path  # noqa: E402
+from linux_utilities_catalog import laid_out_selectors, manifest_path  # noqa: E402
 
 FIXTURE_WORDS = {"hardlink": ("hardlink", "hard link"), "fifo": ("fifo",), "socket": ("socket",)}
 
 
 def _checkpoints():
-    for selector in SELECTORS:
+    # Every target with a manifest, registered or not: prompts are checked before
+    # a target is registered (docs/DECISIONS.md, "5G NAS target").
+    for selector in laid_out_selectors(REPO):
         manifest = json.loads(manifest_path(REPO, selector).read_text())
         for checkpoint in manifest["checkpoints"]:
             yield pytest.param(selector, checkpoint, id=f"{selector}-{checkpoint['id']}")
@@ -62,7 +64,7 @@ def test_prompt_names_what_the_visible_cases_check(selector, checkpoint):
         for term in terms:
             if kind == "fixture types":
                 found = any(word in lower for word in FIXTURE_WORDS.get(term, (term,)))
-            elif kind in ("environment variables", "options"):
+            elif kind in ("environment variables", "options", "message names", "field names"):
                 found = term in text
             else:
                 found = term in templated or term in text
@@ -83,7 +85,7 @@ def test_held_out_twins_need_nothing_more(selector, checkpoint):
     flags = checkpoint["implemented_flags"]
     visible = prompt_inventory.inventory(selector, flags, "visible")
     hidden = prompt_inventory.inventory(selector, flags, "hidden")
-    for key in ("stderr_forms", "env", "fixture_types"):
+    for key in ("stderr_forms", "env", "fixture_types", "messages", "fields"):
         assert set(hidden[key]) <= set(visible[key]), key
 
 

@@ -4,6 +4,7 @@ the one selection (src/harness/checkpoint_scope.py)."""
 
 from __future__ import annotations
 
+import base64
 import gzip
 import json
 import re
@@ -20,10 +21,11 @@ sys.path.insert(0, str(REPO / "src" / "harness"))
 import checkpoint_scope as cs  # noqa: E402
 import docker_benchmark as db  # noqa: E402
 import stage_test_bundle  # noqa: E402
-from linux_utilities_catalog import manifest_path, public_corpus_path, heldout_corpus_path  # noqa: E402
+from linux_utilities_catalog import manifest_path, public_corpus_path, heldout_corpus_path, suite_root  # noqa: E402
 
-C_SELECTORS = ("c-cp", "c-mkdir", "c-mv", "c-sort", "c-grep")
-GNU_SOURCES = {"mkdir": "mkdir", "cp": "cp", "mv": "mv", "sort": "sort", "grep": "grep"}
+C_SELECTORS = ("c-cp", "c-mkdir", "c-mv", "c-sort", "c-grep", "c-nas")
+GNU_SOURCES = {u: f"coreutils/{u}/gnu/src/{u}.c" for u in ("mkdir", "cp", "mv", "sort", "grep")}
+GNU_SOURCES["nas"] = "5g/nas/open5gs/driver/nas.c"
 
 
 def checkpoints(selector):
@@ -37,13 +39,13 @@ ALL = [(s, c["id"], tuple(c["implemented_flags"])) for s in C_SELECTORS for c in
 
 @pytest.mark.parametrize("utility", sorted(GNU_SOURCES))
 def test_gnu_option_table_matches_the_vendored_source(utility):
-    source = (REPO / "coreutils" / utility / "gnu" / "src" / f"{utility}.c").read_text(errors="replace")
+    source = (REPO / GNU_SOURCES[utility]).read_text(errors="replace")
     short = re.search(r'short_options\[\]\s*=\s*"([^"]*)"', source.replace('"\n"', ""))
     if short is None:
-        short = re.search(r'getopt_long \(argc, argv, "([^"]*)"', source)
-    spec = short.group(1).lstrip("-")
+        short = re.search(r'getopt_long ?\(argc, argv, "([^"]*)"', source)
+    spec = short.group(1).lstrip("+-")
     longs = set()
-    for table in re.finditer(r"struct option const \w+\[\]\s*=\s*\{(.*?)\};", source, re.S):
+    for table in re.finditer(r"(?:const )?struct option(?: const)? \w+\[\]\s*=\s*\{(.*?)\};", source, re.S):
         longs |= set(re.findall(r'\{\s*"([^"]+)"', table.group(1)))
         if "GETOPT_SELINUX_CONTEXT_OPTION_DECL" in table.group(1):
             longs.add("context")
@@ -135,7 +137,7 @@ def test_duals_stay_consistent(selector, cid, flags):
 def test_selection_keeps_the_existing_scope_rules(selector, cid, flags):
     names = cs.case_names(selector, flags, "visible")
     original = {c["name"]: c for c in cs.load_corpus(public_corpus_path(REPO, selector))}
-    config = json.loads((REPO / "coreutils" / selector[2:] / "testcases/harness/config.json").read_text())
+    config = json.loads((suite_root(REPO, selector) / "config.json").read_text())
     for name in names.values():
         case = original[name]
         assert set(case.get("flags", [])) <= set(flags)
@@ -264,3 +266,28 @@ def test_shipped_runtime_has_no_comments_or_docstrings():
         assert "#" not in "".join(line.split("'")[0].split('"')[0] for line in text.splitlines()) \
             or name == "props.py", name
         assert "LONG_SPEC" not in text or "exclude-from" not in text
+
+
+@pytest.mark.parametrize("flag,option", [("-e", "-e"), ("-e", "--encode"), ("-k", "-k"), ("-k", "--key"),
+                                         ("-E", "-E"), ("-E", "--eps")])
+def test_nas_boundary_probe_gives_input_the_option_would_process(monkeypatch, tmp_path, flag, option):
+    """A nas candidate that implements a later option must write output on the probe, so
+    the probe's input is one that option processes; only engine inputs are sent."""
+    sent = {}
+
+    def fake_execute(selector, binary, case, mode="pipe", **kwargs):
+        sent.update(case)
+        return {"result": {"exit_code": 1, "stdout": {"$bytes": ""},
+                           "stderr": {"$bytes": "eA=="}, "timed_out": False, "signal_name": None}}
+
+    monkeypatch.setattr(db, "execute_case", fake_execute)
+    monkeypatch.setattr(db, "settings", lambda: {})
+    monkeypatch.setattr(db, "execution_profile", lambda: {})
+    program = tmp_path / "program"
+    program.write_bytes(b"")
+    probe = db.boundary_probe(program, "c-nas", option, flag)
+    assert probe["rejected"]
+    assert sent["args"][0] == option
+    assert set(sent) == {"args", "stdin_b64"}
+    assert base64.b64decode(sent["stdin_b64"]) == db.NAS_PROBE_INPUT[flag]
+    assert (len(sent["args"]) == 2) == (flag == "-k")

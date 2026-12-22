@@ -52,13 +52,13 @@ from typing import Any, Iterable, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from linux_utilities_catalog import (  # noqa: E402
-    heldout_corpus_path, manifest_path, public_corpus_path, suite_root, utility_name,
+    benchmark_utility, heldout_corpus_path, manifest_path, public_corpus_path, suite_root,
 )
 
 REPO = Path(__file__).resolve().parents[2]
 
 # GNU's getopt tables: coreutils 9.11 (src/<utility>.c) and grep 3.12
-# (src/grep.c). The short string is getopt's, with ':' marking an argument;
+# (src/grep.c); for nas, the reference driver's (5g/nas/open5gs/driver/nas.c). The short string is getopt's, with ':' marking an argument;
 # grep's digits are its -NUM context option. --help/--version are left out on
 # purpose (see the module docstring). tests/unit/test_checkpoint_scope.py checks
 # these against the vendored sources.
@@ -93,6 +93,7 @@ GNU_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
         "no-ignore-case", "no-messages", "null", "null-data", "only-matching",
         "perl-regexp", "quiet", "recursive", "regexp", "silent", "text",
         "with-filename", "word-regexp")),
+    "nas": ("ek:E", ("encode", "eps", "key")),
 }
 EXEMPT_LONG = frozenset({"help", "version"})
 
@@ -224,7 +225,7 @@ class Spellings:
 
 def checkpoint_spellings(selector: str, implemented: Iterable[str], repo: Path = REPO) -> Spellings:
     manifest = _manifest(str(Path(repo).resolve()), selector)
-    shorts, longs = forbidden_spellings(utility_name(selector), implemented,
+    shorts, longs = forbidden_spellings(benchmark_utility(selector), implemented,
                                         manifest.get("flag_aliases", {}))
     return Spellings(shorts, longs)
 
@@ -329,7 +330,7 @@ def load_corpus(path: Path) -> list[dict[str, Any]]:
 def _select(repo: str, selector: str, implemented: tuple[str, ...],
             inventory: tuple[tuple[str, int, int], ...]) -> dict[str, Any]:
     root = Path(repo)
-    utility = utility_name(selector)
+    utility = benchmark_utility(selector)
     config = json.loads((suite_root(root, selector) / "config.json").read_text(encoding="utf-8"))
     excluded_tags = set(config.get("excluded_tags", []))
     spellings = checkpoint_spellings(selector, implemented, root)

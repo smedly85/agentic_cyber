@@ -223,7 +223,10 @@ PROBES = {
 
 
 for _selector in LINUX_SELECTORS:
-    PROBES[_selector] = PROBES["c-" + utility_name(_selector)]
+    # Registered selectors are probed through docker_benchmark.boundary_probe; this
+    # table only serves the native contracts, which nas never had.
+    if "c-" + utility_name(_selector) in PROBES:
+        PROBES[_selector] = PROBES["c-" + utility_name(_selector)]
 
 
 def run_probe(executable: Path, utility: str, option: str,
@@ -310,8 +313,9 @@ def evaluate(repo: Path, utility: str, checkpoint_id: str,
         run_probe(executable, utility, entry["option"], entry["flag"])
         for entry in row["forbidden_options"]
     ]
-    if utility in LINUX_SELECTORS:
-        # Enforce the restricted surface as well as the incremental ladder.
+    if utility in LINUX_SELECTORS and utility_name(utility) != "nas":
+        # Enforce the restricted surface as well as the incremental ladder. The nas
+        # driver has no option outside its ladder (-e, -k, -E; --help is exempt).
         excluded = {"c-cp": "-R", "c-mv": "-n", "c-mkdir": "-v",
                     "c-sort": "-C", "c-grep": "-E"}
         probes.append(run_probe(executable, utility, excluded["c-" + utility_name(utility)], excluded["c-" + utility_name(utility)]))

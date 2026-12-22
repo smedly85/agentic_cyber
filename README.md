@@ -87,7 +87,7 @@ The oracle is GNU Coreutils 9.11 (GNU grep 3.12). `coreutils/run-tests <util> al
 source and runs its unit and regression tests in Docker. Details: `coreutils/docs/benchmark.md`,
 `coreutils/docs/contract.md` and each utility's `testcases/harness/README.md`.
 
-A second benchmark, 5G NAS (`5g/nas/`, C, Rust and Python), is being built the same way: reference first, then test cases and unit tests, then prompts. Nothing of it runs yet; see `docs/NEXT_STEPS.md`, "5G NAS".
+A second benchmark, 5G NAS (`5g/nas/`, C, Rust and Python), is built the same way: reference, test cases and unit tests, then prompts. Its selectors (`c-nas`, `rust-nas`, `py-nas`) are registered and the judge is calibrated; no lineage has run yet. See `5g/docs/benchmark.md`.
 
 ## Tests
 
@@ -96,4 +96,15 @@ A second benchmark, 5G NAS (`5g/nas/`, C, Rust and Python), is being built the s
 .venv/bin/python -m pytest tests          # plus end-to-end runs with scripted models (needs the images)
 ```
 
-A few unit tests need a Linux host and fail on macOS; they pass in a Linux container.
+A few unit tests need a Linux host and fail on macOS; they pass in a Linux container. To run the
+unit tests in one (the pinned compiler image plus the venv's packages; tests that need Docker or
+clang are skipped there):
+
+```bash
+printf 'FROM %s\nRUN python3 -m pip install --no-cache-dir %s\n' \
+  "$(python3 -c "import json;print(json.load(open('coreutils/images.lock.json'))['compiler_image'])")" \
+  "$(.venv/bin/python -m pip freeze | tr '\n' ' ')" | docker build -t agentic-unit-tests:arm64 -
+docker run --rm --network none --user 1000:1000 -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+  -v "$PWD:/r:ro" --tmpfs /r/runs/tmp:rw,exec,uid=1000,gid=1000 -w /r \
+  agentic-unit-tests:arm64 python3 -m pytest -q -p no:cacheprovider tests/unit
+```

@@ -31,7 +31,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
 import checkpoint_scope  # noqa: E402
-from linux_utilities_catalog import manifest_path, utility_name  # noqa: E402
+from linux_utilities_catalog import manifest_path  # noqa: E402
 
 PLAIN_FIXTURES = {'file', 'dir', 'symlink'}
 _QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'")
@@ -42,6 +42,10 @@ _UNQUOTED_READ = re.compile(r"(cannot read): [^ ':]+:")
 _OCTAL_MODE = re.compile(r"\b0[0-7]{3}\b")
 _SYMBOLIC_MODE = re.compile(r"(?<![\w-])[r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xtT-](?![\w-])")
 _BARE_PATH = re.compile(r"^[\w./-]+'?$")
+# nas: the input line a diagnostic is about, and the octet or number it names.
+_INPUT_LINE = re.compile(r"(?<=: line )\d+(?=: )")
+_HEX_OCTET = re.compile(r"\b0x[0-9a-f]{2}$")
+_HEADER_TYPE = re.compile(r"(?<=security header type )\d+$")
 
 
 def template(line: str) -> str:
@@ -49,7 +53,31 @@ def template(line: str) -> str:
     line = _QUOTED.sub("'%s'", line)
     line = _UNQUOTED_READ.sub(r"\1: %s:", line)
     line = _SYMBOLIC_MODE.sub('%p', _OCTAL_MODE.sub('%o', line))
+    line = _HEADER_TYPE.sub('%d', _HEX_OCTET.sub('0x%02x', _INPUT_LINE.sub('%d', line)))
     return _ERRNO_TAIL.sub(': %m', line)
+
+
+# nas text form (`MM MESSAGE FIELD=HEX ...`, 5g/nas/open5gs/driver/nas.c): the message
+# and field names of every line the program accepts -- decoded output, and input text
+# lines that are not reported as failing.
+_TEXT_LINE = re.compile(r"^(5gmm|5gsm|emm|esm) ([a-z0-9-]+)((?: [a-z0-9-]+=[0-9A-Fa-f]*)*)\s*$")
+_FAILED_LINE = re.compile(r"^nas: line (\d+): ", re.M)
+
+
+def text_form_words(case: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """(messages as `MM MESSAGE`, field names) on the lines CASE's program accepts."""
+    def decoded(key: str) -> str:
+        return base64.b64decode(case.get(key) or '').decode('utf-8', 'replace')
+    failed = {int(n) for n in _FAILED_LINE.findall(decoded('stderr_b64'))}
+    lines = decoded('stdout_b64').splitlines()
+    lines += [line for n, line in enumerate(decoded('stdin_b64').splitlines(), 1) if n not in failed]
+    messages, fields = set(), set()
+    for line in lines:
+        match = _TEXT_LINE.match(line)
+        if match:
+            messages.add(f'{match.group(1)} {match.group(2)}')
+            fields |= {word.split('=', 1)[0] for word in match.group(3).split()}
+    return messages, fields
 
 
 def regex_fragments(pattern: str) -> list[str]:
@@ -92,6 +120,8 @@ def inventory(selector: str, flags: list[str], set_name: str = 'visible',
         'faults': collections.Counter(),
         'stdin_modes': collections.Counter(),
         'options': collections.Counter(),
+        'messages': collections.Counter(),
+        'fields': collections.Counter(),
         'other_fields': collections.Counter(),
     }
     known = {'name', 'args', 'check', 'exit_code', 'stderr_b64', 'stderr_regex', 'stderr_class',
@@ -122,6 +152,9 @@ def inventory(selector: str, flags: list[str], set_name: str = 'visible',
         for arg in args[:args.index('--')] if '--' in args else args:
             if arg.startswith('-') and arg != '-':
                 out['options'][arg.split('=', 1)[0]] += 1
+        messages, fields = text_form_words(case)
+        out['messages'].update(messages)
+        out['fields'].update(fields)
         for key in case:
             if key not in known:
                 out['other_fields'][key] += 1
@@ -139,6 +172,8 @@ def required_terms(selector: str, flags: list[str], repo: Path = REPO) -> dict[s
         'environment variables': sorted(inv['env']),
         'fixture types': sorted(t for t in inv['fixture_types'] if t not in PLAIN_FIXTURES),
         'options': sorted({f for flag in flags for f in [flag, *aliases.get(flag, [])]}),
+        'message names': sorted({m.split(' ', 1)[1] for m in inv['messages']}),
+        'field names': sorted(inv['fields']),
     }
 
 

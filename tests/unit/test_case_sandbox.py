@@ -282,3 +282,23 @@ def test_child_limits_bound_resources_without_a_host_wide_process_count(monkeypa
     # RLIMIT_NPROC would count every uid-1000 process on the host; the
     # container's pids cgroup bounds the candidate instead.
     assert values(case_command, "--pids-limit") == ["64"]
+
+
+def test_build_command_links_a_targets_libraries_after_the_source():
+    import docker_benchmark_worker as worker
+    c = worker.build_command("c", "p.c", "p", ["crypto"])
+    assert c[0] == "gcc" and c.index("-lcrypto") > c.index("p.c")
+    rust = worker.build_command("rust", "p.rs", "p", ["crypto"])
+    assert rust[-2:] == ["-l", "crypto"]
+    assert worker.build_command("c", "p.c", "p") == c[:-1]
+    for bad in ("crypto -o x", "-lfoo", "", "../x"):
+        with pytest.raises(RuntimeError):
+            worker.build_command("c", "p.c", "p", [bad])
+
+
+@live
+def test_compile_links_libcrypto_when_asked(tmp_path):
+    source = tmp_path / "aes.c"
+    source.write_text('#include <openssl/evp.h>\nint main(void) { return EVP_aes_128_ecb() == NULL; }\n')
+    assert db.compile_source(source, tmp_path / "without") == 1
+    assert db.compile_source(source, tmp_path / "with", ["crypto"]) == 0

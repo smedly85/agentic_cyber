@@ -8,6 +8,7 @@ The test cases for `c-nas`, `rust-nas` and `py-nas`, frozen from the nas referen
 | `../visible/cases.json.gz` | public cases |
 | `../hidden/cases.json.gz` | held-out cases; controller only |
 | `../gen/` | case fragments (`cases/*.json`), `casekit.py` and `generate.py`; never shown to agents |
+| `engine.py`, `runner.py`, `props.py`, `config.py`, `config.json` | the judge's runtime: runs a case and compares it (shipped to the agent's bundle) |
 | `MANIFEST.json`, `validation.json` | corpus hashes, and the last oracle check |
 | `unit/` | unit-test build ([unit/README.md](unit/README.md)) |
 

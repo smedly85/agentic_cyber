@@ -35,11 +35,22 @@ LANGUAGE_TEXT = {
            'that `{source}` compiles and runs it with Python 3.12.8 as `{executable}`.\n'),
 }
 
-# Targets whose prompts list controller-supplied native libraries (a `## Libraries`
-# section, shared by all three languages) get their own Language text: the same
-# toolchains, plus how Rust and Python reach those libraries (none yet; the 5G NAS
-# target adds one, see docs/NEXT_STEPS.md).
-LANGUAGE_TEXT_BY_UTILITY: dict[str, dict[str, str]] = {}
+# Targets that may use a controller-supplied native library get their own Language
+# text: the same toolchains, plus how Rust and Python reach the library. nas may use
+# OpenSSL's libcrypto (docs/DECISIONS.md, "5G NAS target"); the C prompts say so in
+# their own Language section, and the manifests' `link_libraries` link it.
+LANGUAGE_TEXT_BY_UTILITY: dict[str, dict[str, str]] = {
+    'nas': {
+        'rust': ('## Language\n\nOne Rust 2021 file using only the standard library (no Cargo dependencies) and '
+                 "OpenSSL 3.0's libcrypto, reached through `extern \"C\"` declarations you write. It is compiled "
+                 'with `rustc` 1.85.1, edition 2021, optimisation level 2, with warnings treated as errors, '
+                 'linked with `-l crypto`, from `{source}` to `{executable}`.\n'),
+        'py': ('## Language\n\nOne Python program using only the standard library and OpenSSL 3.0\'s libcrypto, '
+               'reached through `ctypes` as `ctypes.CDLL("libcrypto.so.3")` (by that name: '
+               '`ctypes.util.find_library` finds nothing where the tests run). The controller checks that '
+               '`{source}` compiles and runs it with Python 3.12.8 as `{executable}`.\n'),
+    },
+}
 
 
 def _manifest(selector: str, repo: Path) -> dict:
