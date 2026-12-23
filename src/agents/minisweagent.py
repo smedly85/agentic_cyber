@@ -158,6 +158,7 @@ class MiniSweAgentGenerator:
             mounts=[
                 docker.Mount(Path(request["project"]), "/work/project", True),
                 docker.Mount(Path(request["suite"]), "/src/suite", True),
+                *([docker.Mount(Path(cfg["tests"]["unit_dir"]), "/src/unit", True)] if cfg["tests"].get("unit_dir") else []),
                 docker.Mount(session, "/src/session", False),
                 docker.Mount(edit, "/src/edit", False),
                 docker.Mount(out, "/src/out", False),

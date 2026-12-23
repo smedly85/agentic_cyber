@@ -66,5 +66,12 @@ class SVFBackend:
         flags = []
         for flag in config["build"].get("flags", []):
             flags.append(f"--flag={flag}")  # `=` form: flags start with a dash
+        if config["build"].get("sources"):
+            flags.append(f"--source-list={config['build']['sources']}")
+        options = config.get("callgraph", {}).get("options", {})
+        if options.get("unpad_globals"):
+            flags.append("--unpad-globals")
+        for caller, callee in options.get("extra_edges", []):
+            flags += ["--extra-edge", caller, callee]
         graph = run_extractor("svf", project, config, flags, keep_dir=keep_dir)
         return normalize_svf(graph)

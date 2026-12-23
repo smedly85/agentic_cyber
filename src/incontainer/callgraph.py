@@ -38,10 +38,13 @@ def run_pyast(args) -> dict:
 
 
 def run_svf(args) -> dict:
-    from src.analyzers.svf_backend import analyze_build, build_bitcode, inventory_toolchain
+    from src.analyzers.svf_backend import analyze_build, build_bitcode, inventory_toolchain, unpad_globals
+    from src.project import read_source_list
 
     helper = os.environ.get("AGENT_SVF_HELPER")
     inventory = inventory_toolchain(helper=helper)
+    listed = {"source_flags": read_source_list(Path(args.project), args.source_list)} if args.source_list else {}
+    declared = {"extra_edges": args.extra_edge} if args.extra_edge else {}
     with tempfile.TemporaryDirectory() as tmp:
         # SVF writes <extapi>.pre.bc next to extapi.bc; use a private copy so
         # the image stays read-only and concurrent runs never collide.
@@ -51,8 +54,10 @@ def run_svf(args) -> dict:
             local = Path(tmp) / "extapi.bc"
             shutil.copyfile(extapi, local)
             options.append(f"-extapi={local}")
-        build = build_bitcode(args.project, args.source, Path(tmp) / "bc", compile_flags=args.flag, inventory=inventory)
-        graph = analyze_build(build, entry_point="main", helper=helper, svf_options=tuple(options))
+        build = build_bitcode(args.project, args.source, Path(tmp) / "bc", compile_flags=args.flag, inventory=inventory, **listed)
+        if args.unpad_globals:
+            build = unpad_globals(build, inventory)
+        graph = analyze_build(build, entry_point="main", helper=helper, svf_options=tuple(options), **declared)
     return graph
 
 
@@ -150,6 +155,9 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--source", action="append", default=[])
     parser.add_argument("--flag", action="append", default=[])
+    parser.add_argument("--source-list", help="svf: the build.sources file, for per-file flags")
+    parser.add_argument("--unpad-globals", action="store_true", help="svf: see svf_backend.unpad_globals")
+    parser.add_argument("--extra-edge", action="append", nargs=2, default=[], metavar=("CALLER", "CALLEE"))
     parser.add_argument("--crate-name")
     parser.add_argument("--pta-type", default="ander", choices=("ander", "cs"))
     args = parser.parse_args(argv)

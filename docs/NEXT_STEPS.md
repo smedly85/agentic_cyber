@@ -33,3 +33,13 @@ Built the coreutils way, in this order; each step ends at a review (DECISIONS.md
   (an out-of-bounds read); `ogs_nas_parse_qos_flow_descriptions` rejects the averaging window (06H)
   and EPS bearer identity (07H) parameters. No nas case reaches them: the driver keeps QoS IEs as
   bytes. A case that parses QoS IEs would need them excluded, as `gnu-bug` cases are.
+- 28 cFS v7.0.1 bugs, pinned as 31 fsw unit-test xfails and listed in
+  `cfs/fsw/testcases/harness/unit/README.md`, have not been checked against upstream main or
+  reported. The ones most worth reporting: `CFE_PSP_ReadFromCDS` and `CFE_PSP_WriteToCDS`
+  (`cfe_psp_memory.c`) check `CDSOffset + NumBytes` in 32 bits, so a sum that wraps around passes
+  and the copy runs outside the critical data store; `OS_ObjectIdAllocateNew` (`osapi-idmap.c`)
+  deadlocks when an event handler refuses a new object; `TO_LAB_ProcessGroundCommand` does not check
+  a command's length; `CFE_TBL_LoadCmd` (`cfe_tbl_task_cmds.c`) never closes the file, so each load
+  command uses up a descriptor, and after a file that was too short every later load of that table is
+  refused until the load is aborted; `CFE_TBL_DiscardWorkingBuffer` (`cfe_tbl_internal.c`) marks the
+  only buffer of a table free after its first load, so the table cannot be dumped.

@@ -344,3 +344,9 @@ def test_real_c_toy_pass_and_fail(tmp_path, monkeypatch):
     assert bad["stage"] == "tests" and "FAIL negate" in bad["summary"]
     broken = run_tests.evaluate(proj, ctx, suite, target, "long negate(long value) { return value }", build_timeout=60, suite_timeout=60)
     assert broken["stage"] == "build" and "compilation failed after splicing" in broken["summary"]
+
+
+def test_ignore_keeps_directories_that_hold_listed_sources(tmp_path):
+    names = [".git", "target", "__pycache__", "src"]
+    assert run_tests._ignore({})(str(tmp_path), names) == {".git", "target", "__pycache__"}
+    assert run_tests._ignore({"keep_dirs": ["target"]})(str(tmp_path), names) == {".git", "__pycache__"}

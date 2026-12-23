@@ -35,7 +35,7 @@ from src import REPO_ROOT, __version__, registry
 from src.cache import code_hash, digest, llm_settings, step_cache, tree_hash
 from src.config import redacted
 from src.model import CallGraph, CGFunction, StopReason
-from src.project import Project, copy_tree, discover, make_working_copy
+from src.project import Project, copy_tree, discover, kept_dirs, make_working_copy, read_source_list
 from src.output import scratch
 from src.sandbox import docker, llm_gateway, steps
 
@@ -99,6 +99,10 @@ def git_commit() -> str | None:
 
 def build_context(project: Project, config: Mapping[str, Any]) -> dict[str, Any]:
     plugins = config.get("plugins", {})
+    listed = {} if project.source_flags is None else {
+        "source_flags": {source: list(flags) for source, flags in project.source_flags.items()},
+        "keep_dirs": sorted(kept_dirs(project.sources)),
+    }
     return {
         "language": project.language,
         "sources": list(project.sources),
@@ -111,6 +115,7 @@ def build_context(project: Project, config: Mapping[str, Any]) -> dict[str, Any]
         "lang_module": plugins.get("language"),
         "test_runner_class": plugins.get("test_runner"),
         "feedback_class": plugins.get("feedback"),
+        **listed,
     }
 
 
@@ -134,6 +139,7 @@ class DepthRun:
         self.mock_outputs = mock_outputs  # tests only: {function_key: [ {role: [outputs]} per loop ]}
         self.cache = step_cache(config)
         self.gateway: dict[str, str] | None = None  # {"network", "url"} of this run's LLM gateway
+        self.keep: frozenset[str] = frozenset()  # normally ignored directories that hold a build.sources file
         self.scratch: Path | None = None  # working files; set by run_depth, removed after the run
 
     # ------------------------------------------------------------------ setup
@@ -169,15 +175,23 @@ class DepthRun:
                 continue
         else:
             raise SystemExit(f"pipeline: cannot create a run directory under {out_root}")
-        self.original = make_working_copy(self.input, self.scratch / "original")
-        self.project = discover(self.original, language)
+        source_list = cfg["build"].get("sources")
+        if source_list:
+            self.keep = kept_dirs(read_source_list(self.input, source_list))
+        self.original = make_working_copy(self.input, self.scratch / "original", self.keep)
+        self.project = discover(self.original, language, source_list)
         self.context = build_context(self.project, cfg)
         self.image = cfg["docker"][f"{language}_image"]
         self.image_id = docker.resolve_image(self.image, bool(cfg["docker"].get("auto_build", False)), dry_run=dry_run,
                                              log_path=self.scratch / f"docker-build-{self.image.split(':')[0]}.log")
         self.visible = self._suite_path("visible_suite")
         self.hidden = self._suite_path("hidden_suite")
-        self.original_hash = tree_hash(self.original)
+        if cfg["tests"].get("unit_dir"):
+            unit = (Path.cwd() / Path(cfg["tests"]["unit_dir"]).expanduser()).resolve()
+            if not unit.is_dir():
+                raise SystemExit(f"pipeline: tests.unit_dir is not a directory: {unit}")
+            cfg["tests"]["unit_dir"] = str(unit)
+        self.original_hash = tree_hash(self.original, self.keep)
         write_json(
             self.run_dir / "manifest.json",
             {
@@ -216,8 +230,9 @@ class DepthRun:
         cfg = self.config
         parts = {
             "image": self.image_id,
-            "project": tree_hash(project),
+            "project": tree_hash(project, self.keep),
             "suite": tree_hash(suite),
+            "unit": tree_hash(cfg["tests"].get("unit_dir")),
             "context": self.context,
             "target": target,
             "text": text,
@@ -231,7 +246,7 @@ class DepthRun:
             value, entry = hit
             if emit_dir is not None and (entry / "emit").is_dir():
                 emit_dir.mkdir(parents=True, exist_ok=True)
-                copy_tree(entry / "emit", emit_dir / "project")
+                copy_tree(entry / "emit", emit_dir / "project", self.keep)
             value["cache"] = "hit"
             return value
         value = steps.evaluate(self.image, project, self.context, suite, cfg, target, text, emit_dir=emit_dir)
@@ -241,7 +256,7 @@ class DepthRun:
         return value
 
     def locate(self, base: Path, key: str) -> dict[str, Any]:
-        parts = {"image": self.image_id, "project": tree_hash(base), "context": self.context, "key": key}
+        parts = {"image": self.image_id, "project": tree_hash(base, self.keep), "context": self.context, "key": key}
         return self.cache.memo("locate", parts, lambda: steps.locate(self.image, base, self.context, key, self.config))
 
     # ------------------------------------------------------------------ stages
@@ -477,11 +492,11 @@ class DepthRun:
                 for i, future in futures.items():
                     record = future.result()
                     if record["accepted"]:
-                        copy_tree(Path(record["spliced_project"]), self.run_dir / "variants" / Path(record["dir"]).name)
+                        copy_tree(Path(record["spliced_project"]), self.run_dir / "variants" / Path(record["dir"]).name, self.keep)
                     records[i] = record
                 work = None
             else:
-                work = copy_tree(self.original, self.scratch / "work")
+                work = copy_tree(self.original, self.scratch / "work", self.keep)
                 for w in range(0, total, parallel):
                     wave = indexed[w:w + parallel]
                     if parallel > 1:
@@ -493,7 +508,7 @@ class DepthRun:
                         record = results[i]
                         if record["accepted"]:
                             if not merged_any or self.merge(record, work, i):
-                                copy_tree(Path(record["spliced_project"]), work)
+                                copy_tree(Path(record["spliced_project"]), work, self.keep)
                                 merged_any = True
                             else:
                                 failed = record
@@ -501,12 +516,12 @@ class DepthRun:
                                 record["rebased_from"] = {"dir": failed["dir"], "merge": failed.get("merge")}
                                 write_record(self.run_dir / record["dir"], record)
                                 if record["accepted"]:
-                                    copy_tree(Path(record["spliced_project"]), work)
+                                    copy_tree(Path(record["spliced_project"]), work, self.keep)
                         records[i] = record
 
         ordered = [records[i] for i in sorted(records)]
         if work is not None:
-            copy_tree(work, self.run_dir / "final")
+            copy_tree(work, self.run_dir / "final", self.keep)
             with ThreadPoolExecutor(2) as pool:
                 fv = pool.submit(self.evaluate, work, self.visible)
                 fh = pool.submit(self.evaluate, work, self.hidden)

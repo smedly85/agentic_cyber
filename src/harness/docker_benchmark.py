@@ -194,7 +194,7 @@ CONTROLLER_ONLY = frozenset({
     'exit_code', 'stdout_b64', 'stderr_b64', 'stdout', 'stderr', 'stderr_class', 'stderr_regex',
     'stdout_sha256', 'stdout_size', 'tree', 'expected_tree', 'golden', 'targets', 'targets_ok',
     'preserve_mode', 'allow_signals', 'absent_flags', 'scope',
-    # nas: its cases always compare stderr byte for byte; the flag only documents it.
+    # nas and fsw: their cases always compare stderr byte for byte; the flag only documents it.
     'exact_stderr'})
 # Nested input fields reduced to what the engine needs to locate them.
 NESTED_INPUTS = {'output_file': ('path',)}
@@ -311,12 +311,15 @@ def execute_case(selector, binary, case, mode='pipe', *, executable_kind=None):
                   timeout=max(60, int(case.get('timeout', 10)) + 45))
 
 
-# nas: for each later option, input that the option would process successfully, so a
+# nas and fsw: for each later option, input that the option would process successfully, so a
 # candidate that implements it ahead of its checkpoint writes output instead of refusing.
 NAS_PROBE_KEYS = '2b7e151628aed2a6abf7158809cf4f3c,000102030405060708090a0b0c0d0e0f,0,ul'
 NAS_PROBE_INPUT = {'-e': b'5gmm identity-request identity-type=01\n',
                    '-k': b'7e005b01\n',
                    '-E': b'075501\n'}
+FSW_PROBE_INPUT = {'-e': b'id=0x1890 code=2\n',
+                   '-b': b'create NAV_PIPE 4\n',
+                   '-r': b'noop\n'}
 
 
 def boundary_probe(executable, selector, option, flag):
@@ -325,6 +328,8 @@ def boundary_probe(executable, selector, option, flag):
     if utility == 'nas':
         case = {'args': [option] + ([NAS_PROBE_KEYS] if flag == '-k' else []),
                 'stdin_b64': base64.b64encode(NAS_PROBE_INPUT[flag]).decode()}
+    elif utility == 'fsw':
+        case = {'args': [option], 'stdin_b64': base64.b64encode(FSW_PROBE_INPUT[flag]).decode()}
     elif option == '@existing-file-operand':
         case['args'] = ['input']
         case['fixture'] = []

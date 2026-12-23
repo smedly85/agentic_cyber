@@ -105,3 +105,13 @@ def test_reasoning_effort_is_unset_by_default_and_accepts_none(tmp_path):
     assert load_config(None, None, environ={})["lineage"]["sampling"]["reasoning_effort"] is None
     toml = write(tmp_path / "g.toml", '[lineage.sampling]\nreasoning_effort = "none"\n')
     assert load_config(toml, None, environ={})["lineage"]["sampling"]["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize("key,value,match", [
+    ("depth.exclude", "lib", "depth.exclude"), ("depth.exclude", ["/"], "depth.exclude"),
+    ("build.sources", "sources.json", "needs build.cmd"),
+    ("callgraph.options.extra_edges", [["a.c::f"]], "extra_edges"),
+])
+def test_large_program_options_are_checked(key, value, match):
+    with pytest.raises(ConfigError, match=match):
+        load_config(None, None, {key: value}, environ={})

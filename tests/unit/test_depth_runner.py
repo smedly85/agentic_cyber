@@ -813,3 +813,37 @@ def test_gateway_is_stopped_when_a_session_raises(env, monkeypatch):
 def test_dry_run_starts_no_gateway(env):
     assert DepthRun(env.make()).run(dry_run=True) == 0
     assert env.gateways["started"] == []
+
+
+# ---------------------------------------------------------------- unit_dir and build.sources
+def test_unit_dir_content_is_part_of_the_evaluate_cache_key(env):
+    unit = env.tmp / "unit"
+    unit.mkdir()
+    (unit / "unit.h").write_text("1")
+    run = DepthRun(env.make(**{"tests.unit_dir": str(unit), "cache.enabled": True}))
+    run.prepare()
+    calls = lambda: len(env.steps.calls)
+    run.evaluate(run.original, run.visible)
+    assert run.evaluate(run.original, run.visible)["cache"] == "hit" and calls() == 1
+    (unit / "unit.h").write_text("2")
+    run.evaluate(run.original, run.visible)
+    assert calls() == 2
+
+
+def test_missing_unit_dir_is_an_error(env):
+    with pytest.raises(SystemExit, match="unit_dir is not a directory"):
+        DepthRun(env.make(**{"tests.unit_dir": str(env.tmp / "none")})).prepare()
+
+
+def test_source_list_reaches_the_context_and_only_then(env):
+    (env.input / "target").mkdir()
+    (env.input / "target" / "x.c").write_text("int x;\n")
+    (env.input / "other.c").write_text("int y;\n")
+    (env.input / "sources.json").write_text(json.dumps([{"file": "prog.c", "flags": ["-DP"]}, {"file": "target/x.c"}]))
+    plain = DepthRun(env.make())
+    plain.prepare()
+    assert plain.context["sources"] == ["other.c", "prog.c"] and not {"source_flags", "keep_dirs"} & set(plain.context)
+    run = DepthRun(env.make(**{"build.sources": "sources.json", "build.cmd": "make"}))
+    run.prepare()
+    assert run.context["sources"] == ["prog.c", "target/x.c"] and run.context["source_flags"] == {"prog.c": ["-DP"], "target/x.c": []}
+    assert run.context["keep_dirs"] == ["target"] and (run.original / "target/x.c").is_file()

@@ -577,3 +577,25 @@ def test_real_clang_signature_change_detected(tmp_path):
     edited = target["original_text"].replace("int *ok", "int *flag").replace("*ok", "*flag")
     out = c_lang.splice(proj2, ["main.c", "util.c"], [], target, edited, ALLOW_ALL)
     assert not out.ok and out.stage == "signature" and "param_names" in out.message
+
+
+# ---------------------------------------------------------------- build.sources flags
+def test_source_flags_apply_per_file_and_locate_parses_only_the_named_file(monkeypatch, tmp_path):
+    seen = []
+
+    def ast(project, tu, flags=()):
+        seen.append((tu, list(flags)))
+        return fake_clang_ast(project, tu, flags)
+
+    monkeypatch.setattr(c_lang, "clang_ast", ast)
+    (tmp_path / "a.c").write_text("int f(void) { return 1; }\n")
+    (tmp_path / "b.c").write_text("int g(void) { return 2; }\n")
+    own = {"a.c": ["-DA"], "b.c": ["-DB"]}
+    assert c_lang.locate(tmp_path, ["a.c", "b.c"], ["-DALL"], "g", "b.c", own).name == "g"
+    assert seen == [("b.c", ["-DALL", "-DB"])]
+    seen.clear()
+    c_lang.locate(tmp_path, ["a.c", "b.c"], ["-DALL"], "g", "b.c")
+    assert seen == [("a.c", ["-DALL"]), ("b.c", ["-DALL"])]  # unset: every file, shared flags only
+    seen.clear()
+    assert [d.name for d in c_lang.list_definitions(tmp_path, ["a.c", "b.c"], [], own)] == ["f", "g"]
+    assert seen == [("a.c", ["-DA"]), ("b.c", ["-DB"])]

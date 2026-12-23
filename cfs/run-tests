@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Run the cFS unit tests and booted cases in Docker (the counterpart of coreutils/run-tests).
+# Everything runs in the pinned oracle image (cfs/images.lock.json) with no network, on the
+# reference cFS built there; the repository is mounted read-only.
+#
+#   cfs/run-tests fsw unit [NAME] [--set S]
+#   cfs/run-tests fsw coverage --callgraph FILE [--set S]
+#   cfs/run-tests fsw regression [--set S]
+#   cfs/run-tests fsw suite [--set S]
+#   cfs/run-tests fsw mutants [NAME...]
+#   cfs/run-tests fsw checkpoints [--checkpoint ID]
+#   cfs/run-tests fsw all
+#
+#   unit         function-level unit tests
+#   coverage     unit tests, with functions tested and lines run per call-graph depth
+#   regression   the frozen booted cases
+#   suite        what depth mode runs: unit tests, booted cases, then NASA's functional suite
+#   mutants      broken references, which both sets must detect (default: all)
+#   checkpoints  the reference fsw program judged on the frozen checkpoint cases of lineage mode
+#                (casekit.py judge; default: the last checkpoint, every case)
+#   all          suite and checkpoints
+#
+#   NAME             unit: only tests whose name contains it, e.g. OS_printf
+#   --set S          visible, hidden or all (default all)
+#   --callgraph FILE callgraph.json of a depth run (a dry run is enough), inside the repository
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+LOCK="$HERE/images.lock.json"
+
+die() { echo "run-tests: $*" >&2; exit 2; }
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+[ $# -ge 2 ] || usage
+target="$1"; command="$2"; shift 2
+[ "$target" = fsw ] || die "unknown target '$target' (cfs has: fsw)"
+
+image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["oracle_image"])' "$LOCK")
+[ "$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null || true)" = "$image" ] \
+  || die "pinned oracle image $image is not loaded"
+
+sets="visible hidden"; callgraph=; checkpoint=003; names=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --set) [ $# -ge 2 ] || die "--set needs a value"
+           case "$2" in visible|hidden) sets="$2";; all) ;; *) die "--set must be visible, hidden or all";; esac; shift;;
+    --callgraph) [ $# -ge 2 ] || die "--callgraph needs a file"
+           callgraph="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift;;
+    --checkpoint) [ $# -ge 2 ] || die "--checkpoint needs a value"; checkpoint="$2"; shift;;
+    -*) die "unknown argument '$1'";;
+    *) names+=("$1");;
+  esac
+  shift
+done
+
+in_image() {  # the limits of depth mode's sandbox, so that results carry over
+  docker run --rm --init --network none --cap-drop ALL --cpus 2 --memory 4g --pids-limit 512 \
+    -v "$REPO:/r:ro" -w /tmp "$image" "$@"
+}
+T=/r/cfs/fsw/testcases
+each() { local rc=0; for s in $sets; do echo "== $s"; "$@" "$s" || rc=1; done; return $rc; }
+
+unit() { in_image python3 $T/harness/unit/unit.py /opt/ref/cfs "$T/$1/unit" ${names[@]+"${names[0]}"}; }
+coverage() { in_image python3 $T/harness/unit/unit.py /opt/ref/cfs "$T/$1/unit" --coverage --callgraph "/r/${callgraph#"$REPO"/}"; }
+regression() { in_image python3 $T/gen/flightkit.py judge --set "$1"; }
+checkpoints() { in_image python3 $T/gen/casekit.py judge --candidate /opt/ref/bin/fsw --checkpoint "$checkpoint"; }
+suite() { in_image "$T/$1/run" /opt/ref/cfs --report /tmp/report.json; }
+
+case "$command" in
+  unit) each unit;;
+  coverage) case "$callgraph" in "$REPO"/*) ;; *) die "coverage needs --callgraph FILE inside the repository";; esac; each coverage;;
+  regression) each regression;;
+  suite) each suite;;
+  checkpoints) checkpoints;;
+  all) rc=0; each suite || rc=1; checkpoints || rc=1; exit $rc;;
+  mutants) in_image python3 $T/gen/mutants.py ${names[@]+"${names[@]}"};;
+  *) die "unknown command '$command'";;
+esac

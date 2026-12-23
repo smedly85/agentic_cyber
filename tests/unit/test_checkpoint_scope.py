@@ -23,9 +23,10 @@ import docker_benchmark as db  # noqa: E402
 import stage_test_bundle  # noqa: E402
 from linux_utilities_catalog import manifest_path, public_corpus_path, heldout_corpus_path, suite_root  # noqa: E402
 
-C_SELECTORS = ("c-cp", "c-mkdir", "c-mv", "c-sort", "c-grep", "c-nas")
+C_SELECTORS = ("c-cp", "c-mkdir", "c-mv", "c-sort", "c-grep", "c-nas", "c-fsw")
 GNU_SOURCES = {u: f"coreutils/{u}/gnu/src/{u}.c" for u in ("mkdir", "cp", "mv", "sort", "grep")}
 GNU_SOURCES["nas"] = "5g/nas/open5gs/driver/nas.c"
+GNU_SOURCES["fsw"] = "cfs/fsw/cfs/driver/fsw.c"
 
 
 def checkpoints(selector):
@@ -268,10 +269,13 @@ def test_shipped_runtime_has_no_comments_or_docstrings():
         assert "LONG_SPEC" not in text or "exclude-from" not in text
 
 
-@pytest.mark.parametrize("flag,option", [("-e", "-e"), ("-e", "--encode"), ("-k", "-k"), ("-k", "--key"),
-                                         ("-E", "-E"), ("-E", "--eps")])
-def test_nas_boundary_probe_gives_input_the_option_would_process(monkeypatch, tmp_path, flag, option):
-    """A nas candidate that implements a later option must write output on the probe, so
+@pytest.mark.parametrize("utility,flag,option", [
+    ("nas", "-e", "-e"), ("nas", "-e", "--encode"), ("nas", "-k", "-k"), ("nas", "-k", "--key"),
+    ("nas", "-E", "-E"), ("nas", "-E", "--eps"), ("fsw", "-e", "-e"), ("fsw", "-e", "--encode"),
+    ("fsw", "-b", "-b"), ("fsw", "-b", "--bus"), ("fsw", "-r", "-r"), ("fsw", "-r", "--reports")])
+def test_line_program_boundary_probe_gives_input_the_option_would_process(monkeypatch, tmp_path, utility,
+                                                                          flag, option):
+    """A nas or fsw candidate that implements a later option must write output on the probe, so
     the probe's input is one that option processes; only engine inputs are sent."""
     sent = {}
 
@@ -285,9 +289,9 @@ def test_nas_boundary_probe_gives_input_the_option_would_process(monkeypatch, tm
     monkeypatch.setattr(db, "execution_profile", lambda: {})
     program = tmp_path / "program"
     program.write_bytes(b"")
-    probe = db.boundary_probe(program, "c-nas", option, flag)
+    probe = db.boundary_probe(program, f"c-{utility}", option, flag)
     assert probe["rejected"]
     assert sent["args"][0] == option
     assert set(sent) == {"args", "stdin_b64"}
-    assert base64.b64decode(sent["stdin_b64"]) == db.NAS_PROBE_INPUT[flag]
+    assert base64.b64decode(sent["stdin_b64"]) == {"nas": db.NAS_PROBE_INPUT, "fsw": db.FSW_PROBE_INPUT}[utility][flag]
     assert (len(sent["args"]) == 2) == (flag == "-k")

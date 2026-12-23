@@ -437,3 +437,14 @@ def test_run_extractor_failure(tmp_path, monkeypatch, write_graph, rc):
     with pytest.raises(common.CallGraphError, match=rf"svf extraction failed \(exit {rc}\)[\s\S]*opt: segfault"):
         common.run_extractor("svf", project_for(tmp_path), cfg(), keep_dir=keep)
     assert "opt: segfault" in (keep / "extractor.log").read_text()
+
+
+@pytest.mark.parametrize("set_it", [False, True])
+def test_evaluate_mounts_the_unit_dir_only_when_set(tmp_path, monkeypatch, set_it):
+    monkeypatch.setattr(docker, "temp_base", lambda environ=None: tmp_path)
+    specs = []
+    monkeypatch.setattr(docker, "run", lambda spec, timeout=None: specs.append(spec) or docker.RunResult([], 1, "", "x", 0.0))
+    config = cfg(**({"tests.unit_dir": str(tmp_path)} if set_it else {}))
+    steps.evaluate("img", tmp_path, {}, tmp_path, config)
+    unit = [m for m in specs[0].mounts if m.target == "/src/unit"]
+    assert [m.read_only for m in unit] == ([True] if set_it else [])

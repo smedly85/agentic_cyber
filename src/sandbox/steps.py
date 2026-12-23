@@ -81,6 +81,8 @@ def evaluate(
             docker.Mount(suite, "/src/suite", True),
             docker.Mount(io, "/src/io", False),
         ]
+        if config["tests"].get("unit_dir"):
+            mounts.append(docker.Mount(Path(config["tests"]["unit_dir"]), "/src/unit", True))
         if emit_dir is not None:
             emit_dir.mkdir(parents=True, exist_ok=True)
             mounts.append(docker.Mount(emit_dir, "/src/emit", False))

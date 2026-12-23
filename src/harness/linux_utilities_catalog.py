@@ -2,7 +2,8 @@
 
 A selector is `<language>-<utility>` (e.g. `c-sort`). Everything a selector needs
 lives under `<root>/<utility>/`, where the root is the utility's benchmark family
-(`coreutils/` for cp, mv, mkdir, sort and grep; `5g/` for nas; see BENCHMARK_ROOTS):
+(`coreutils/` for cp, mv, mkdir, sort and grep; `5g/` for nas; `cfs/` for fsw; see
+BENCHMARK_ROOTS):
 
     gnu/                         vendored GNU source (depth-mode target) and gnu.toml (coreutils only)
     testcases/                   regression cases shared by depth mode and lineage mode
@@ -36,10 +37,11 @@ COREUTILS = 'coreutils'
 BENCHMARK_ROOTS = {
     COREUTILS: UTILITIES,
     '5g': ('nas',),
+    'cfs': ('fsw',),
 }
 ROOT_OF = {utility: root for root, utilities in BENCHMARK_ROOTS.items() for utility in utilities}
 ALL_UTILITIES = tuple(ROOT_OF)
-REGISTERED = UTILITIES + ('nas',)
+REGISTERED = UTILITIES + ('nas', 'fsw')
 SELECTORS = tuple(f'{language}-{utility}' for language in LANGUAGES for utility in REGISTERED)
 
 

@@ -31,7 +31,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
 import checkpoint_scope  # noqa: E402
-from linux_utilities_catalog import manifest_path  # noqa: E402
+from linux_utilities_catalog import manifest_path, utility_name  # noqa: E402
 
 PLAIN_FIXTURES = {'file', 'dir', 'symlink'}
 _QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'")
@@ -42,10 +42,11 @@ _UNQUOTED_READ = re.compile(r"(cannot read): [^ ':]+:")
 _OCTAL_MODE = re.compile(r"\b0[0-7]{3}\b")
 _SYMBOLIC_MODE = re.compile(r"(?<![\w-])[r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xtT-](?![\w-])")
 _BARE_PATH = re.compile(r"^[\w./-]+'?$")
-# nas: the input line a diagnostic is about, and the octet or number it names.
+# nas and fsw: the input line a diagnostic is about, and the octet or number it names.
 _INPUT_LINE = re.compile(r"(?<=: line )\d+(?=: )")
 _HEX_OCTET = re.compile(r"\b0x[0-9a-f]{2}$")
 _HEADER_TYPE = re.compile(r"(?<=security header type )\d+$")
+_PACKET_SIZES = re.compile(r"(?<=size mismatch: header )\d+, packet \d+$")
 
 
 def template(line: str) -> str:
@@ -53,18 +54,22 @@ def template(line: str) -> str:
     line = _QUOTED.sub("'%s'", line)
     line = _UNQUOTED_READ.sub(r"\1: %s:", line)
     line = _SYMBOLIC_MODE.sub('%p', _OCTAL_MODE.sub('%o', line))
+    line = _PACKET_SIZES.sub('%d, packet %d', line)
     line = _HEADER_TYPE.sub('%d', _HEX_OCTET.sub('0x%02x', _INPUT_LINE.sub('%d', line)))
     return _ERRNO_TAIL.sub(': %m', line)
 
 
 # nas text form (`MM MESSAGE FIELD=HEX ...`, 5g/nas/open5gs/driver/nas.c): the message
 # and field names of every line the program accepts -- decoded output, and input text
-# lines that are not reported as failing.
+# lines that are not reported as failing. For fsw (cfs/fsw/cfs/driver/fsw.c) these are the
+# script commands, results and record kinds (a line's first word) and the FIELD=VALUE names.
 _TEXT_LINE = re.compile(r"^(5gmm|5gsm|emm|esm) ([a-z0-9-]+)((?: [a-z0-9-]+=[0-9A-Fa-f]*)*)\s*$")
-_FAILED_LINE = re.compile(r"^nas: line (\d+): ", re.M)
+_FSW_WORD = re.compile(r"^(?:[a-z-]+|CFE_SB_[A-Z_]+)$")
+_FSW_FIELD = re.compile(r"(?:^| )([a-z-]+)=")
+_FAILED_LINE = re.compile(r"^(?:nas|fsw): line (\d+): ", re.M)
 
 
-def text_form_words(case: dict[str, Any]) -> tuple[set[str], set[str]]:
+def text_form_words(case: dict[str, Any], utility: str = 'nas') -> tuple[set[str], set[str]]:
     """(messages as `MM MESSAGE`, field names) on the lines CASE's program accepts."""
     def decoded(key: str) -> str:
         return base64.b64decode(case.get(key) or '').decode('utf-8', 'replace')
@@ -73,6 +78,11 @@ def text_form_words(case: dict[str, Any]) -> tuple[set[str], set[str]]:
     lines += [line for n, line in enumerate(decoded('stdin_b64').splitlines(), 1) if n not in failed]
     messages, fields = set(), set()
     for line in lines:
+        if utility == 'fsw':
+            word = line.split(' ', 1)[0]
+            messages |= {f'fsw {word}'} if _FSW_WORD.match(word) else set()
+            fields |= set(_FSW_FIELD.findall(line))
+            continue
         match = _TEXT_LINE.match(line)
         if match:
             messages.add(f'{match.group(1)} {match.group(2)}')
@@ -152,7 +162,7 @@ def inventory(selector: str, flags: list[str], set_name: str = 'visible',
         for arg in args[:args.index('--')] if '--' in args else args:
             if arg.startswith('-') and arg != '-':
                 out['options'][arg.split('=', 1)[0]] += 1
-        messages, fields = text_form_words(case)
+        messages, fields = text_form_words(case, utility_name(selector))
         out['messages'].update(messages)
         out['fields'].update(fields)
         for key in case:

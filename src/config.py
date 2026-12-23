@@ -54,6 +54,7 @@ DEFAULTS: dict[str, Any] = {
         "depth": None,  # None -> select every eligible reachable function
         "rule": "le",
         "include_unreachable": False,
+        "exclude": [],  # files or directories (relative to the input) whose functions are never selected; depths are unchanged
         "order": "shallow_first",
         "seed": 0,
         "accumulation": "cumulative",
@@ -65,6 +66,8 @@ DEFAULTS: dict[str, Any] = {
         "c_backend": "svf",
         "rust_backend": "rupta",
         "python_backend": "ast",
+        # SVF only: unpad_globals (bool) and extra_edges ([[caller, callee], ...] as "file.c::name"), see
+        # src/analyzers/svf_backend.py. rupta_pta_type is RUPTA's. timeout_s applies to every backend.
         "options": {},
     },
     "edit": {
@@ -91,11 +94,15 @@ DEFAULTS: dict[str, Any] = {
     "tests": {
         "visible_suite": None,  # required
         "hidden_suite": None,  # required
+        "unit_dir": None,  # shared harness the suites use, mounted read-only at /src/unit; the agent sees it too
         "feedback": {"max_failures": 25, "max_detail_chars": 300},
     },
     "build": {
         "cmd": None,  # None -> the pipeline builds automatically
         "flags": [],
+        # C only: a JSON file in the input, [{"file": ..., "flags": [...]}, ...], naming exactly the .c files of the
+        # program with each file's own flags (added to `flags`). None -> every .c under the input. Needs `cmd`.
+        "sources": None,
     },
     "lineage": {
         # Drives src/harness/run_lineage_experiment.sh -> src/harness/run_experiment.sh
@@ -269,6 +276,14 @@ def validate(config: Mapping[str, Any]) -> None:
         raise ConfigError(f"depth.accumulation must be one of {ACCUMULATIONS}")
     if depth["depth"] is not None and (not isinstance(depth["depth"], int) or depth["depth"] < 0):
         raise ConfigError("depth.depth must be a non-negative integer")
+    exclude = depth.get("exclude", [])
+    if not isinstance(exclude, list) or not all(isinstance(p, str) and p.strip("/") for p in exclude):
+        raise ConfigError("depth.exclude must be a list of paths relative to the input")
+    if config["build"].get("sources") and not config["build"].get("cmd"):
+        raise ConfigError("build.sources needs build.cmd: the default build cannot apply per-file flags")
+    edges = config["callgraph"].get("options", {}).get("extra_edges", [])
+    if not isinstance(edges, list) or not all(isinstance(e, list) and len(e) == 2 and all(isinstance(x, str) for x in e) for e in edges):
+        raise ConfigError("callgraph.options.extra_edges must be a list of [caller, callee] pairs")
     network = config["docker"].get("agent_network", "isolated")
     if network == "host":
         raise ConfigError('docker.agent_network = "host" is no longer supported: it gives the agent the '

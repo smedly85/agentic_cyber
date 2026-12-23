@@ -4,6 +4,7 @@ A *context* (JSON) describes the program:
   {"language": "c"|"rust"|"python", "sources": [...], "crate_root": str|null,
    "crate_name": str|null, "flags": [...], "build_cmd": str|null,
    "allow": {...}}
+and, with build.sources, "source_flags": {source: [flags]} and "keep_dirs": [...].
 
     python3 -m src.incontainer.lang list   --project P --context C --out F
     python3 -m src.incontainer.lang locate --project P --context C --key K --out F
@@ -34,6 +35,11 @@ def _py():
     from src.incontainer import py_lang
 
     return py_lang
+
+
+def _listed(ctx: dict[str, Any]) -> tuple:
+    """The per-file flags argument, only for a program with build.sources."""
+    return (ctx["source_flags"],) if ctx.get("source_flags") else ()
 
 
 def describe_c(project: Path, fn) -> dict[str, Any]:
@@ -67,7 +73,7 @@ def list_functions(project: Path, ctx: dict[str, Any]) -> list[dict[str, Any]]:
         return custom.list_functions(project, ctx)
     if ctx["language"] == "c":
         c = _c()
-        return [describe_c(project, fn) for fn in c.list_definitions(project, ctx["sources"], ctx.get("flags", []))]
+        return [describe_c(project, fn) for fn in c.list_definitions(project, ctx["sources"], ctx.get("flags", []), *_listed(ctx))]
     if ctx["language"] == "python":
         return _py().list_functions(project, ctx["sources"])
     return _rs().list_functions(project, ctx["crate_root"], ctx["crate_name"])
@@ -79,7 +85,7 @@ def locate(project: Path, ctx: dict[str, Any], key: str) -> dict[str, Any]:
         return custom.locate(project, ctx, key)
     if ctx["language"] == "c":
         file, _, name = key.rpartition("::")
-        fn = _c().locate(project, ctx["sources"], ctx.get("flags", []), name, file or None)
+        fn = _c().locate(project, ctx["sources"], ctx.get("flags", []), name, file or None, *_listed(ctx))
         return describe_c(project, fn)
     if ctx["language"] == "python":
         return _py().locate(project, ctx["sources"], key)
@@ -92,7 +98,7 @@ def splice(project: Path, ctx: dict[str, Any], target: dict[str, Any], edited: s
         return custom.splice(project, ctx, target, edited)
     allow = ctx.get("allow", {})
     if ctx["language"] == "c":
-        return _c().splice(project, ctx["sources"], ctx.get("flags", []), target, edited, allow)
+        return _c().splice(project, ctx["sources"], ctx.get("flags", []), target, edited, allow, *_listed(ctx))
     if ctx["language"] == "python":
         return _py().splice(project, ctx["sources"], target, edited, allow)
     return _rs().splice(project, ctx["crate_root"], ctx["crate_name"], target, edited, allow)

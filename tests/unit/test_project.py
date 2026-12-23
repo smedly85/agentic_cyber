@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from src.project import IGNORED_DIRS, Project, copy_tree, discover, make_working_copy
+from src.cache import tree_hash
+from src.project import IGNORED_DIRS, Project, copy_tree, discover, kept_dirs, make_working_copy
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
@@ -174,3 +176,51 @@ def test_copy_tree_replaces_destination(tmp_path):
     _write(dest, "old.c")
     copy_tree(src, dest)
     assert sorted(p.name for p in dest.iterdir()) == ["a.c"] and (dest / "a.c").read_text() == "new"
+
+
+# ---------------------------------------------------------------- build.sources
+def _listed(root: Path, rows) -> None:
+    _write(root, "sources.json", json.dumps(rows))
+
+
+def test_source_list_limits_the_project_and_keeps_order_and_flags(tmp_path):
+    for rel in ("b.c", "a.c", "tools/target/x.c", "unused.c"):
+        _write(tmp_path, rel)
+    _listed(tmp_path, [{"file": "b.c", "flags": ["-DB=1"]}, {"file": "tools/target/x.c"}])
+    proj = discover(tmp_path, "c", "sources.json")
+    assert proj.sources == ("b.c", "tools/target/x.c") and proj.kind == "c_multi"
+    assert proj.source_flags == {"b.c": ("-DB=1",), "tools/target/x.c": ()}
+    assert discover(tmp_path, "c").sources == ("a.c", "b.c", "unused.c")  # unset: discovery is unchanged
+
+
+@pytest.mark.parametrize("rows,match", [
+    ([{"file": "../a.c"}], "plain relative"), ([{"file": "/a.c"}], "plain relative"), ([{"file": "a.h"}], "plain relative"),
+    ([{"file": "a.c"}, {"file": "a.c"}], "listed twice"), ([{"file": "gone.c"}], "no such file"), ([], "lists no files"),
+    ([{"flags": []}], "cannot read"), ("a.c", "cannot read"),
+])
+def test_source_list_errors(tmp_path, rows, match):
+    _write(tmp_path, "a.c")
+    _listed(tmp_path, rows)
+    with pytest.raises(ValueError, match=match):
+        discover(tmp_path, "c", "sources.json")
+
+
+def test_source_list_is_c_only(tmp_path):
+    with pytest.raises(ValueError, match="only supported for C"):
+        discover(tmp_path, "python", "sources.json")
+
+
+def test_copies_and_hash_keep_an_ignored_directory_that_holds_a_listed_source(tmp_path):
+    root = tmp_path / "in"
+    _write(root, "a.c")
+    _write(root, "cmake/target/x.c", "1")
+    _write(root, "build/out.o")
+    keep = kept_dirs(["a.c", "cmake/target/x.c"])
+    assert keep == {"target"} and kept_dirs(["a.c", "src/b.c"]) == frozenset()
+    one = make_working_copy(root, tmp_path / "one", keep)
+    two = copy_tree(one, tmp_path / "two", keep)
+    assert (two / "cmake/target/x.c").is_file() and not (one / "build").exists()
+    assert not (make_working_copy(root, tmp_path / "three") / "cmake/target").exists()
+    before = tree_hash(two, keep), tree_hash(two)
+    (two / "cmake/target/x.c").write_text("2")
+    assert tree_hash(two, keep) != before[0] and tree_hash(two) == before[1]

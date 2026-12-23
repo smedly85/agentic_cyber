@@ -380,3 +380,53 @@ def test_repository_local_svf_version(tmp_path, monkeypatch):
     monkeypatch.setattr(sb, "_run", FakeRun({"git": (0, "abc123\n", "")}))
     assert sb._repository_local_svf_version(str(helper)) == "SVF 3.1 (commit abc123)"
     assert sb._repository_local_svf_version(None) is None
+
+
+# ---------------------------------------------------------------- declared edges, padding, per-file flags
+def test_declared_edges_reach_a_thread_entry_and_are_labelled():
+    raw = {"functions": [fn("main"), fn("spawn"), fn("task"), fn("work")], "call_edges": [direct("main", "spawn"), direct("task", "work")]}
+    before = by_name(sb.finalize_semantic_graph(raw, entry_point="main"))
+    assert before["task"]["raw_call_depth"] is None
+    raw["call_edges"] += sb.declared_edges(raw, [["spawn", "task"]])
+    after = by_name(sb.finalize_semantic_graph(raw, entry_point="main"))
+    assert (after["task"]["raw_call_depth"], after["work"]["raw_call_depth"]) == (2, 3)
+    assert after["work"]["semantic_status"] == "includes_declared_edges" and after["spawn"]["semantic_status"] == "resolved_direct_only"
+
+
+def test_declared_edge_to_an_unknown_function_is_an_error():
+    with pytest.raises(sb.SemanticCallgraphError, match="'gone' matches 0 functions"):
+        sb.declared_edges({"functions": [fn("main")]}, [["main", "gone"]])
+
+
+def test_unpad_ir_drops_only_matched_alignment_padding():
+    padded = '@G = dso_local constant { ptr, i32, [4 x i8], ptr } { ptr @f, i32 1, [4 x i8] zeroinitializer, ptr @g }, align 8\n'
+    text = '@S = constant { i8, [4 x i8], ptr } { i8 1, [4 x i8] c"abcd", ptr @g }, align 8\n'  # a real char array
+    mixed = '@M = constant { i32, [4 x i8], ptr, [4 x i8] } { i32 1, [4 x i8] zeroinitializer, ptr @g, [4 x i8] c"abcd" }\n'
+    named = "@N = constant %struct.T { ptr @f, i32 1, ptr @g }, align 8\n"
+    out, changed = sb.unpad_ir(padded + text + mixed + named)
+    assert changed == 1
+    assert out == '@G = dso_local constant { ptr, i32, ptr } { ptr @f, i32 1, ptr @g }, align 8\n' + text + mixed + named
+
+
+def test_unpad_ir_handles_an_array_of_structs_with_a_zero_last_element():
+    # The element type is spelled once more than there are padded values (a NULL-terminated table).
+    table = ('@T = constant [2 x { i32, [4 x i8], ptr }] [{ i32, [4 x i8], ptr } { i32 1, [4 x i8] zeroinitializer, ptr @f }, '
+             '{ i32, [4 x i8], ptr } zeroinitializer], align 8\n')
+    assert sb.unpad_ir(table) == ('@T = constant [2 x { i32, ptr }] [{ i32, ptr } { i32 1, ptr @f }, { i32, ptr } zeroinitializer], align 8\n', 1)
+
+
+def test_build_bitcode_adds_each_files_own_flags(csrc, tmp_path, monkeypatch):
+    commands = []
+
+    def run(command, cwd=None):
+        commands.append(list(command))
+        if "-o" in command:
+            Path(command[command.index("-o") + 1]).write_bytes(b"BC")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(sb, "_run", run)
+    names = ["main.c", "sub/util.c"]
+    tools = {"tools": {n: {"path": f"/bin/{n}", "version": None} for n in ("clang", "llvm-link")}}
+    build = sb.build_bitcode(csrc, names, tmp_path / "bc", compile_flags=["-DALL"], inventory=tools, source_flags={names[0]: ("-DONE",)})
+    first, second = [c for c in commands if "-c" in c]
+    assert build.status == "success" and "-DONE" in first and "-DONE" not in second and "-DALL" in first and "-DALL" in second

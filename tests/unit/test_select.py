@@ -66,3 +66,15 @@ def test_entry_and_external_never_selected():
 def test_order_rejects_unknown():
     with pytest.raises(ValueError):
         order([], "sideways", 0)
+
+
+def test_exclude_drops_files_and_directories_and_leaves_depths_unchanged():
+    graph = CallGraph("test", "m.c::main", [fn("a", 1, file="lib/a.c"), fn("b", 2, file="lib/sub/b.c"), fn("c", 3, file="libx/c.c")], [])
+
+    def chosen(exclude):
+        cfg = load_config(None, None, {"depth.exclude": exclude}, environ={})
+        return [(f.name, f.depth) for f in DepthSelector().select(graph, cfg)]
+
+    assert chosen([]) == [("a", 1), ("b", 2), ("c", 3)]
+    assert chosen(["lib/"]) == chosen(["lib"]) == [("c", 3)]  # whole path components: libx stays
+    assert chosen(["lib/a.c"]) == [("b", 2), ("c", 3)]

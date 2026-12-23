@@ -208,21 +208,18 @@ def materialize_fixture(fixture: list[dict], root: Path) -> None:
         path.chmod(mode)
 
 
-def _data_extents(path: Path, size: int) -> list[list[int]]:
+def _data_extents(fd: int, size: int) -> list[list[int]]:
+    """The data extents of an open regular file."""
     extents = []
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        offset = 0
-        while offset < size:
-            try:
-                start = os.lseek(fd, offset, os.SEEK_DATA)
-            except OSError:
-                break
-            end = os.lseek(fd, start, os.SEEK_HOLE)
-            extents.append([start, end])
-            offset = end
-    finally:
-        os.close(fd)
+    offset = 0
+    while offset < size:
+        try:
+            start = os.lseek(fd, offset, os.SEEK_DATA)
+        except OSError:
+            break
+        end = os.lseek(fd, start, os.SEEK_HOLE)
+        extents.append([start, end])
+        offset = end
     return extents
 
 
@@ -234,8 +231,22 @@ def _allocation(info: os.stat_result) -> str:
     return "sparse" if info.st_blocks * 512 < info.st_size else "dense"
 
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _entries(fd: int) -> list[str]:
+    return sorted(os.listdir(fd), key=os.fsencode)
+
+
 def snapshot_tree(root: Path, mode_paths: list[str] = (), observe: dict | None = None,
                   fresh_ns: int | None = None) -> dict:
+    """Every entry under root after the run, keyed by its path relative to root.
+
+    Directories are entered through file descriptors and every entry is read
+    relative to its directory's descriptor, never through a long path, so a
+    tree deeper than PATH_MAX (a candidate that copies a directory into
+    itself without stopping) is recorded in full instead of failing the walk.
+    """
     observe = observe or {}
     link_paths = set(observe.get("link_paths", ()))
     time_paths = set(observe.get("time_paths", ()))
@@ -243,33 +254,43 @@ def snapshot_tree(root: Path, mode_paths: list[str] = (), observe: dict | None =
     alloc_paths = set(observe.get("alloc_paths", ()))
     inodes = {}
     output = {}
-    pending = [root]
-    while pending:
-        directory = pending.pop()
-        for path in sorted(directory.iterdir(), key=lambda p: os.fsencode(p.name)):
-            name = str(path.relative_to(root))
-            info = path.lstat()
+    top = os.open(root, _DIR_FLAGS)
+    stack = [(top, "", iter(_entries(top)))]
+    try:
+        while stack:
+            fd, prefix, names = stack[-1]
+            entry = next(names, None)
+            if entry is None:
+                os.close(fd)
+                stack.pop()
+                continue
+            name = prefix + entry
+            info = os.lstat(entry, dir_fd=fd)
             inodes.setdefault((info.st_dev, info.st_ino), []).append(name)
+            child = None
             if stat.S_ISLNK(info.st_mode):
-                record = {"type": "symlink", "target": os.readlink(path)}
+                record = {"type": "symlink", "target": os.readlink(entry, dir_fd=fd)}
             elif stat.S_ISDIR(info.st_mode):
                 record = {"type": "dir"}
                 # Capture first, relax only for inspection/cleanup; never follow links.
                 record_mode = stat.S_IMODE(info.st_mode)
-                path.chmod(record_mode | 0o700)
-                pending.append(path)
+                os.chmod(entry, record_mode | 0o700, dir_fd=fd)
+                child = os.open(entry, _DIR_FLAGS, dir_fd=fd)
             elif stat.S_ISREG(info.st_mode):
                 record_mode = stat.S_IMODE(info.st_mode)
-                path.chmod(record_mode | 0o400)
+                os.chmod(entry, record_mode | 0o400, dir_fd=fd)
                 digest = hashlib.sha256()
-                with path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(65536), b""):
+                file_fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    for chunk in iter(lambda: os.read(file_fd, 65536), b""):
                         digest.update(chunk)
-                record = ({"type": "file", "contents_b64": ""} if info.st_size == 0
-                          else {"type": "file", "sha256": digest.hexdigest()})
-                if name in alloc_paths:
-                    record["allocation"] = _allocation(info)
-                    record["data_extents"] = _data_extents(path, info.st_size)
+                    record = ({"type": "file", "contents_b64": ""} if info.st_size == 0
+                              else {"type": "file", "sha256": digest.hexdigest()})
+                    if name in alloc_paths:
+                        record["allocation"] = _allocation(info)
+                        record["data_extents"] = _data_extents(file_fd, info.st_size)
+                finally:
+                    os.close(file_fd)
             elif stat.S_ISFIFO(info.st_mode):
                 record = {"type": "fifo"}
             elif stat.S_ISSOCK(info.st_mode):
@@ -287,6 +308,11 @@ def snapshot_tree(root: Path, mode_paths: list[str] = (), observe: dict | None =
                     record[key] = ("fresh" if fresh_ns is not None and value >= fresh_ns
                                    else value)
             output[name] = record
+            if child is not None:
+                stack.append((child, name + "/", iter(_entries(child))))
+    finally:
+        for fd, _, _ in stack:
+            os.close(fd)
     for name, record in output.items():
         if "inode" in record:
             record["inode_peers"] = sorted(
@@ -295,13 +321,31 @@ def snapshot_tree(root: Path, mode_paths: list[str] = (), observe: dict | None =
 
 
 def restore_writable(root: Path) -> None:
-    for directory, dirs, files in os.walk(root, topdown=True, followlinks=False):
-        for path in [Path(directory), *(Path(directory) / n for n in dirs + files)]:
-            if not path.is_symlink():
-                try:
-                    path.chmod(stat.S_IMODE(path.lstat().st_mode) | 0o700)
-                except OSError:
-                    pass
+    """Give root and every entry under it (not symlinks) owner rwx, so the
+    case directory can be removed. Descriptor-based like snapshot_tree, so
+    trees deeper than PATH_MAX are handled; errors are ignored."""
+    try:
+        os.chmod(root, stat.S_IMODE(os.lstat(root).st_mode) | 0o700)
+        pending = [os.open(root, _DIR_FLAGS)]
+    except OSError:
+        return
+    while pending:
+        fd = pending.pop()
+        try:
+            names = os.listdir(fd)
+        except OSError:
+            names = []
+        for entry in names:
+            try:
+                info = os.lstat(entry, dir_fd=fd)
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                os.chmod(entry, stat.S_IMODE(info.st_mode) | 0o700, dir_fd=fd)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(os.open(entry, _DIR_FLAGS, dir_fd=fd))
+            except OSError:
+                pass
+        os.close(fd)
 
 
 @dataclass

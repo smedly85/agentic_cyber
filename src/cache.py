@@ -30,7 +30,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from src import PACKAGE_DIR, REPO_ROOT
 
@@ -49,11 +49,15 @@ def digest(*parts: Any) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-def tree_hash(path: Path | None) -> str | None:
-    """Content hash of a file or directory tree (paths + bytes + exec bit)."""
+def tree_hash(path: Path | None, keep: Collection[str] = ()) -> str | None:
+    """Content hash of a file or directory tree (paths + bytes + exec bit).
+
+    `keep` names IGNORED_DIRS entries to hash after all (src/project.py, kept_dirs).
+    """
     if path is None:
         return None
     path = Path(path)
+    ignored = IGNORED_DIRS.difference(keep)
     if path.is_file():
         files = [path]
         base = path.parent
@@ -61,7 +65,7 @@ def tree_hash(path: Path | None) -> str | None:
         base = path
         files = sorted(
             p for p in path.rglob("*")
-            if p.is_file() and not any(part in IGNORED_DIRS for part in p.relative_to(path).parts[:-1])
+            if p.is_file() and not any(part in ignored for part in p.relative_to(path).parts[:-1])
         )
     # ctime and inode cannot be carried over by copy2/copytree (mtime can), so a
     # rewritten tree never reuses a stale memoized hash.

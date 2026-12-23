@@ -16,7 +16,7 @@ import re
 import shutil
 import subprocess
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Mapping, Sequence
@@ -208,8 +208,12 @@ def build_bitcode(
     *,
     compile_flags: Iterable[str] = (),
     inventory: Mapping[str, Any] | None = None,
+    source_flags: Mapping[str, Iterable[str]] | None = None,
 ) -> BuildResult:
-    """Compile/link bitcode with conservative source-preserving flags."""
+    """Compile/link bitcode with conservative source-preserving flags.
+
+    `source_flags` adds flags to single files (build.sources).
+    """
     root = Path(source_root).resolve()
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -235,7 +239,7 @@ def build_bitcode(
     diagnostics: list[dict[str, Any]] = []
     for index, (relative, path) in enumerate(checked):
         module = output / f"tu-{index:04d}.bc"
-        command = [clang, *flags, "-emit-llvm", "-c", str(path), "-o", str(module)]
+        command = [clang, *flags, *(source_flags or {}).get(relative, ()), "-emit-llvm", "-c", str(path), "-o", str(module)]
         commands.append(_scientific_command(command, source_root=root, output_root=output))
         result = _run(command, cwd=root)
         if result.returncode != 0:
@@ -273,6 +277,74 @@ def build_bitcode(
     return BuildResult("success", linked, sources, tuple(commands), bitcode, tuple(diagnostics), _target_triple(clang))
 
 
+GLOBAL_RE = re.compile(r"(@\S+ = .*?\b(?:constant|global) )([\[{].*)$", re.S)
+PAD_VALUE_RE = re.compile(r", \[[1-7] x i8\] zeroinitializer(?=,| \})")
+PAD_TYPE_RE = re.compile(r", \[[1-7] x i8\](?=,| \})")
+SMALL_ARRAY_VALUE_RE = re.compile(r"\[[1-7] x i8\] (?!\})")  # one that is left holds data (or leads its struct)
+
+
+def unpad_ir(text: str) -> tuple[str, int]:
+    """Drop explicit zero padding from literal-struct globals; return the IR and how many globals changed.
+
+    For an initialised struct with alignment gaps clang emits an anonymous struct type with
+    [N x i8] members in the gaps, while code indexes the named type without them. SVF numbers
+    fields by position, so every field after a gap is looked up in the wrong place and function
+    pointers there are lost. Natural alignment restores the same layout without the members.
+    A global in which any such small array holds data is left alone: it may not be padding.
+    """
+    out, changed = [], 0
+    for line in text.splitlines(keepends=True):
+        match = GLOBAL_RE.match(line)
+        if match:
+            body, values = PAD_VALUE_RE.subn("", match[2])
+            if values and not SMALL_ARRAY_VALUE_RE.search(body):
+                line, changed = match[1] + PAD_TYPE_RE.sub("", body), changed + 1
+        out.append(line)
+    return "".join(out), changed
+
+
+def unpad_globals(build: BuildResult, inventory: Mapping[str, Any]) -> BuildResult:
+    """Apply unpad_ir to the linked bitcode (callgraph.options.unpad_globals)."""
+    if build.status != "success" or build.linked_bitcode is None:
+        return build
+    tools = {name: inventory["tools"].get(name, {}).get("path") for name in ("llvm-dis", "llvm-link")}
+    if not all(tools.values()):
+        raise SemanticCallgraphError(f"unpad_globals needs llvm-dis and llvm-link: {tools}")
+    ir, output = build.linked_bitcode.with_name("unpadded.ll"), build.linked_bitcode.with_name("unpadded.bc")
+
+    def step(command: list[str]) -> None:
+        result = _run(command)
+        if result.returncode != 0:
+            raise SemanticCallgraphError(f"unpad_globals: {Path(command[0]).name} failed: {result.stderr[-2000:]}")
+
+    step([tools["llvm-dis"], str(build.linked_bitcode), "-o", str(ir)])
+    text, changed = unpad_ir(ir.read_text())
+    ir.write_text(text)
+    step([tools["llvm-link"], str(ir), "-o", str(output)])
+    return replace(
+        build, linked_bitcode=output,
+        bitcode_files=(*build.bitcode_files, {"path": output.name, "sha256": _sha256(output)}),
+        diagnostics=(*build.diagnostics, {"stage": "unpad_globals", "globals_changed": changed}),
+    )
+
+
+def declared_edges(raw: Mapping[str, Any], pairs: Iterable[Sequence[str]]) -> list[dict[str, Any]]:
+    """Edges for calls SVF cannot see (callgraph.options.extra_edges), e.g. thread entries.
+
+    Both ends must name exactly one function, so a rename or a removed function is an error.
+    """
+    known: dict[str, list[str]] = {}
+    for row in raw.get("functions", []):
+        known.setdefault(str(row.get("source_qualified_identity") or row.get("identity")), []).append(str(row["identity"]))
+    edges = []
+    for caller, callee in pairs:
+        for end in (caller, callee):
+            if len(known.get(end, [])) != 1:
+                raise SemanticCallgraphError(f"extra_edges: {end!r} matches {len(known.get(end, []))} functions, expected 1")
+        edges.append({"caller": known[caller][0], "callee": known[callee][0], "edge_type": "declared", "callsite": None})
+    return edges
+
+
 def _location_key(location: Mapping[str, Any] | None) -> tuple[str, int, int]:
     value = location or {}
     return (str(value.get("source_file") or ""), int(value.get("line") or 0), int(value.get("column") or 0))
@@ -286,6 +358,8 @@ def _edge_key(edge: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _path_status(edges: Sequence[Mapping[str, Any]]) -> str:
+    if any(edge["edge_type"] == "declared" for edge in edges):
+        return "includes_declared_edges"
     indirect = [edge for edge in edges if edge["edge_type"] == "indirect_resolved"]
     if not indirect:
         return "resolved_direct_only"
@@ -315,7 +389,7 @@ def finalize_semantic_graph(
     edges: list[dict[str, Any]] = []
     for value in raw.get("call_edges", []):
         edge = dict(value)
-        if edge.get("edge_type") not in {"direct", "indirect_resolved"}:
+        if edge.get("edge_type") not in {"direct", "indirect_resolved", "declared"}:
             raise SemanticCallgraphError(f"invalid edge type: {edge.get('edge_type')}")
         if edge.get("caller") not in by_id or edge.get("callee") not in by_id:
             raise SemanticCallgraphError("internal call edge references an unknown function")
@@ -394,6 +468,7 @@ def analyze_build(
     inventory: Mapping[str, Any] | None = None,
     helper: str | Path | None = None,
     svf_options: Sequence[str] = SVF_HELPER_OPTIONS,
+    extra_edges: Iterable[Sequence[str]] = (),
 ) -> dict[str, Any]:
     """Run the dedicated SVF helper or return an explicit nonnumeric status."""
     info = dict(inventory or inventory_toolchain(helper=helper))
@@ -432,6 +507,9 @@ def analyze_build(
             "analysis_failure", entry_point, provenance,
             [{"stage": "svf", "reason": "invalid_helper_json", "message": str(error), "stdout": result.stdout}],
         )
+    pairs = list(extra_edges)
+    if pairs:
+        raw["call_edges"] = [*raw.get("call_edges", []), *declared_edges(raw, pairs)]
     return finalize_semantic_graph(raw, entry_point=entry_point, provenance=provenance)
 
 

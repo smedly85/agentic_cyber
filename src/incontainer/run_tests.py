@@ -30,7 +30,12 @@ from typing import Any
 from src.suite import SuiteRunner, SummaryFormatter
 
 SESSION_FILE = Path("/src/session/session.json")
-IGNORE = shutil.ignore_patterns(".git", "target", "__pycache__")
+IGNORED = (".git", "target", "__pycache__")
+
+
+def _ignore(ctx: dict[str, Any]):
+    """Skip build output, except directories that hold a build.sources file (ctx keep_dirs)."""
+    return shutil.ignore_patterns(*(name for name in IGNORED if name not in ctx.get("keep_dirs", ())))
 
 
 def _plugin(ref: str | None, default):
@@ -116,7 +121,7 @@ def _evaluate_in(work, project, ctx, suite, target, edited, emit_dir, build_time
 
     fmt = _plugin(ctx.get("feedback_class"), SummaryFormatter.from_config(feedback or {}))
     copy = work / "project"
-    shutil.copytree(project, copy, ignore=IGNORE)
+    shutil.copytree(project, copy, ignore=_ignore(ctx))
     result: dict[str, Any] = {"ok": False, "stage": None, "additions": {}}
 
     if target is not None:
@@ -129,7 +134,7 @@ def _evaluate_in(work, project, ctx, suite, target, edited, emit_dir, build_time
         if emit_dir is not None:
             if emit_dir.exists():
                 shutil.rmtree(emit_dir)
-            shutil.copytree(copy, emit_dir, ignore=IGNORE)
+            shutil.copytree(copy, emit_dir, ignore=_ignore(ctx))
 
     build = run_build(copy, ctx, build_timeout)
     result["build"] = build

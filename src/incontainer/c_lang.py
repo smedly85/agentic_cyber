@@ -11,7 +11,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 BASE_FLAGS = ["-std=gnu11", "-fsyntax-only", "-Xclang", "-ast-dump=json", "-fno-color-diagnostics"]
 INCLUDE_RE = re.compile(r"^\s*#\s*include\b.*$", re.M)
@@ -211,17 +211,25 @@ def top_level_decls(ast: dict, project: Path) -> list[dict[str, Any]]:
     return out
 
 
+def flags_for(tu: str, flags: Iterable[str], source_flags: Mapping[str, Iterable[str]] | None) -> list[str]:
+    """The shared flags plus the ones build.sources gives this file."""
+    return [*flags, *(source_flags or {}).get(tu, ())]
+
+
 def translation_units(project: Path, sources: list[str]) -> list[str]:
     return sources
 
 
-def locate(project: Path, sources: list[str], flags: list[str], name: str, file: str | None) -> FnDef:
+def locate(project: Path, sources: list[str], flags: list[str], name: str, file: str | None,
+           source_flags: Mapping[str, Iterable[str]] | None = None) -> FnDef:
     """Find the unique definition of `name` (optionally in `file`)."""
+    if source_flags and file in source_flags:
+        sources = [file]  # a large program: parse the one file, not all of them
     found: dict[tuple[str, int], FnDef] = {}
     errors = []
     for tu in sources:
         try:
-            ast = clang_ast(project, tu, flags)
+            ast = clang_ast(project, tu, flags_for(tu, flags, source_flags))
         except CLangError as exc:
             errors.append(f"{tu}: {exc}")
             continue
@@ -235,10 +243,11 @@ def locate(project: Path, sources: list[str], flags: list[str], name: str, file:
     return next(iter(found.values()))
 
 
-def list_definitions(project: Path, sources: list[str], flags: list[str]) -> list[FnDef]:
+def list_definitions(project: Path, sources: list[str], flags: list[str],
+                     source_flags: Mapping[str, Iterable[str]] | None = None) -> list[FnDef]:
     seen: dict[tuple[str, str], FnDef] = {}
     for tu in sources:
-        for fn in function_definitions(clang_ast(project, tu, flags), project):
+        for fn in function_definitions(clang_ast(project, tu, flags_for(tu, flags, source_flags)), project):
             seen.setdefault((fn.file, fn.name), fn)
     return sorted(seen.values(), key=lambda f: (f.file, f.start))
 
@@ -278,6 +287,7 @@ def splice(
     target: dict[str, Any],
     edited: str,
     allow: dict[str, bool],
+    source_flags: Mapping[str, Iterable[str]] | None = None,
 ) -> SpliceOutcome:
     """Replace target bytes in `project` (a scratch copy) with `edited` and check it."""
     path = project / target["file"]
@@ -303,7 +313,7 @@ def splice(
     target_sigs = []
     for tu in tu_for(project, sources, target["file"]):
         try:
-            ast = clang_ast(project, tu, flags)
+            ast = clang_ast(project, tu, flags_for(tu, flags, source_flags))
         except CLangError as exc:
             errors.append(f"{tu}:\n{exc}")
             continue

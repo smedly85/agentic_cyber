@@ -58,7 +58,8 @@ from linux_utilities_catalog import (  # noqa: E402
 REPO = Path(__file__).resolve().parents[2]
 
 # GNU's getopt tables: coreutils 9.11 (src/<utility>.c) and grep 3.12
-# (src/grep.c); for nas, the reference driver's (5g/nas/open5gs/driver/nas.c). The short string is getopt's, with ':' marking an argument;
+# (src/grep.c); for nas and fsw, the reference driver's (5g/nas/open5gs/driver/nas.c,
+# cfs/fsw/cfs/driver/fsw.c). The short string is getopt's, with ':' marking an argument;
 # grep's digits are its -NUM context option. --help/--version are left out on
 # purpose (see the module docstring). tests/unit/test_checkpoint_scope.py checks
 # these against the vendored sources.
@@ -94,6 +95,7 @@ GNU_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
         "perl-regexp", "quiet", "recursive", "regexp", "silent", "text",
         "with-filename", "word-regexp")),
     "nas": ("ek:E", ("encode", "eps", "key")),
+    "fsw": ("ebr", ("bus", "encode", "reports")),
 }
 EXEMPT_LONG = frozenset({"help", "version"})
 

@@ -271,3 +271,23 @@ def test_analyzer_exception_still_writes_status(tmp_path, monkeypatch):
     status = read(out, "status.json")
     assert status["ok"] is False and "SemanticCallgraphError: helper graph has no main" in status["error"]
     assert not (out / "graph.json").exists()
+
+
+def test_svf_large_program_options_reach_the_analyzer(tmp_path, monkeypatch):
+    from src.callgraph import svf as host_svf
+    (tmp_path / "a.c").write_text("")
+    (tmp_path / "sources.json").write_text('[{"file": "a.c", "flags": ["-Iinc"]}]')
+    captured, seen = {}, {}
+    monkeypatch.setattr(host_svf, "run_extractor",
+                        lambda backend, project, config, extra, keep_dir=None: captured.update(extra=list(extra)) or {})
+    monkeypatch.setattr(host_svf, "normalize_svf", lambda graph: graph)
+    host_svf.SVFBackend().build(project=None, config={
+        "build": {"sources": "sources.json"},
+        "callgraph": {"options": {"unpad_globals": True, "extra_edges": [["a.c::f", "a.c::g"]]}}})
+    monkeypatch.setattr(svf_backend, "inventory_toolchain", lambda helper=None: {})
+    monkeypatch.setattr(svf_backend, "build_bitcode", lambda *a, **k: seen.update(k) or "built")
+    monkeypatch.setattr(svf_backend, "unpad_globals", lambda build, inventory: build + "+unpadded")
+    monkeypatch.setattr(svf_backend, "analyze_build", lambda build, **k: seen.update(k, build=build) or {"analysis_status": "success"})
+    assert cg.main(["svf", "--project", str(tmp_path), "--out", str(tmp_path / "o"), *captured["extra"]]) == 0
+    assert seen["source_flags"] == {"a.c": ("-Iinc",)} and seen["build"] == "built+unpadded"
+    assert seen["extra_edges"] == [["a.c::f", "a.c::g"]]
